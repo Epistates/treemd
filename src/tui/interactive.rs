@@ -1207,8 +1207,14 @@ pub(crate) fn count_single_block_lines(
         // blocks, so counting those instead would undercount every callout
         // holding a fenced block.
         Block::Blockquote { content, blocks } => {
-            crate::tui::ui::rendered_callout_line_count(content)
-                .unwrap_or_else(|| count_block_lines(blocks, mermaid_rows))
+            crate::tui::ui::rendered_callout_line_count(content).unwrap_or_else(|| {
+                if blocks.is_empty() {
+                    // Drawn from its raw content, a row a line.
+                    content.lines().count()
+                } else {
+                    count_block_lines(blocks, mermaid_rows)
+                }
+            })
         }
         Block::Table { rows, .. } => 4 + rows.len(),
         Block::Image { .. } => BLOCK_IMAGE_TOTAL_LINES,

@@ -258,6 +258,7 @@ impl App {
                     for _ in 0..count {
                         self.interactive_state.table_move_down(rows);
                     }
+                    self.scroll_to_interactive_element(self.content_viewport_height);
                     self.status_message = None;
                 } else {
                     // Normal interactive mode, move to next element
@@ -275,6 +276,7 @@ impl App {
                     for _ in 0..count {
                         self.interactive_state.table_move_up();
                     }
+                    self.scroll_to_interactive_element(self.content_viewport_height);
                     self.status_message = None;
                 } else {
                     // Normal interactive mode, move to previous element

@@ -347,12 +347,10 @@ pub fn render_table_row(
         if ctx.in_table_mode {
             let is_selected_row = ctx.selected_cell.map(|(r, _)| r) == Some(ctx.row_num);
             if is_selected_row && line_idx == 0 {
-                spans.push(Span::styled(
-                    "→ ",
-                    Style::default()
-                        .fg(ctx.theme.selection_indicator_fg)
-                        .add_modifier(Modifier::BOLD),
-                ));
+                // The pointer as it is drawn everywhere else. In its text
+                // color alone, which is chosen to read on its own
+                // background, it was all but invisible on the pane's.
+                spans.push(Span::styled("→ ", ctx.theme.marker_style()));
             } else {
                 spans.push(Span::raw("  "));
             }

@@ -82,7 +82,15 @@ impl App {
         if !std::mem::take(&mut self.pending_element_scroll) {
             return;
         }
-        let Some((start, end)) = self.current_element_rows() else {
+        // In a table it is the row the cursor is on that has to show. The
+        // table was scrolled to as a whole, which is its top, so the cursor
+        // walked off the bottom of the screen in any table taller than it.
+        let cursor_row = self
+            .interactive_state
+            .current_element()
+            .zip(self.interactive_state.selected_cell())
+            .and_then(|(element, (row, _))| self.content_view.table_row(element.id, row));
+        let Some((start, end)) = cursor_row.or_else(|| self.current_element_rows()) else {
             return;
         };
         let viewport = usize::from(self.content_viewport_height.max(1));

@@ -233,6 +233,20 @@ impl ContentView {
         view
     }
 
+    /// The rows that row `row` of the table `id` is drawn on, the header
+    /// being row 0, as `(first, past the last)`.
+    pub fn table_row(&self, id: ElementId, row: usize) -> Option<(usize, usize)> {
+        let region = self.blocks.iter().find(|region| region.id == id)?;
+        let RegionArea::Table(grid) = &region.area else {
+            return None;
+        };
+        let lines = grid.rows.get(row)?;
+        Some((
+            self.row_of_line(region.lines.start + lines.start),
+            self.row_of_line(region.lines.start + lines.end),
+        ))
+    }
+
     /// The element drawn at `column` of `row`, if a click there would do
     /// anything. Something inside a line (a link, a task's box) is found
     /// before the block it is in.

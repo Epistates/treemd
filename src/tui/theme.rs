@@ -260,14 +260,19 @@ fn ensure_contrast(fg: Color, on: Color, min: f64, mode: ColorMode) -> Color {
 }
 
 /// The color for text on a colored marker `on`: whichever of the theme's
-/// background, its brightest text, black and white reads best on it.
-fn text_on(on: Color, p: &Palette) -> Color {
+/// background, its brightest text, black and white reads best on it, as a
+/// terminal with `mode` colors shows them. They were chosen in 24-bit color
+/// whatever the terminal, so with 256 colors the mode chip, the pointer
+/// beside a selection and the current search match were sent as colors
+/// the terminal does not have.
+fn text_on(on: Color, p: &Palette, mode: ColorMode) -> Color {
     [
         p.bg,
         p.bright,
         Color::Rgb(0, 0, 0),
         Color::Rgb(255, 255, 255),
     ]
+    .map(|color| quantize(color, mode))
     .into_iter()
     .max_by(|a, b| {
         let ratio = |c: &Color| contrast(*c, on).unwrap_or(0.0);
@@ -335,16 +340,16 @@ impl Theme {
             code_fence: muted,
             title_bar_fg: accent,
             scrollbar_fg: q(p.overlay),
-            selection_indicator_fg: text_on(accent, p),
+            selection_indicator_fg: text_on(accent, p, mode),
             selection_indicator_bg: accent,
             link_fg: readable(p.link, bg, 4.5),
             link_selected_bg: accent,
-            link_selected_fg: text_on(accent, p),
+            link_selected_fg: text_on(accent, p, mode),
             table_border: q(p.overlay),
             search_match_bg: q(mix(p.yellow, p.bg, 0.3)),
             search_match_fg: readable(p.bright, q(mix(p.yellow, p.bg, 0.3)), 4.5),
             search_current_bg: yellow,
-            search_current_fg: text_on(yellow, p),
+            search_current_fg: text_on(yellow, p, mode),
             help_key_bg: surface,
             help_key_fg: key,
             help_desc_fg: muted,
@@ -578,16 +583,18 @@ impl Theme {
     /// background, its text, black and white contrasts most with it. For a
     /// terminal color, whose value is unknown, the theme's background.
     pub fn text_on(&self, bg: Color) -> Color {
-        [
-            self.background,
-            self.foreground,
-            Color::Rgb(0, 0, 0),
-            Color::Rgb(255, 255, 255),
-        ]
-        .into_iter()
-        .filter_map(|fg| contrast(fg, bg).map(|ratio| (ratio, fg)))
-        .max_by(|a, b| a.0.total_cmp(&b.0))
-        .map_or(self.background, |(_, fg)| fg)
+        // Black and white as the theme's own colors are given: from the
+        // 256 when they are, so no 24-bit color goes to a terminal that
+        // was not sent any other.
+        let (black, white) = match self.background {
+            Color::Indexed(_) => (Color::Indexed(16), Color::Indexed(231)),
+            _ => (Color::Rgb(0, 0, 0), Color::Rgb(255, 255, 255)),
+        };
+        [self.background, self.foreground, black, white]
+            .into_iter()
+            .filter_map(|fg| contrast(fg, bg).map(|ratio| (ratio, fg)))
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map_or(self.background, |(_, fg)| fg)
     }
 
     /// A popup's own colors: its background and its text. Setting only the
@@ -1241,6 +1248,26 @@ mod contrast_tests {
         );
         assert_eq!(theme.foreground, Color::Reset);
         assert_eq!(theme.heading_1, Color::Reset);
+    }
+
+    /// A theme for a 256-color terminal has no 24-bit color in it, nor does
+    /// what it derives while drawing. The text on a chip, on the pointer
+    /// beside a selection and on the current match was chosen in 24-bit
+    /// color whatever the terminal.
+    #[test]
+    fn a_256_color_theme_sends_no_24_bit_color() {
+        for name in ThemeName::all() {
+            let theme = Theme::for_terminal(name, ColorMode::Indexed256);
+            let fields = format!("{theme:?}");
+            assert!(!fields.contains("Rgb("), "{name:?}: {fields}");
+            for on in [theme.heading_1, theme.border_focused, theme.selection_bg] {
+                let text = theme.text_on(on);
+                assert!(
+                    !matches!(text, Color::Rgb(..)),
+                    "{name:?}: {text:?} on {on:?}"
+                );
+            }
+        }
     }
 
     /// The nearest of the 256 colors: the cube's levels are 0, 95, 135...,

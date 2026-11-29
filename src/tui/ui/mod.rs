@@ -952,17 +952,19 @@ fn render_mermaid_images(frame: &mut Frame, app: &mut App, area: Rect) {
             let max_msg_len = (inner.width as usize).saturating_sub(prefix.len());
             let truncated = util::truncate_with_ellipsis(error, max_msg_len);
             let error_line = Line::from(vec![
-                Span::styled("⚠ ", Style::default().fg(Color::Yellow)),
+                // In the theme's colors: a fixed yellow and gray ignored the
+                // theme, and `NO_COLOR`.
+                Span::styled("⚠ ", Style::default().fg(theme.heading_4)),
                 Span::styled(
                     format!("mermaid render failed: {}", truncated),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(theme.help_desc_fg),
                 ),
             ]);
             frame.render_widget(Paragraph::new(error_line), line_area);
         } else if app.mermaid_pending.contains(&hash) {
             let pending_line = Line::from(Span::styled(
                 "⧗ rendering mermaid diagram…",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme.help_desc_fg),
             ));
             frame.render_widget(Paragraph::new(pending_line), line_area);
         }
@@ -2751,7 +2753,7 @@ fn render_code_block(
             if lang_str == "mermaid" {
                 fence_spans.push(Span::styled(
                     " (enable 'mermaid' feature to render)",
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(theme.help_desc_fg),
                 ));
             }
 
@@ -2769,7 +2771,7 @@ fn render_code_block(
             if lang_str == "mermaid" {
                 label_spans.push(Span::styled(
                     " (enable 'mermaid' feature to render)",
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(theme.help_desc_fg),
                 ));
             }
 
@@ -2952,14 +2954,20 @@ fn render_block_to_lines(
                 lines.extend(callout_lines);
                 return lines;
             }
-            // Render blockquote with > prefix
-            let formatted = format_inline_markdown(content, theme);
-            let mut quote_spans = vec![Span::styled(
-                "│ ",
-                Style::default().fg(theme.blockquote_border),
-            )];
-            quote_spans.extend(formatted);
-            lines.push(Line::from(quote_spans));
+            // The quote's text is its blocks, so it is drawn from them, or
+            // from its raw content when the parser gave none. Both were
+            // drawn, so a quote in a list item or a `<details>` block
+            // showed its text twice, and what followed sat a row low.
+            if blocks.is_empty() {
+                for line in content.lines() {
+                    let mut quote_spans = vec![Span::styled(
+                        "│ ",
+                        Style::default().fg(theme.blockquote_border),
+                    )];
+                    quote_spans.extend(format_inline_markdown(line, theme));
+                    lines.push(Line::from(quote_spans));
+                }
+            }
 
             // Render nested blocks
             for nested in blocks {
@@ -3770,6 +3778,18 @@ mod tests {
     /// Drawing that whole run on the item's row printed `☐ outerinnerdeep`, so
     /// each row has to carry only its own text, and a nested task keeps its
     /// checkbox rather than becoming a bullet.
+    /// A quote inside a list item was drawn from its raw content and then
+    /// again from its blocks, so its text showed twice.
+    #[test]
+    fn a_quote_in_a_list_item_is_drawn_once() {
+        let rows = drawn_rows("- item\n\n  > quoted words\n\nafter\n", None);
+        let quoted = rows
+            .iter()
+            .filter(|row| row.contains("quoted words"))
+            .count();
+        assert_eq!(quoted, 1, "{rows:#?}");
+    }
+
     #[test]
     fn a_nested_list_draws_each_item_on_its_own_row() {
         assert_eq!(
@@ -4168,6 +4188,29 @@ mod screen_tests {
         let _ = app.execute_action(Action::Next);
         assert_eq!(app.selected_heading_text(), Some("A"));
         assert_eq!(app.content_scroll, 1);
+    }
+
+    /// In a table taller than the screen the cursor walked off the bottom:
+    /// the view followed the table as a whole, which is its top.
+    #[test]
+    fn the_view_follows_the_cursor_down_a_tall_table() {
+        let rows: String = (0..60).map(|i| format!("| row {i} | x |\n")).collect();
+        let mut app = app_with(&format!("# T\n\n| a | b |\n|---|---|\n{rows}"));
+        draw(&mut app, 80, 24);
+        app.enter_interactive_mode();
+        let _ = app.execute_action(Action::InteractiveActivate);
+        assert!(app.interactive_state.is_in_table_mode());
+        for _ in 0..40 {
+            let _ = app.execute_action(Action::InteractiveNext);
+        }
+        let screen = draw(&mut app, 80, 24);
+        assert!(app.content_scroll > 0);
+        assert!(
+            screen
+                .iter()
+                .any(|row| row.contains("→") && row.contains("row 39")),
+            "{screen:#?}"
+        );
     }
 
     /// Help scrolled by unwrapped lines and paged by the content pane's
