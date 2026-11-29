@@ -97,6 +97,10 @@ The mouse now reaches everything the keys do, the query language gains what its 
 - **The cell editor's title counts columns from 1**, as the status bar does. It read `column 1` for the second column
 - **The README's own `-s` example works**, and `[editor]`'s `editor_kind` and `args` are in it
 
+### Documentation
+
+- **The README covers this release**, with a new screenshot, and says how to turn on PowerShell and elvish completions, which already worked
+
 ### Internal
 
 - **`just release-preflight` checks how old each new dependency version is.** No crate version published in the last seven days goes into a release, which gives a compromised release of a dependency time to be found and yanked. `scripts/dependency-cooldown.sh` looks up every version that is new since the last tag. A version taken before its seven days, once its changes have been read, is listed in the script, as `toml_parser` 1.1.7 is for this release

@@ -151,22 +151,132 @@ See the [README](https://github.com/epistates/treemd) and [Install](#install).\n
 ## Install\n\n### Cargo\n\n```sh\ncargo install treemd\n```\n\n### Homebrew\n\n```sh\nbrew install treemd\n```\n\n\
 ## Configuration\n\n### Themes\n\nSeventeen of them.\n\n### Keybindings\n\nRemap any key.\n\n## License\n\nMIT\n";
 
+/// The README's first picture: a handbook a team might keep, open at one of
+/// its sections, with two parts of the outline folded.
+const HERO: &str = r##"# Atlas Handbook
+
+How the Atlas team builds, ships and runs the service.
+
+## Getting started
+
+### Access
+
+### Local setup
+
+### Your first week
+
+## Development
+
+### Branches and reviews
+
+### Testing
+
+#### Unit tests
+
+#### Integration tests
+
+### Code style
+
+## Deploying
+
+Every change reaches production through staging.
+
+### Staging
+
+### Production
+
+Production deploys run from `main` once staging has been **green for an hour**.
+
+> [!WARNING]
+> No deploys after 15:00 on a Friday without someone on call.
+
+- [x] Staging green for an hour
+- [x] Release notes posted
+- [ ] Support told what changes
+
+```bash
+atlas deploy --env production --tag v2.14.0
+atlas status --watch
+```
+
+| Region | Window (UTC) | Owner |
+|--------|--------------|-------|
+| eu-west | 06:00-08:00 | Platform |
+| us-east | 13:00-15:00 | Platform |
+| ap-south | 22:00-00:00 | SRE |
+
+If anything looks wrong, follow [Rollback](#rollback) and ask questions later.
+After a deploy, keep the [Dashboards](#dashboards) open for half an hour.
+
+### Rollback
+
+### Feature flags
+
+## Incidents
+
+### Severity levels
+
+### On-call
+
+### Postmortems
+
+## Observability
+
+### Dashboards
+
+### Alerts
+
+### Logs
+
+## Reference
+
+### Configuration
+
+### Environment variables
+
+## Glossary
+"##;
+
 fn app(theme: ThemeName) -> App {
     app_in(theme, ColorMode::Rgb)
 }
 
 fn app_in(theme: ThemeName, mode: ColorMode) -> App {
+    let mut app = app_on(SAMPLE, "README.md", theme, mode);
+    app.jump_to_heading(1);
+    app
+}
+
+fn app_on(markdown: &str, name: &str, theme: ThemeName, mode: ColorMode) -> App {
     let mut config = crate::Config::default();
     config.ui.theme = format!("{theme:?}");
-    let mut app = App::new(
-        crate::parser::parse_markdown(SAMPLE),
-        "README.md".into(),
-        std::path::PathBuf::from("README.md"),
+    App::new(
+        crate::parser::parse_markdown(markdown),
+        name.into(),
+        std::path::PathBuf::from(name),
         config,
         mode,
         false,
-    );
-    app.jump_to_heading(1);
+    )
+}
+
+/// The hero: `HERO` with "Getting started" and "Reference" folded and
+/// "Production" selected.
+fn hero() -> App {
+    let mut app = app_on(HERO, "HANDBOOK.md", ThemeName::OceanDark, ColorMode::Rgb);
+    let select = |app: &mut App, text: &str| {
+        let index = app
+            .outline_items
+            .iter()
+            .position(|item| item.text == text)
+            .unwrap_or_else(|| panic!("no heading {text:?} in the outline"));
+        app.jump_to_heading(index);
+    };
+    for folded in ["Getting started", "Reference"] {
+        select(&mut app, folded);
+        app.collapse();
+    }
+    select(&mut app, "Production");
     app
 }
 
@@ -228,6 +338,8 @@ fn screenshots() {
         let file = dir.join(format!("mono-{name}.svg"));
         std::fs::write(file, shot(&mut app, 120, 34)).unwrap();
     }
+    // The README's first picture.
+    std::fs::write(dir.join("hero.svg"), shot(&mut hero(), 120, 34)).unwrap();
     // A narrow terminal, where the footer has to choose.
     for (name, setup) in scenes {
         let mut app = app(ThemeName::OceanDark);
