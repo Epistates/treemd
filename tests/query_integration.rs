@@ -375,6 +375,36 @@ fn bare_filters_take_the_text_as_written() {
     assert_eq!(json(md, "[.h2[] | .text]"), [r#"["d-pad","dial"]"#]);
 }
 
+/// The guide says a bare filter takes punctuation as text, but one holding
+/// `,`, `|`, a quote or a bracket was read as query syntax and failed:
+/// `.h[Tips, Tricks]` with `Expected ']', found ','`.
+#[test]
+fn a_bare_filter_takes_any_punctuation_as_text() {
+    let md = "# Guide\n\n## Tips, Tricks\n\n## FAQ (new)\n\n## What's New\n\n## a|b\n\n\
+              ## Say \"hi\"\n\n## Array[T]\n\nSee [the {x} form](#a).\n";
+    for text in [
+        "Tips, Tricks",
+        "FAQ (new)",
+        "What's New",
+        "a|b",
+        "Say \"hi\"",
+        "Array[T]",
+    ] {
+        assert_eq!(run(md, &format!(".h[{text}] | text")), [text], "{text}");
+    }
+    assert_eq!(run(md, ".h[, tr] | text"), ["Tips, Tricks"]);
+    assert_eq!(run(md, ".link[{x}] | text"), ["the {x} form"]);
+    // After the filter the query goes on as usual.
+    assert_eq!(run(md, ".h[Array[T]][0] | .level"), ["2"]);
+    assert_eq!(
+        json(md, "[.h[Tips, Tricks] | text, .h[a|b] | text]"),
+        [r#"["Tips, Tricks","a|b"]"#]
+    );
+    // A quoted filter is a string as before, matching the whole text.
+    assert_eq!(run(md, r#".h["tips, tricks"] | text"#), ["Tips, Tricks"]);
+    assert_eq!(run(md, ".h['tips'] | text"), NOTHING);
+}
+
 /// `not .level == 2` was `(not .level) == 2`, which is never true.
 #[test]
 fn prefix_not_takes_a_comparison() {

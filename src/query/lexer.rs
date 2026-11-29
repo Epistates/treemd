@@ -167,6 +167,11 @@ impl<'a> Lexer<'a> {
     /// a quoted string or a single identifier is left to the ordinary
     /// tokens. Lexed one character at a time, `c++` was `c` and two `+`
     /// operators, `c#` an unexpected `#`, and `-d` lost its `-`.
+    ///
+    /// The word is whatever stands between the brackets. One holding `,`,
+    /// `|`, a quote or any kind of bracket used to be left to the ordinary
+    /// tokens as well, which no filter is made of, so `.h[Tips, Tricks]`
+    /// and `.h[What's New]` were parse errors.
     fn bare_filter_word(&self, open: usize, prev: Option<&Token>) -> Option<(String, usize)> {
         let prev = prev?;
         if !matches!(prev.kind, TokenKind::Ident(_) | TokenKind::RBracket)
@@ -174,7 +179,7 @@ impl<'a> Lexer<'a> {
         {
             return None;
         }
-        let close = open + self.input[open..].find(']')?;
+        let close = open + closing_bracket(&self.input[open..])?;
         let word = self.input[open..close].trim();
         let is_index = {
             let (start, end) = word.split_once(':').unwrap_or((word, ""));
@@ -186,11 +191,9 @@ impl<'a> Lexer<'a> {
             integer(start) && integer(end)
         };
         let single_identifier = word.chars().all(|c| c.is_alphanumeric() || c == '_');
-        if word.is_empty()
-            || is_index
-            || single_identifier
-            || word.contains(['[', '(', '{', '"', '\'', '|', ','])
-        {
+        // A string has its own token, with its own escapes.
+        let quoted = word.starts_with(['"', '\'']);
+        if word.is_empty() || is_index || single_identifier || quoted {
             return None;
         }
         Some((word.to_string(), close))
@@ -470,6 +473,22 @@ impl<'a> Lexer<'a> {
 
         Ok(token)
     }
+}
+
+/// Where in `rest`, the text after a `[`, the `]` that closes it is. Brackets
+/// opened on the way are closed first, so a filter can hold them:
+/// `.h[Array[T]]` filters on `Array[T]`.
+fn closing_bracket(rest: &str) -> Option<usize> {
+    let mut open = 0usize;
+    for (at, c) in rest.char_indices() {
+        match c {
+            '[' => open += 1,
+            ']' if open == 0 => return Some(at),
+            ']' => open -= 1,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Whether a `-` following the token `prev` should be lexed as the sign of a
@@ -755,6 +774,52 @@ mod tests {
         assert_eq!(tokenize_kinds("[a-b]")[1], TokenKind::Ident("a".into()));
         // Only a `[` right against the selector opens a filter.
         assert_eq!(tokenize_kinds(".h [c++]")[4], TokenKind::Plus);
+    }
+
+    /// Punctuation that also means something to a query is text in a bare
+    /// filter. Each of these was handed to the ordinary tokens and failed
+    /// to parse.
+    #[test]
+    fn test_bare_filter_word_holds_any_punctuation() {
+        let word = |q: &str| tokenize_kinds(q)[3].clone();
+        for text in [
+            "Tips, Tricks",
+            "FAQ (new)",
+            "What's New",
+            "a|b",
+            r#"Say "hi""#,
+            "{braces}",
+            "Array[T]",
+            "a[0][1]",
+        ] {
+            assert_eq!(
+                word(&format!(".h[{text}]")),
+                TokenKind::Ident(text.into()),
+                "{text}"
+            );
+        }
+        // The filter ends at its own bracket, and the query goes on.
+        assert_eq!(
+            tokenize_kinds(".h[Array[T]] | text")[4..],
+            [
+                TokenKind::RBracket,
+                TokenKind::Pipe,
+                TokenKind::Ident("text".into()),
+                TokenKind::Eof
+            ]
+        );
+        // A quoted filter is still a string, whatever it holds.
+        assert_eq!(word(r#".h["a]b"]"#), TokenKind::String("a]b".into()));
+        assert_eq!(word(".h['a, b']"), TokenKind::String("a, b".into()));
+        // And an array after a selector's own brackets is still an array.
+        assert_eq!(
+            tokenize_kinds(".h[a] | [1, 2]")[6..9],
+            [
+                TokenKind::LBracket,
+                TokenKind::Number(1.0),
+                TokenKind::Comma
+            ]
+        );
     }
 
     #[test]
