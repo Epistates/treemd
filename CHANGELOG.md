@@ -7,23 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+The mouse now reaches everything the keys do, and an audit of the whole program fixed what it found. Three of the fixes change what is written to a file, and they are first under Fixed. A few change behavior, and are under Changed.
+
 ### Added
 
 - **Everything the keys act on can be clicked.** A click selects what is under it, and a second click is Enter: a link is followed, an image opens, a code block is copied, a table cell is edited, a row of the link picker, the file picker, the command palette or the theme picker is opened. A click on a table cell selects that cell, where the keys have to walk to it. `Ctrl`+click, or `Alt`+click, selects and opens at once. Because the first click only selects, a stray one changes nothing, including the click that focuses a tmux pane, which tmux passes on
 - **Controls act on the first click.** A task's box ticks it, from reading mode and without leaving it. The arrow beside a heading folds it, and a `<details>` summary opens it. A key hint in the footer does what its key does, and an answer in a dialog gives it. A click beside a popup closes it; a dialog and the cell editor stay until they are answered
 - **Scrollbars and the border between the panes can be dragged.** The border resizes the outline to any width, for the session; `:sw` saves it
 - **The status bar shows where a link goes** while the pointer is over it, and for a selected link in interactive mode, which showed only its text
+- **Colors can be written as hex** in `[theme]`: `"#ff8800"`, or `"#f80"`. Written so, a color was taken for a name nobody knew and dropped without a word
+- **TOML front matter**, between two `+++` lines as Hugo and Zola write it, is front matter. Each `# comment` in it was listed as a heading of the document, and the block was shown as text where YAML's is hidden
+- **`-l -o json` has what comes before the first heading**, under `document.preamble`, and names the file it read in `metadata.source`, which was always null. The output is called the whole document and was built from the headings alone, so an introduction appeared nowhere in it and a document of no headings came out empty. Nothing else in the output changes, and `preamble` is left out when there is nothing before the first heading
 
 ### Changed
 
+- **`treemd -` is a piped document.** It reads stdin, but was known by the path `-`, a file like any other, so `curl ... | treemd -` could load an image by absolute path and follow links across the git repository, neither of which a piped document may do. `security.trust_piped_documents = true` allows both, as it does for `curl ... | treemd`
+- **A link with any scheme is external.** Only lower-case `http://` and `https://` were. `HTTP://example.com`, `ftp:`, `mailto:` and `//host/file` were relative files, so `.link[external]` missed them and following one looked for a file of that name. Only web links are opened, as before; the rest are copied
+- **`treemd` with no file opens the picker on a directory of folders.** It looked only for files named `.md` or `.markdown`, in that case, so a project whose documents are all under `docs/` was "no markdown files", as was a directory holding `README.MD`, though `treemd .` opened the picker on both
+- **`--query-output` needs `-q`.** Without one it printed the document and exited 0
+- **An unknown `tree_style` draws the compact tree, the default.** It drew the spaced one. `outline_width` is held between 10 and 80; past 100 it took more than the screen
 - **The wheel scrolls the text in interactive mode.** It moved the selection from element to element, as the arrow keys do there, so there was no way to read on with the mouse
+- **Going back to a file reads it again.** The history held each document as it was when it was left, so edits made since were missing and a save from there was refused as a change made on disk. A piped or fetched document, which cannot be read again, is kept. Folds, the bookmark and the place links may lead belong to the document, and no longer follow to the next one, where they folded and marked any heading of the same name
+- **A cancelled dialog goes back to the mode it was opened over.** Every dialog closed to reading mode, so cancelling the quit prompt from a table left the table's cursor set under a mode that could not move it, and cancelling over the link picker threw the picker away
+- **The command palette no longer binds `j` and `k`.** Letters are typed into its query before any binding is looked up, so they never moved the selection
 
 ### Fixed
 
+- **Ticking a task ticks that task.** It was found in the file by its text, among every line that looked like a task, so one with the same words in a nested item or a `<details>` block was ticked in its place, and the status said saved. A task whose text the match could not reproduce (a wikilink, inline HTML, bare asterisks) was "not found". A task is found by its place, as the parser reads the section, and nothing is written unless both readings of the section agree
+- **A cell edit goes to the table that was selected.** A table inside a `<details>` block was counted as a table of the section, so an edit to the table after it was written into the one inside
+- **A cell that changed while it was being edited is not overwritten.** A reload under the cell editor moved the edit to whatever cell had taken its row and column. A change on disk now waits for the editor to close
+- **Undo always undoes.** It found a cell again by its table, row and column, which failed once the edit itself had changed what the parser made of the table. The edit was dropped from the list with its text still in the document, where the next save wrote it
+- **A heading keeps a trailing `{...}` that is text.** `## GET /users/{id}` was listed as `GET /users/` and `-s 'GET /users/{id}'` found nothing; `## JSON {"a": 1}` was `JSON`. The parser reads any such block as heading attributes. It is attributes only when it is `#id`, `.class` and `key=value`
+- **One bad value in the config costs that value.** The file was read all at once, so `slug_style = "GitHub"`, or a number where a name belongs, lost every setting in it and every keybinding to the defaults. A theme, a tree style, a color mode or a color that names nothing is reported, where it was silently taken for a default. Values that are one of a few words are read in any case
+- **Code keeps its lines in a document with LaTeX.** With `latex_aggressive`, which is on by default, every line of a fenced block that started with a backslash and a letter was deleted: a Windows path, a regex, LaTeX shown as code. The README and the option's own comment said its default was off; they now say on
+- **The link picker no longer panics on going up to a parent section.** It kept the child's list of links over the parent's: a parent with fewer links indexed past the end, and one with more listed only the first few
+- **With the outline as a popup, the text on screen is the whole document's.** A heading left selected once the popup closed, by the todo filter, a link or a bookmark, put tasks outside it "not found", counted tables from the wrong line and brought front matter out of hiding
+- **A link to a heading and a bookmark work with the outline as a popup.** They selected the heading, which with the popup closed moved nothing. Filtering the outline opens the popup, where it filtered a list nobody could see
+- **The outline popup goes to the right heading past one in a quote.** The headings drawn were counted off against the document's, but a heading in a quote is not drawn as one, so every later heading was taken for the one before. In the raw view every jump went to the top
+- **An applied outline filter stays applied.** Folding a match, the todo filter or a reload put the whole outline back under a search bar that still said filtered, where `n` cycled every heading and `q` cleared the search instead of quitting
+- **A reload keeps the view where it was.** The scroll was restored against the number of lines in the source, so in a section of long paragraphs the view jumped up, to the top when the paragraphs were few. The same after an edit and on going back to a file
+- **A terminal too narrow for the outline gives the keys to the text.** Under 60 columns they still moved through the outline, unseen, changing section where the text should scroll
+- **Creating a file a link named, with edits unsaved, still asks about them.** The question was closed unanswered and the status said the file was opened
+- **A search no longer ends in an interactive mode left long before.** One opened from interactive mode goes back to it on `Esc`, and that was remembered after the search had moved on to the outline's filter
+- **`-s` says when several headings share the name**, with their lines; it reaches only the first. A heading in a quote came out with every line quoted but the first
 - **Dialogs show their last answer.** Every confirmation was one row too short, so the save and create dialogs never showed `Cancel`
 - **Moving the mouse no longer redraws the screen.** Every cell the pointer crossed drew a full frame
-- **The hint after resizing the outline names the right command.** It said `:w`, which saves edits to the file; the width is saved by `:sw`
+- **Scrolling a large document costs less.** The section shown was copied out of the document and hashed three times for every frame
+- **A status message that has run out goes while an image is decoding.** It stayed, and the loop polled every millisecond until the image was done
+- **A followed web link stays on the clipboard on X11.** It was copied through a clipboard made for the copy and dropped at once
+- **The hint after resizing the outline names the right command.** It said `:w`, which saves edits to the file; the width is saved by `:sw`. The hint before opening the editor named `u` for undo, which is `:u`
 - **The cell editor's title counts columns from 1**, as the status bar does. It read `column 1` for the second column
+- **The README's own `-s` example works**, and `[editor]`'s `editor_kind` and `args` are in it
 
 ## [0.11.0] - 2026-11-16
 
