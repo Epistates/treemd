@@ -5,6 +5,8 @@
 use std::fmt;
 use std::sync::Arc;
 
+use regex::Regex;
+
 /// A complete query consisting of one or more piped expressions.
 #[derive(Debug, Clone)]
 pub struct Query {
@@ -244,6 +246,9 @@ pub enum Filter {
 
     /// Type filter: `[anchor]`, `[external]` for links
     Type { type_name: String, span: Span },
+
+    /// Regex filter: `[/Chapter \d+/]`, compiled when the query is parsed
+    Regex { regex: Regex, span: Span },
 }
 
 /// Index operation for element access.

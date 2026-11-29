@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use super::ast::Span;
 use super::ast::*;
+use super::builtins::compiled_regex;
 use super::error::{QueryError, QueryErrorKind};
 use super::lexer::{Token, TokenKind};
 
@@ -994,6 +995,22 @@ fn parse_filter_or_index(p: &mut Parser) -> Result<(FilterOrIndex, Span), QueryE
             FilterOrIndex::Index(IndexOp::Single(-(n as i64))),
             start_span.merge(end_span),
         ));
+    }
+
+    // Regex filter. An invalid pattern is an error of the query, found
+    // here and not at the first element it is tried on.
+    if let TokenKind::Regex(pattern) = p.current_kind().clone() {
+        let pattern_span = p.current_span();
+        p.advance();
+        let end_span = p.current_span();
+        p.expect(&TokenKind::RBracket)?;
+        let regex = compiled_regex(&pattern).map_err(|mut error| {
+            error.0.span = pattern_span;
+            error.0.source = p.source.to_string();
+            error
+        })?;
+        let span = start_span.merge(end_span);
+        return Ok((FilterOrIndex::Filter(Filter::Regex { regex, span }), span));
     }
 
     // String filter (exact match)

@@ -1526,6 +1526,51 @@ fn a_bare_name_reads_a_property_the_input_has() {
     assert_eq!(run(GUIDE, ".link[external] | .type"), ["external"]);
 }
 
+/// A regex in a filter's brackets was read as literal text, which matched
+/// nothing, or failed to parse.
+#[test]
+fn a_regex_filter_selects_by_pattern() {
+    let md = "# Guide\n\n## Chapter 1\n\n```js\na\n```\n\n## Chapter 12\n\n```ts\nb\n```\n\n\
+              ## chapter 3\n\n```json\nc\n```\n\n## Appendix [A]\n\n```\nd\n```\n\n\
+              [docs](https://example.com/docs) and [home](/home).\n";
+    assert_eq!(
+        run(md, r".h[/Chapter \d+/] | text"),
+        ["Chapter 1", "Chapter 12"]
+    );
+    assert_eq!(run(md, r".h2[/^Chapter \d$/] | text"), ["Chapter 1"]);
+    // A regex minds case, unlike a text filter, unless it says otherwise.
+    assert_eq!(run(md, ".h[chapter] | count"), ["3"]);
+    assert_eq!(run(md, ".h[/chapter/] | text"), ["chapter 3"]);
+    assert_eq!(run(md, ".h[/(?i)chapter/] | count"), ["3"]);
+    // On code blocks it is tried on the language, as a text filter is.
+    assert_eq!(run(md, ".code[/^(js|ts)$/] | text"), ["a", "b"]);
+    assert_eq!(run(md, ".code[/^js/] | text"), ["a", "c"]);
+    assert_eq!(run(md, ".code[/./] | count"), ["3"]);
+    // A `]` in a character class does not end the filter.
+    assert_eq!(run(md, ".h[/[0-9]+$/] | count"), ["3"]);
+    assert_eq!(run(md, r".h[/\[[A-Z]\]/] | text"), ["Appendix [A]"]);
+    // On other elements it is tried on their text, and it combines with
+    // other filters, an index and a pipe.
+    assert_eq!(run(md, ".link[/^d/] | url"), ["https://example.com/docs"]);
+    assert_eq!(run(md, r".h[/\d/][chapter][-1] | text"), ["chapter 3"]);
+    assert_eq!(
+        run(md, r".h1 > .h2[/1/] | text"),
+        ["Chapter 1", "Chapter 12"]
+    );
+
+    // A pattern that is not a regex is an error of the query, with the
+    // pattern underlined.
+    let doc = parse_markdown(md);
+    let error = query::execute(&doc, ".h[/(/]").unwrap_err().to_string();
+    assert!(error.starts_with("error: Invalid regex '('"), "{error}");
+    assert!(
+        error.ends_with("1 | .h[/(/]\n       ^^^  invalid regex"),
+        "{error}"
+    );
+    // After anything but a selector it is not a filter.
+    run_err(md, ".h | .text[/a/]");
+}
+
 /// A function registered over an outline function's name is called.
 #[test]
 fn a_registered_function_replaces_an_outline_function() {

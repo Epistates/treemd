@@ -806,6 +806,17 @@ impl Engine {
                     _ => text_filter_matches(v, type_name, false),
                 })
                 .collect()),
+            // Tried on what a text filter is: a code block's language, and
+            // anything else's text. A regex minds case, as `matches` does.
+            Filter::Regex { regex, .. } => Ok(elements
+                .into_iter()
+                .filter(|v| match v {
+                    Value::Code(code) => {
+                        code.language.as_deref().is_some_and(|l| regex.is_match(l))
+                    }
+                    _ => regex.is_match(&v.to_text()),
+                })
+                .collect()),
         }
     }
 
