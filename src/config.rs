@@ -278,6 +278,8 @@ pub struct CustomThemeConfig {
     pub link_selected_fg: Option<ColorValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub table_border: Option<ColorValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning_fg: Option<ColorValue>,
     // Search highlighting
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search_match_bg: Option<ColorValue>,

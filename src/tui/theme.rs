@@ -138,6 +138,8 @@ pub struct Theme {
     pub link_selected_bg: Color,
     pub link_selected_fg: Color,
     pub table_border: Color,
+    /// Warning and caution callouts: their bar, icon and title.
+    pub warning_fg: Color,
     // Search highlighting
     pub search_match_bg: Color,
     pub search_match_fg: Color,
@@ -346,6 +348,7 @@ impl Theme {
             link_selected_bg: accent,
             link_selected_fg: text_on(accent, p, mode),
             table_border: q(p.overlay),
+            warning_fg: readable(p.yellow, bg, 3.0),
             search_match_bg: q(mix(p.yellow, p.bg, 0.3)),
             search_match_fg: readable(p.bright, q(mix(p.yellow, p.bg, 0.3)), 4.5),
             search_current_bg: yellow,
@@ -392,6 +395,7 @@ impl Theme {
             link_selected_bg: Color::Cyan,
             link_selected_fg: Color::Black,
             table_border: Color::DarkGray,
+            warning_fg: Color::Yellow,
             search_match_bg: Color::DarkGray,
             search_match_fg: Color::Yellow,
             search_current_bg: Color::Yellow,
@@ -447,6 +451,7 @@ impl Theme {
             link_selected_bg: color,
             link_selected_fg: color,
             table_border: color,
+            warning_fg: color,
             search_match_bg: color,
             search_match_fg: color,
             search_current_bg: color,
@@ -734,6 +739,7 @@ impl Theme {
         apply_color!(link_selected_bg);
         apply_color!(link_selected_fg);
         apply_color!(table_border);
+        apply_color!(warning_fg);
         // Search highlighting
         apply_color!(search_match_bg);
         apply_color!(search_match_fg);
@@ -1171,6 +1177,7 @@ mod contrast_tests {
             ("title", t.title_bar_fg, t.background, 3.0),
             ("bullet", t.list_bullet, t.background, 3.0),
             ("code fence", t.code_fence, t.background, 3.0),
+            ("warning callout", t.warning_fg, t.background, 3.0),
         ];
         for (level, color) in [
             t.heading_1,

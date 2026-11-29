@@ -497,7 +497,7 @@ search_match_bg = { rgb = [100, 100, 50] }
 | Borders and selection | `border_focused`, `border_unfocused`, `selection_bg`, `selection_fg`, `selection_indicator_fg`, `selection_indicator_bg`, `scrollbar_fg` |
 | Bars | `title_bar_fg`, `status_bar_bg`, `status_bar_fg`, `footer_bg` |
 | Code | `inline_code_fg`, `inline_code_bg`, `code_fence`, `code_block_bg` |
-| Quotes and tables | `blockquote_border`, `blockquote_fg`, `table_border` |
+| Quotes, callouts and tables | `blockquote_border`, `blockquote_fg`, `warning_fg`, `table_border` |
 | Links | `link_fg`, `link_selected_bg`, `link_selected_fg` |
 | Search | `search_match_bg`, `search_match_fg`, `search_current_bg`, `search_current_fg` |
 | Help and popups | `help_key_bg`, `help_key_fg`, `help_desc_fg` |

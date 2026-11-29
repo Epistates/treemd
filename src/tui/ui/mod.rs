@@ -2609,10 +2609,8 @@ fn callout_decoration(kind: &str, theme: &Theme) -> (&'static str, Color) {
         "NOTE" | "INFO" => ("ℹ", theme.link_fg),
         "TIP" | "HINT" | "SUCCESS" | "CHECK" | "DONE" => ("💡", theme.heading_3),
         "IMPORTANT" => ("❗", theme.heading_1),
-        "WARNING" | "ATTENTION" => ("⚠", theme.search_match_bg),
-        "CAUTION" | "DANGER" | "ERROR" | "BUG" | "FAILURE" | "FAIL" => {
-            ("🛑", theme.search_current_bg)
-        }
+        "WARNING" | "ATTENTION" => ("⚠", theme.warning_fg),
+        "CAUTION" | "DANGER" | "ERROR" | "BUG" | "FAILURE" | "FAIL" => ("🛑", theme.warning_fg),
         "QUESTION" | "FAQ" | "HELP" => ("❓", theme.heading_4),
         "EXAMPLE" => ("✏", theme.heading_5),
         "QUOTE" | "CITE" => ("❝", theme.blockquote_fg),
