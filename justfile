@@ -210,6 +210,12 @@ release-preflight VERSION:
         fail=1
     fi
 
+    # No dependency version under seven days old goes into a release. The
+    # script names each one that is and when it clears.
+    if ! scripts/dependency-cooldown.sh; then
+        fail=1
+    fi
+
     if ! cargo publish --dry-run --locked; then
         echo "cargo publish --dry-run failed"
         fail=1
