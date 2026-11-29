@@ -98,7 +98,7 @@ The mouse now reaches everything the keys do, the query language gains what its 
 
 ### Internal
 
-- **`just release-preflight` checks how old each new dependency version is.** No crate version published in the last seven days goes into a release, which gives a compromised release of a dependency time to be found and yanked. `scripts/dependency-cooldown.sh` looks up every version that is new since the last tag. `toml_parser` is held at 1.1.6 for this release
+- **`just release-preflight` checks how old each new dependency version is.** No crate version published in the last seven days goes into a release, which gives a compromised release of a dependency time to be found and yanked. `scripts/dependency-cooldown.sh` looks up every version that is new since the last tag. A version taken before its seven days, once its changes have been read, is listed in the script, as `toml_parser` 1.1.7 is for this release
 
 ## [0.11.0] - 2026-11-16
 
