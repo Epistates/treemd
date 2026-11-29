@@ -18,7 +18,7 @@ one that fails while running exits `5`.
 | `.list`               | All lists (a nested list is its own entry)  |
 | `.blockquote`, `.quote` | All blockquotes                           |
 | `.para`, `.p`         | All paragraphs                              |
-| `.frontmatter`, `.fm` | YAML front matter, as an object             |
+| `.frontmatter`, `.fm` | YAML or TOML front matter, as an object     |
 | `.`                   | The whole document                          |
 
 After a pipe, a selector applied to a heading looks only inside that heading's

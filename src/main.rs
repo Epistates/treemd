@@ -822,8 +822,10 @@ FILTERS & INDEXING
     .h2[Features]       h2s whose text contains "Features" (case-insensitive)
     .h2[Getting Started] A bare filter runs to the ], spaces included
     .h2["Install"]      h2s whose whole text is "Install" (case-insensitive)
+    .h2[/^API \d+$/]    h2s whose text matches a regex (minds case)
     .code[rust]         Code blocks by language (whole name, case-insensitive)
     .code[c++]          Also .code[c#], .code[objective-c]
+    .code[/^(js|ts)$/]  Code blocks whose language matches a regex
     .link[external]     Links by type: external, anchor, relative, wikilink
     .h2[0]              First h2
     .h2[-1]             Last h2
@@ -858,6 +860,7 @@ PIPES
     .h2 | count         Number of h2s
     .code | lang        Code block languages
     .link | url         Link URLs
+    .img | alt          A property by its bare name, where no function has it
 
     A collection function after a selector (or anything else that yields
     several values) runs once on all of them: count, length, first, last,
@@ -893,8 +896,17 @@ STRING FUNCTIONS
     slugify             URL-friendly slug
     lines, words, chars Count lines/words/characters
 
+OUTLINE FUNCTIONS
+    parent              The heading a heading is under
+    children            The headings directly under it
+    descendants         Every heading under it, at any depth
+    siblings            The other children of its parent
+    next, prev          The sibling after it, and the one before it
+    Each yields headings, or nothing: `.h1[0] | children | count`.
+
 TESTS
-    select(cond)        Keep the input when cond is true (alias: where, filter)
+    select(cond)        Keep the input when any value of cond is true
+                        (alias: where, filter)
     contains(s)         Text contains s, case-insensitive (alias: includes)
     startswith(s)       Text starts with s, case-insensitive
     endswith(s)         Text ends with s, case-insensitive
@@ -935,10 +947,12 @@ OPERATORS
 
 CONSTRUCTION & CONDITIONALS
     {title: .text, n: (.h | count)}     Object
+    {level, text}                       Short for {level: .level, text: .text}
     [.h2 | .text]                       Array
     if .level == 1 then "top" elif .level == 2 then "sub" else "deep" end
     With no else, a false condition passes the input through unchanged.
-    `,` separates whole queries (`.h1, .h2`); it is not allowed inside ( ).
+    `,` separates whole queries (`.h1, .h2`); inside ( ) it yields each
+    side in turn: `(.h1, .h2) | text`.
 
 EXAMPLES
     # List all h2 headings

@@ -1594,3 +1594,38 @@ fn a_registered_function_replaces_an_outline_function() {
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].to_text(), "mine");
 }
+
+/// A section is parsed on its own to find its images, tables and lists, and
+/// on its own an image written by reference, whose definition is under
+/// another heading, is not an image.
+#[test]
+fn a_section_finds_an_image_whose_definition_is_under_another_heading() {
+    let md = "# Doc\n\n## Tips, Tricks\n\n![logo][logo-ref] and ![inline](a.png)\n\n\
+              ## Links\n\n[logo-ref]: logo.png \"The logo\"\n[unused]: x.png\n";
+    assert_eq!(run(md, ".img | .src"), ["logo.png", "a.png"]);
+    assert_eq!(run(md, ".h2[Tips] | .img | .src"), ["logo.png", "a.png"]);
+    // The definitions are not text of the section they were given to.
+    assert_eq!(run(md, ".h2[Tips] | .para | count"), ["1"]);
+    assert_eq!(run(md, ".h2[Links] | .img | count"), ["0"]);
+}
+
+/// TOML front matter, as Hugo and Zola write it, is front matter to a query
+/// as YAML is.
+#[test]
+fn toml_front_matter_is_read_like_yaml() {
+    let md = "+++\ntitle = \"Post\"\ndraft = true\nweight = 3\ndate = 2026-11-29\n\
+              tags = [\"a\", \"b\"]\n\n[extra]\nauthor = \"N\"\n+++\n\n# Real\n";
+    assert_eq!(run(md, ".fm.title"), ["Post"]);
+    assert_eq!(run(md, ".fm.draft"), ["true"]);
+    assert_eq!(run(md, ".fm.weight + 1"), ["4"]);
+    assert_eq!(run(md, ".fm.date"), ["2026-11-29"]);
+    assert_eq!(run(md, ".fm.tags[]"), ["a", "b"]);
+    assert_eq!(run(md, ".fm.extra.author"), ["N"]);
+    assert_eq!(
+        run(md, ".fm | keys | .[]"),
+        ["date", "draft", "extra", "tags", "title", "weight"]
+    );
+    assert_eq!(run(md, ".h | text"), ["Real"]);
+    // What is not TOML is no front matter, and no error.
+    assert!(run("+++\nnot toml at all\n+++\n\n# H\n", ".fm | keys").is_empty());
+}

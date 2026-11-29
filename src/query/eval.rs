@@ -42,6 +42,9 @@ pub struct EvalContext {
     pub raw_content: String,
     /// How headings' `.slug` and `slugify` make slugs
     pub slug_style: SlugStyle,
+    /// The document's link reference definitions (`[logo]: logo.png`), as
+    /// they are written, one to a line, for a section parsed on its own.
+    reference_definitions: String,
 }
 
 impl EvalContext {
@@ -79,8 +82,33 @@ impl EvalContext {
             document,
             raw_content: doc.content.clone(),
             slug_style,
+            reference_definitions: reference_definitions(&doc.content),
         }
     }
+}
+
+/// Every link reference definition in `content`, as written, in the order
+/// they are written, one to a line.
+fn reference_definitions(content: &str) -> String {
+    // What a definition cannot be written without.
+    if !content.contains("]:") {
+        return String::new();
+    }
+    let options = pulldown_cmark::Options::ENABLE_TABLES
+        | pulldown_cmark::Options::ENABLE_STRIKETHROUGH
+        | pulldown_cmark::Options::ENABLE_TASKLISTS;
+    let parser = pulldown_cmark::Parser::new_ext(content, options);
+    let mut spans: Vec<std::ops::Range<usize>> = parser
+        .reference_definitions()
+        .iter()
+        .map(|(_, definition)| definition.span.clone())
+        .collect();
+    spans.sort_by_key(|span| span.start);
+    spans
+        .into_iter()
+        .filter_map(|span| content.get(span))
+        .flat_map(|definition| [definition.trim_end(), "\n"])
+        .collect()
 }
 
 /// Maximum evaluation recursion depth. Mirrors the parser's `MAX_DEPTH` and
@@ -678,12 +706,24 @@ impl Engine {
             // Images, tables, lists, paragraphs and blockquotes carry no
             // source position, so the section is parsed on its own. None of
             // them holds a line number for that to get wrong.
+            //
+            // It is parsed with the document's reference definitions after
+            // it. On its own, an image or a link written by reference,
+            // `![logo][logo-ref]`, whose definition sits under another
+            // heading was not one: `.h2[Tips] | .img` found nothing where
+            // `.img` found it.
             ElementKind::Image
             | ElementKind::Table
             | ElementKind::List
             | ElementKind::Blockquote
             | ElementKind::Paragraph => {
-                let section = extract_blocks(&self.context.raw_content[scope_start..scope_end]);
+                let slice = &self.context.raw_content[scope_start..scope_end];
+                let definitions = &self.context.reference_definitions;
+                let section = if definitions.is_empty() {
+                    extract_blocks(slice)
+                } else {
+                    extract_blocks(&format!("{slice}\n\n{definitions}"))
+                };
                 match kind {
                     ElementKind::Image => section.images.into_iter().map(Value::Image).collect(),
                     ElementKind::Table => section.tables.into_iter().map(Value::Table).collect(),
@@ -1642,6 +1682,11 @@ fn extract_frontmatter(doc: &Document) -> Option<IndexMap<String, Value>> {
 
     let block = &doc.content[crate::parser::frontmatter_range(&doc.content)?];
     let block = block.strip_prefix('\u{feff}').unwrap_or(block);
+    // TOML, between two `+++` lines as Hugo and Zola write it. It is front
+    // matter to the rest of treemd, and was an empty object here.
+    if block.starts_with("+++") {
+        return toml_frontmatter(block);
+    }
     if yaml_alias_count(block) > MAX_FRONTMATTER_ALIASES {
         return None;
     }
@@ -1658,6 +1703,34 @@ fn extract_frontmatter(doc: &Document) -> Option<IndexMap<String, Value>> {
         map.insert(k, json_to_value(v));
     }
     Some(map)
+}
+
+/// The keys of a TOML front matter block, its `+++` lines included, sorted
+/// as YAML's are. `None` when what is between the lines is not TOML.
+fn toml_frontmatter(block: &str) -> Option<IndexMap<String, Value>> {
+    fn value(v: &toml::Value) -> Value {
+        match v {
+            toml::Value::String(s) => Value::String(s.clone()),
+            toml::Value::Integer(n) => Value::Number(*n as f64),
+            toml::Value::Float(n) => Value::Number(*n),
+            toml::Value::Boolean(b) => Value::Bool(*b),
+            // A date reads as it is written.
+            toml::Value::Datetime(date) => Value::String(date.to_string()),
+            toml::Value::Array(items) => Value::Array(items.iter().map(value).collect()),
+            toml::Value::Table(table) => Value::Object(object(table)),
+        }
+    }
+    fn object(table: &toml::Table) -> IndexMap<String, Value> {
+        let mut keys: Vec<&String> = table.keys().collect();
+        keys.sort();
+        keys.into_iter()
+            .map(|key| (key.clone(), value(&table[key])))
+            .collect()
+    }
+
+    let inner = block.trim_end().strip_prefix("+++")?.strip_suffix("+++")?;
+    let table: toml::Table = inner.parse().ok()?;
+    Some(object(&table))
 }
 
 /// How many YAML aliases `yaml` uses: a `*` that starts a node, after a

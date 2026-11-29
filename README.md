@@ -388,7 +388,7 @@ tree_style = "compact"          # "compact" or "spaced", for --tree
 color_mode = "auto"             # "auto", "rgb", "256" or "none"
 
 [content]
-hide_frontmatter = true         # hide YAML frontmatter
+hide_frontmatter = true         # hide YAML (or TOML) frontmatter
 hide_latex = true               # hide $...$, $$...$$ and \begin{...}
 latex_aggressive = true         # also drop every line starting with \
 code_fences = "full"            # "full", "label" or "none"

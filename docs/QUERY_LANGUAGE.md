@@ -108,7 +108,7 @@ ordinary text filters, so `.h[external]` finds "External APIs".
 | `.list` | `.ul`, `.ol`, `.lists` | All lists |
 | `.blockquote` | `.quote`, `.bq` | All blockquotes |
 | `.para` | `.p`, `.paragraph` | All paragraphs |
-| `.frontmatter` | `.fm`, `.meta`, `.yaml` | YAML front matter, as an object |
+| `.frontmatter` | `.fm`, `.meta`, `.yaml` | YAML front matter, or TOML between `+++` lines, as an object |
 
 `.img` finds images written standalone, inline in a sentence, in a heading,
 inside a blockquote, wrapped in a link, and in a list item whether the list is
