@@ -31,23 +31,30 @@ matter's `image`.
 ```
 .h2[Features]        # h2s whose text contains "Features" (case-insensitive)
 .h2[Getting Started] # A bare filter can hold spaces and punctuation
+.h2[Tips, Tricks]    # Any punctuation: commas, quotes, |, ( ), [ ]
 .h2["Install"]       # h2s whose whole text is "Install" (case-insensitive)
+.h[/Chapter \d+/]    # Headings matching a regex (case-sensitive)
 .code[rust]          # Code blocks by language (whole name, case-insensitive)
 .code[c++]           # Also .code[c#], .code[objective-c]
+.code[/^(js|ts)$/]   # Code blocks whose language matches a regex
 .link[external]      # Links by type: external, anchor, relative, wikilink
 .h2[0]               # First h2
 .h2[-1]              # Last h2
 .h2[1:3]             # h2s at index 1 and 2
 .h2[:3]              # First 3 h2s
+.h2[1:][0]           # A second index picks from what the first left
 .h2[]                # Every h2
 .table[0].rows[][0]  # First cell of every row
 .fm["draft-of"]      # A key with a dash; also .fm."draft-of"
 .fm.tags[1:]         # A slice of an array is an array, as in jq
+.fm[]                # Each front matter value; also {a: 1} | .[]
 ```
 
 `[external]` and the other link types filter by type only on links; on
-headings they are ordinary text filters. A key that is missing from front
-matter or an object is `null`, so `.fm.draft // false` works.
+headings they are ordinary text filters. A regex filter is written between
+slashes and can hold `/` and `[0-9]`; use `(?i)` to ignore case. An invalid
+regex is a parse error (exit `3`). A key that is missing from front matter
+or an object is `null`, so `.fm.draft // false` works.
 
 ## Hierarchy Operators
 
@@ -58,7 +65,26 @@ matter or an object is `null`, so `.fm.draft // false` works.
 ```
 
 These work for every element kind: headings, code, links, images, tables,
-lists, paragraphs and blockquotes.
+lists, paragraphs and blockquotes. `>` is the hierarchy only between two
+selectors; anywhere else it is greater-than (`select(3 > .level)`).
+
+## Outline Functions
+
+From a heading, each yields headings as a stream, and nothing when there
+are none:
+
+```
+.h3 | parent | text          # The heading each h3 sits under
+.h1[0] | children | text     # Headings directly under the first h1
+.h1[0] | descendants | count # Every heading in its section
+.h2[0] | siblings | text     # The other children of the same parent
+.h2[0] | next | text         # The sibling after it; prev is the one before
+children | text              # On the document: the top-level headings
+```
+
+On anything but a heading (or, for `children` and `descendants`, the
+document) they are a type error. The `.children` and `.parent` properties
+give one value instead: an array, and a heading or `null`.
 
 ## Properties
 
@@ -83,6 +109,11 @@ default, or `github`, which also numbers repeated headings in `.slug`).
 Asking an element for a property it does not have is an error; a missing key on
 an object or front matter is `null`.
 
+After a pipe a property can be written without its dot, when no function has
+that name: `.img | alt`, `.h | level`, `.fm | title`. A function comes first,
+so `.link | type` is `link` (the kind of value) and `.link | .type` is
+`external`.
+
 ## Pipes and Streams
 
 ```
@@ -99,6 +130,11 @@ functions run once on the whole stream instead: `count`, `length`, `first`,
 `types`. So `.h | count` is the number of headings and `.h[Missing] | count`
 is `0`. The ordering ones hand back a stream, so `.h | sort_by(.level) | text`
 works. Given a single array, as in `[.h2] | count`, they work on that array.
+
+A stage that starts with a collection function takes the whole stream too:
+`.h | count > 3`, `.h | first.text`, `.h | sort_by(.level)[0]`,
+`.h | if count > 3 then "long" else "short" end`. Parentheses keep a function
+to each value: `.h | (count)`.
 
 ## Collection Functions
 
@@ -140,7 +176,7 @@ works. Given a single array, as in `[.h2] | count`, they work on that array.
 
 | Function         | Description                                    | Alias             |
 | ---------------- | ---------------------------------------------- | ----------------- |
-| `select(cond)`   | Keep the input if cond is true                 | `where`, `filter` |
+| `select(cond)`   | Keep the input if any value of cond is truthy  | `where`, `filter` |
 | `contains(s)`    | Contains substring, case-insensitive           | `includes`        |
 | `startswith(s)`  | Starts with prefix, case-insensitive           | `starts_with`     |
 | `endswith(s)`    | Ends with suffix, case-insensitive             | `ends_with`       |
@@ -178,22 +214,38 @@ the whole document.
 
 | Operator             | Meaning                                                     |
 | -------------------- | ----------------------------------------------------------- |
-| `==`, `!=`           | Equality; values of different types are never equal         |
+| `==`, `!=`           | Equality; values of different types are never equal, and objects are equal whatever order their keys are in |
 | `<`, `<=`, `>`, `>=` | Compare; across types, jq's order (null < bool < number < string < array < object) |
-| `and`, `or`, `not`   | Logic; `not .level == 2` is `not (.level == 2)`             |
+| `and`, `or`, `not`   | Logic; `not .level == 2` is `not (.level == 2)`; `and` and `or` skip a right side that cannot matter |
 | `+ - * / %`          | Arithmetic as in jq: `+` joins strings, arrays and objects, `-` removes array items, `/` splits a string. Other types are an error (exit `5`); `"x" + (.level \| tostring)` |
 | `a // b`             | `a`, or `b` when `a` is null, false, `0` or empty; binds tighter than a comparison, unlike jq |
+
+An operand that yields several values gives one result for each, as in jq:
+`.h2.text + "!"` is every h2's text, and `select(.children[].text == "API")`
+is true of a heading with any such child. An operand that yields nothing
+counts as `null`.
 
 ## Construction & Conditionals
 
 ```
 {title: .text, n: (.h | count)}       # Object
+{level, text}                         # Short for {level: .level, text: .text}
 [.h2 | .text]                         # Array
 if .level == 1 then "top" else "sub" end
+(.h1, .h2) | text                     # Each side in turn, then the pipe
 ```
 
-With no `else`, a false condition passes the input through. A comma separates
-whole queries (`.h1, .h2`); it is not allowed inside parentheses.
+With no `else`, a false condition passes the input through. A comma at the
+top level separates whole queries (`.h1 | text, .h2` is two queries); inside
+parentheses it yields each side in turn.
+
+## Errors
+
+An error prints the query with the part that failed underlined, for errors
+found while running as well as parse errors. A query that does not parse
+exits `3`, and one that fails while running exits `5`. A query nested more
+than 255 deep, a chain of more than about 4000 operators, or a value nested
+more than 256 deep is an error.
 
 ## Output
 
