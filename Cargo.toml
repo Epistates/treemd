@@ -8,7 +8,6 @@ license = "MIT"
 keywords = ["markdown", "tui", "viewer", "navigator", "pager"]
 categories = ["command-line-utilities", "text-processing"]
 repository = "https://github.com/epistates/treemd"
-homepage = "https://github.com/epistates/treemd"
 documentation = "https://docs.rs/treemd"
 readme = "README.md"
 rust-version = "1.90"
@@ -35,7 +34,8 @@ path = "src/main.rs"
 [dependencies]
 # CLI framework
 clap = { version = "4.6", features = ["derive"] }
-clap_complete = { version = "4.6", features = ["unstable-dynamic"] }
+# Only the dynamic completions use it, which the feature of that name turns on
+clap_complete = { version = "4.6", features = ["unstable-dynamic"], optional = true }
 clap_mangen = "0.3"
 
 # Remote document fetching (treemd <url>, treemd github:owner/repo)
@@ -119,7 +119,7 @@ resvg = { version = "0.50", optional = true }
 
 [features]
 default = ["unstable-dynamic", "mermaid"]
-unstable-dynamic = ["clap_complete/unstable-dynamic"]
+unstable-dynamic = ["dep:clap_complete"]
 mermaid = ["dep:mermaid-rs-renderer", "dep:resvg"]
 
 [profile.release]
