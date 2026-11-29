@@ -349,9 +349,7 @@ impl Engine {
         // `{p: 1} | .p` into every paragraph in the document. On the
         // document itself the selector still wins, so `.h2` and `. | .code`
         // select elements as they always have.
-        if !matches!(self.context.current, Value::Document(_))
-            && let Some(value) = self.context.current.get_property(name)
-        {
+        if let Some(value) = self.own_key(name) {
             let mut values = match value {
                 Value::Array(items) if index.is_some() || !filters.is_empty() => items,
                 other => vec![other],
@@ -381,6 +379,25 @@ impl Engine {
         }
 
         Ok(elements)
+    }
+
+    /// The key or property `name` of the current value, which a selector of
+    /// that name reads in place of selecting elements. The document has
+    /// none: on it the selector always wins.
+    fn own_key(&self, name: &str) -> Option<Value> {
+        if matches!(self.context.current, Value::Document(_)) {
+            return None;
+        }
+        self.context.current.get_property(name)
+    }
+
+    /// Whether `expr` is a selector that reads a key of the current value.
+    fn reads_key(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Element { name, .. } => self.own_key(name).is_some(),
+            Expr::Group { expr, .. } => self.reads_key(expr),
+            _ => false,
+        }
     }
 
     /// Every element of `kind` in the document.
@@ -880,8 +897,16 @@ impl Engine {
         parent: &Expr,
         child: &Expr,
         direct: bool,
-        _span: Span,
+        span: Span,
     ) -> Result<Vec<Value>, QueryError> {
+        // Between two keys `>` is greater-than. The parser reads
+        // `.code > .link` as a hierarchy, since both names are selectors,
+        // but on an object with those keys each reads its key, and the
+        // hierarchy of two numbers was nothing at all.
+        if direct && self.reads_key(parent) {
+            return self.eval_binary(BinaryOp::Gt, parent, child, span);
+        }
+
         // Evaluate parent expression
         let parent_values = self.eval_expr(parent)?;
 

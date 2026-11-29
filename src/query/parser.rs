@@ -272,16 +272,16 @@ fn parse_comparison_expr(p: &mut Parser) -> Result<Expr, QueryError> {
         } else if p.matches(&[TokenKind::Le]) {
             BinaryOp::Le
         } else if p.check(&TokenKind::Gt)
-            && !matches!(
-                p.tokens.get(p.pos + 1).map(|t| &t.kind),
-                Some(TokenKind::Gt)
-            )
-            && !matches!(
-                p.tokens.get(p.pos + 1).map(|t| &t.kind),
-                Some(TokenKind::Dot)
-            )
+            && !(is_element_selector(&left)
+                && matches!(
+                    p.tokens.get(p.pos + 1).map(|t| &t.kind),
+                    Some(TokenKind::Dot)
+                ))
         {
-            // Be careful not to consume > if it's >> (descendant) or > . (hierarchy)
+            // `>` is left for the hierarchy rule only after a selector and
+            // before a `.`, as in `.h1 > .h2`. Any `>` before a `.` used to
+            // be left for it, and that rule binds loosest of all, so
+            // `3 > .level and .level > 1` read as `3 > (.level and ...)`.
             p.advance();
             BinaryOp::Gt
         } else if p.matches(&[TokenKind::Ge]) {
@@ -1246,6 +1246,41 @@ mod tests {
                 query.expressions[0].stages[0]
             );
         }
+    }
+
+    /// `>` before a `.` was always left for the hierarchy rule, which binds
+    /// loosest, so it took everything after it as its right operand.
+    #[test]
+    fn test_gt_before_a_property_binds_tighter_than_and() {
+        for query in [
+            "3 > .level and .level > 1",
+            ".level > 1 and 3 > .level",
+            "true or 2 > .level",
+        ] {
+            let parsed = parse_str(query).unwrap();
+            let Expr::Binary { op, right, .. } = &parsed.expressions[0].stages[0] else {
+                panic!("{query}: expected Binary");
+            };
+            assert!(matches!(op, BinaryOp::And | BinaryOp::Or), "{query}");
+            assert!(
+                matches!(
+                    **right,
+                    Expr::Binary {
+                        op: BinaryOp::Gt,
+                        ..
+                    }
+                ),
+                "{query}"
+            );
+        }
+        let parsed = parse_str("not 2 > .level").unwrap();
+        assert!(matches!(
+            parsed.expressions[0].stages[0],
+            Expr::Unary {
+                op: UnaryOp::Not,
+                ..
+            }
+        ));
     }
 
     #[test]

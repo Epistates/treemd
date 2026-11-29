@@ -398,6 +398,46 @@ fn gt_between_non_selectors_is_comparison() {
     assert_eq!(run(md, ".h | select(2 > .level) | .text"), vec!["A"]);
 }
 
+/// A `>` before a `.` was left for the hierarchy rule whatever stood on its
+/// left, and that rule binds loosest of all. `3 > .level and .level > 1`
+/// read as `3 > (.level and .level > 1)`, which is true of every heading,
+/// and the other two orders matched nothing.
+#[test]
+fn greater_than_before_a_property_binds_tighter_than_and_or_and_not() {
+    let h2s = ["Install", "Usage", "API", "Sub"];
+    assert_eq!(
+        run(GUIDE, ".h | select(3 > .level and .level > 1) | text"),
+        h2s
+    );
+    assert_eq!(
+        run(GUIDE, ".h | select(.level > 1 and 3 > .level) | text"),
+        h2s
+    );
+    assert_eq!(
+        run(GUIDE, ".h | select(not 2 > .level) | text"),
+        ["Install", "Prereqs", "Usage", "API", "Sub"]
+    );
+    assert_eq!(run(GUIDE, ".h1 | 1 == 2 or 2 > .level"), ["true", "true"]);
+
+    // Between two selectors it is still the hierarchy.
+    assert_eq!(run(GUIDE, ".h1 > .h2 | text"), h2s);
+    assert_eq!(run(GUIDE, ".h2[Install] > .code | lang"), ["rust"]);
+    assert_eq!(run(GUIDE, ".h1[Title] > .code | lang"), NOTHING);
+}
+
+/// On an object whose keys are named like selectors, each name reads its
+/// key, so the `>` between them compares. It was evaluated as a hierarchy
+/// of two numbers and gave nothing.
+#[test]
+fn greater_than_between_two_keys_named_like_selectors_compares() {
+    assert_eq!(run(GUIDE, "{code: 3, link: 2} | .code > .link"), ["true"]);
+    assert_eq!(run(GUIDE, "{code: 1, link: 2} | .code > .link"), ["false"]);
+    assert_eq!(
+        run(GUIDE, "{code: 3, link: 2} | select(.code > .link) | .code"),
+        ["3"]
+    );
+}
+
 /// `.children` and `.parent` were documented and reported "Property not
 /// found".
 #[test]
