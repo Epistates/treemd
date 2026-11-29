@@ -3,6 +3,7 @@
 //! Executes parsed queries against markdown documents.
 
 use indexmap::IndexMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::ast::*;
@@ -1825,13 +1826,63 @@ fn add_values(a: &Value, b: &Value) -> Result<Value, QueryError> {
 fn sub_values(a: &Value, b: &Value) -> Result<Value, QueryError> {
     match (a, b) {
         (Value::Number(a), Value::Number(b)) => Ok(Value::Number(a - b)),
-        (Value::Array(a), Value::Array(b)) => Ok(Value::Array(
-            a.iter()
-                .filter(|item| !b.iter().any(|gone| values_equal(item, gone)))
-                .cloned()
-                .collect(),
-        )),
+        (Value::Array(a), Value::Array(b)) => {
+            let removed = Removed::new(b);
+            Ok(Value::Array(
+                a.iter()
+                    .filter(|item| !removed.holds(item))
+                    .cloned()
+                    .collect(),
+            ))
+        }
         _ => Err(cannot(a, b, "subtracted")),
+    }
+}
+
+/// The items an array subtraction takes away, indexed once.
+///
+/// Every item on the left used to be compared with every item on the
+/// right, and comparing two elements wrote both out as JSON each time:
+/// `[.h] - [.h2]` took 7 seconds at 2,500 headings and 25 at 5,000. Items
+/// are now looked up by the key that tells values apart.
+/// Numbers are kept aside in order, because `==` allows two numbers a
+/// rounding error and a key cannot.
+struct Removed {
+    keys: HashSet<String>,
+    numbers: Vec<f64>,
+}
+
+impl Removed {
+    fn new(items: &[Value]) -> Self {
+        let mut keys = HashSet::new();
+        let mut numbers = Vec::new();
+        for item in items {
+            match item {
+                // NaN equals nothing, and would break the ordering.
+                Value::Number(n) if n.is_nan() => {}
+                Value::Number(n) => numbers.push(*n),
+                other => {
+                    keys.insert(other.identity_key());
+                }
+            }
+        }
+        numbers.sort_by(f64::total_cmp);
+        Self { keys, numbers }
+    }
+
+    /// Whether some item taken away equals `item`, as `==` has it.
+    fn holds(&self, item: &Value) -> bool {
+        match item {
+            Value::Number(n) => {
+                let near = self
+                    .numbers
+                    .partition_point(|other| other - n <= -f64::EPSILON);
+                self.numbers
+                    .get(near)
+                    .is_some_and(|other| (other - n).abs() < f64::EPSILON)
+            }
+            other => self.keys.contains(&other.identity_key()),
+        }
     }
 }
 

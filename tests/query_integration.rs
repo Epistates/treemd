@@ -257,6 +257,36 @@ fn arithmetic_follows_jq() {
     );
 }
 
+/// Array subtraction compared every item on the left with every item on
+/// the right, writing both out as JSON for each pair. The 20,000 headings
+/// here would be 400 million pairs, which never finished. What it removes
+/// is what `==` calls equal, as before.
+#[test]
+fn array_subtraction_looks_each_item_up_once() {
+    let md: String = std::iter::once("# Top\n\n".to_string())
+        .chain((0..20_000).map(|i| format!("## Section {i}\n\n")))
+        .collect();
+    assert_eq!(run(&md, "[.h] - [.h2] | .[] | text"), ["Top"]);
+    assert_eq!(run(&md, "[.h | .line] - [.h2 | .line]"), ["1"]);
+    assert_eq!(run(&md, "[.h | text] - [.h1 | text] | count"), ["20000"]);
+
+    assert_eq!(json("", "[1, 2, 3, 2] - [2]"), ["[1,3]"]);
+    assert_eq!(
+        json(
+            "",
+            r#"[1, "1", null, false, [1], {a: 1}] - ["1", null, [1]]"#
+        ),
+        [r#"[1,false,{"a":1}]"#]
+    );
+    assert_eq!(json("", "[1, 2] - []"), ["[1,2]"]);
+    assert_eq!(json("", "[] - [1]"), ["[]"]);
+    // Numbers are taken away when `==` says they are equal, rounding
+    // error and all.
+    assert_eq!(run("", "0.1 + 0.2 == 0.3"), ["true"]);
+    assert_eq!(json("", "[0.1 + 0.2, 1, 5] - [0.3, 5]"), ["[1]"]);
+    assert_eq!(json("", "[1, 2, 3] - [2.5, 0, 3]"), ["[1,2]"]);
+}
+
 /// A key that is not there is null, as in jq, so a default works. It was an
 /// error, which `//` could not catch.
 #[test]
