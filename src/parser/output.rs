@@ -21,7 +21,20 @@ pub struct DocumentOutput {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocumentRoot {
     pub metadata: DocumentMetadata,
+    /// What comes before the first heading, front matter aside. Left out
+    /// when there is nothing there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preamble: Option<Preamble>,
     pub sections: Vec<Section>,
+}
+
+/// The text of a document before its first heading.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Preamble {
+    /// Where it starts in the document
+    pub position: Position,
+    /// Parsed content
+    pub content: Content,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

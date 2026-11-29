@@ -40,8 +40,41 @@ pub fn build_json_output_with(
         .collect();
 
     DocumentOutput {
-        document: DocumentRoot { metadata, sections },
+        document: DocumentRoot {
+            metadata,
+            preamble: build_preamble(doc),
+            sections,
+        },
     }
+}
+
+/// What the document says before its first heading, past any front matter.
+///
+/// The output is called the whole document, and was built from the headings
+/// alone: an introduction above the first heading appeared nowhere in it,
+/// and a document with no headings came out empty.
+fn build_preamble(doc: &Document) -> Option<Preamble> {
+    let end = doc
+        .headings
+        .first()
+        .map_or(doc.content.len(), |heading| heading.offset);
+    let start = super::frontmatter_range(&doc.content)
+        .map_or(0, |range| range.end)
+        .min(end);
+    let text = &doc.content[start..end];
+    let raw = text.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let offset = start + (text.len() - text.trim_start().len());
+    let line = 1 + doc.content[..offset].matches('\n').count();
+    Some(Preamble {
+        position: Position { line, offset },
+        content: Content {
+            raw: raw.to_string(),
+            blocks: parse_content(raw, line),
+        },
+    })
 }
 
 /// What each heading needs from the whole document, by heading index.
@@ -328,5 +361,30 @@ mod tests {
         let doc = parse_markdown(md);
         let out = build_json_output(&doc, None);
         assert!(out.document.sections[0].position.line >= 2);
+    }
+
+    /// The output was built from the headings alone, so what a document
+    /// says before its first heading appeared nowhere in it.
+    #[test]
+    fn what_comes_before_the_first_heading_is_in_the_output() {
+        let doc = parse_markdown("---\ntitle: t\n---\n\nintro text\n\n# A\n\nbody\n");
+        let out = build_json_output(&doc, None);
+        let preamble = out.document.preamble.expect("a preamble");
+        assert_eq!(preamble.content.raw, "intro text");
+        assert_eq!(preamble.position.line, 5);
+        assert_eq!(&doc.content[preamble.position.offset..][..5], "intro");
+        assert_eq!(out.document.sections.len(), 1);
+
+        // A document of no headings is all preamble.
+        let doc = parse_markdown("just text\n");
+        let out = build_json_output(&doc, None);
+        assert_eq!(out.document.preamble.unwrap().content.raw, "just text");
+        assert!(out.document.sections.is_empty());
+
+        // With nothing before the first heading the key is left out, so
+        // the output is what it was.
+        let doc = parse_markdown("# A\n\nbody\n");
+        let json = serde_json::to_string(&build_json_output(&doc, None)).unwrap();
+        assert!(!json.contains("preamble"), "{json}");
     }
 }

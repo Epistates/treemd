@@ -245,7 +245,7 @@ pub struct Cli {
     ///
     /// Example: -q '.h2' --query-output json
     #[arg(verbatim_doc_comment)]
-    #[arg(long = "query-output", value_name = "FORMAT")]
+    #[arg(long = "query-output", value_name = "FORMAT", requires = "query")]
     pub query_output: Option<String>,
 
     /// Exit with status 1 when the query matches nothing

@@ -408,35 +408,7 @@ impl InteractiveState {
                                                 ),
                                             };
 
-                                            let target = if let Some(wikilink_target) =
-                                                url.strip_prefix("wikilink:")
-                                            {
-                                                LinkTarget::WikiLink {
-                                                    target: wikilink_target.to_string(),
-                                                    alias: if text != wikilink_target {
-                                                        Some(text.clone())
-                                                    } else {
-                                                        None
-                                                    },
-                                                }
-                                            } else if let Some(anchor) = url.strip_prefix('#') {
-                                                LinkTarget::Anchor(anchor.to_string())
-                                            } else if url.starts_with("http://")
-                                                || url.starts_with("https://")
-                                            {
-                                                LinkTarget::External(url.clone())
-                                            } else if let Some((path, anchor)) = url.split_once('#')
-                                            {
-                                                LinkTarget::RelativeFile {
-                                                    path: path.into(),
-                                                    anchor: Some(anchor.to_string()),
-                                                }
-                                            } else {
-                                                LinkTarget::RelativeFile {
-                                                    path: url.into(),
-                                                    anchor: None,
-                                                }
-                                            };
+                                            let target = LinkTarget::from_url(url, text);
 
                                             self.elements.push(InteractiveElement {
                                                 id: nested_id,
@@ -473,33 +445,7 @@ impl InteractiveState {
                             };
 
                             // Parse link target
-                            let target = if let Some(wikilink_target) =
-                                url.strip_prefix("wikilink:")
-                            {
-                                // Wikilink parsed from [[target]] or [[target|alias]] syntax
-                                LinkTarget::WikiLink {
-                                    target: wikilink_target.to_string(),
-                                    alias: if text != wikilink_target {
-                                        Some(text.clone())
-                                    } else {
-                                        None
-                                    },
-                                }
-                            } else if let Some(anchor) = url.strip_prefix('#') {
-                                LinkTarget::Anchor(anchor.to_string())
-                            } else if url.starts_with("http://") || url.starts_with("https://") {
-                                LinkTarget::External(url.clone())
-                            } else if let Some((path, anchor)) = url.split_once('#') {
-                                LinkTarget::RelativeFile {
-                                    path: path.into(),
-                                    anchor: Some(anchor.to_string()),
-                                }
-                            } else {
-                                LinkTarget::RelativeFile {
-                                    path: url.into(),
-                                    anchor: None,
-                                }
-                            };
+                            let target = LinkTarget::from_url(url, text);
 
                             self.elements.push(InteractiveElement {
                                 id,
@@ -582,34 +528,7 @@ impl InteractiveState {
                                 let link_line = item_start_line + offset;
 
                                 // Parse link target
-                                let target = if let Some(wikilink_target) =
-                                    url.strip_prefix("wikilink:")
-                                {
-                                    // Wikilink parsed from [[target]] or [[target|alias]] syntax
-                                    LinkTarget::WikiLink {
-                                        target: wikilink_target.to_string(),
-                                        alias: if text != wikilink_target {
-                                            Some(text.clone())
-                                        } else {
-                                            None
-                                        },
-                                    }
-                                } else if let Some(anchor) = url.strip_prefix('#') {
-                                    LinkTarget::Anchor(anchor.to_string())
-                                } else if url.starts_with("http://") || url.starts_with("https://")
-                                {
-                                    LinkTarget::External(url.clone())
-                                } else if let Some((path, anchor)) = url.split_once('#') {
-                                    LinkTarget::RelativeFile {
-                                        path: path.into(),
-                                        anchor: Some(anchor.to_string()),
-                                    }
-                                } else {
-                                    LinkTarget::RelativeFile {
-                                        path: url.into(),
-                                        anchor: None,
-                                    }
-                                };
+                                let target = LinkTarget::from_url(url, text);
 
                                 self.elements.push(InteractiveElement {
                                     id,

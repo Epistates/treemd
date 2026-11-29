@@ -539,7 +539,19 @@ fn handle_cli_mode(args: &Cli, doc: &Document) {
                  for filtered JSON use -q, e.g. -q '.h2' --query-output json"
             );
         }
-        print_headings(&headings, &args.output, doc, args.line_numbers);
+        // The document is named as it was on the command line. One piped
+        // in has no name to give.
+        let source = args
+            .file
+            .first()
+            .filter(|file| file.as_path() != std::path::Path::new("-"));
+        print_headings(
+            &headings,
+            &args.output,
+            doc,
+            args.line_numbers,
+            source.map(|file| file.as_path()),
+        );
     }
 }
 
@@ -586,6 +598,7 @@ fn print_headings(
     format: &OutputFormat,
     doc: &Document,
     line_numbers: bool,
+    source: Option<&std::path::Path>,
 ) {
     match format {
         OutputFormat::Plain => {
@@ -609,7 +622,8 @@ fn print_headings(
         OutputFormat::Json => {
             // Use new nested JSON output with markdown intelligence
             let slug_style = treemd::Config::load().content.slug_style;
-            let json_output = parser::build_json_output_with(doc, None, slug_style);
+            // `metadata.source` was always null, whatever was read.
+            let json_output = parser::build_json_output_with(doc, source, slug_style);
             let json = serde_json::to_string_pretty(&json_output)
                 .expect("JSON serialization of document output should not fail");
             println!("{}", json);
@@ -691,13 +705,36 @@ fn extract_section(doc: &Document, section_name: &str) {
     // Use stored byte offsets instead of string-searching the rendered heading.
     // String search is wrong when the heading source has inline markdown
     // (e.g. `## **Bold** Section`) since heading.text is the stripped form.
-    let start = heading.offset;
     let index = doc
         .headings
         .iter()
-        .position(|h| h.offset == start)
+        .position(|h| h.offset == heading.offset)
         .expect("a found heading is one of the document's");
     let end = doc.section_end(index);
+    // From the start of the heading's line: a heading in a quote starts
+    // after its `>`, so the section came out with every line quoted but
+    // the first.
+    let start = doc.line_start_at(heading.offset);
+
+    // Several headings may share the name, and only the first is reachable
+    // by it. Say so, rather than print one of them as if it were the only.
+    let wanted = section_name.to_lowercase();
+    let lines = doc.heading_lines();
+    let namesakes: Vec<String> = doc
+        .headings
+        .iter()
+        .zip(&lines)
+        .filter(|(h, _)| h.text.to_lowercase() == wanted)
+        .map(|(_, line)| line.to_string())
+        .collect();
+    if namesakes.len() > 1 {
+        eprintln!(
+            "note: {} headings are named '{}', on lines {}; this is the first",
+            namesakes.len(),
+            section_name,
+            namesakes.join(", ")
+        );
+    }
 
     println!("{}", cli::terminal::display(doc.content[start..end].trim()));
 }

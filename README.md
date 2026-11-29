@@ -296,7 +296,7 @@ treemd -l --filter usage README.md  # headings containing "usage", any case
 treemd -l -L 2 README.md            # only ## headings
 treemd --tree README.md             # the headings as a tree
 treemd -l -n README.md              # each with its [start-end] line range
-treemd -s "Installation" README.md  # one section, heading included
+treemd -s "Install" README.md       # one section, heading included
 treemd --at-line 120 README.md      # the heading that line 120 is under
 treemd --count README.md            # headings per level
 treemd -l -o json README.md         # the whole document as JSON
@@ -399,6 +399,8 @@ enabled = true
 
 [editor]
 editor = "nvim"                 # instead of $VISUAL / $EDITOR
+# editor_kind = "VsCode"        # or name the editor's kind, to find it on PATH
+# args = ["--noplugin"]         # extra arguments, after the file and line
 
 [security]
 trust_piped_documents = false

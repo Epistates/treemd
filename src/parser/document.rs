@@ -220,7 +220,7 @@ impl Document {
     /// in a quote or list item (`> # Q`, `- # Q`) begins after the markers,
     /// and ending the section at the heading left a stray `>` or `-` at the
     /// end of the one before.
-    fn line_start_at(&self, offset: usize) -> usize {
+    pub fn line_start_at(&self, offset: usize) -> usize {
         self.content[..offset]
             .rfind(['\n', '\r'])
             .map_or(0, |i| i + 1)
