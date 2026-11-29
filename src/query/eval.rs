@@ -104,6 +104,9 @@ pub struct Engine {
     context: EvalContext,
     /// Current evaluation recursion depth (guarded in `eval_expr`).
     depth: usize,
+    /// The text of the query being run, which its spans index into. Empty
+    /// when the query was put together by hand.
+    source: Arc<str>,
 }
 
 impl Engine {
@@ -119,7 +122,29 @@ impl Engine {
             registry: Arc::new(registry),
             context,
             depth: 0,
+            source: Arc::from(""),
         }
+    }
+
+    /// An error of `kind`, at `span` of the query being run.
+    ///
+    /// Errors found while running a query were given their span but not
+    /// the query's text, and without the text there is nothing to point
+    /// at: they printed as one line, where a parse error shows the query
+    /// with the offending part underlined.
+    fn error(&self, kind: QueryErrorKind, span: Span) -> QueryError {
+        QueryError::new(kind, span, self.source.to_string())
+    }
+
+    /// `error`, placed at `span` unless it already says where it happened.
+    /// An operator or a function knows what went wrong, but not where in
+    /// the query it stands.
+    fn locate(&self, mut error: QueryError, span: Span) -> QueryError {
+        if error.0.source.is_empty() {
+            error.0.span = span;
+            error.0.source = self.source.to_string();
+        }
+        error
     }
 
     /// Make headings' `.slug`, and `slugify`, in `style` rather than the
@@ -159,6 +184,7 @@ impl Engine {
     }
 
     fn eval_piped(&mut self, piped: &PipedExpr) -> Result<Vec<Value>, QueryError> {
+        self.source = Arc::clone(&piped.source);
         let document = Value::Document(self.context.document.clone());
         self.eval_stages(&piped.stages, document)
     }
@@ -211,11 +237,7 @@ impl Engine {
                 // which a pipe evaluated as an expression would be.
                 self.depth += 1;
                 let out = if self.depth > MAX_EVAL_DEPTH {
-                    Err(QueryError::new(
-                        QueryErrorKind::RecursionLimit,
-                        stage.span(),
-                        String::new(),
-                    ))
+                    Err(self.error(QueryErrorKind::RecursionLimit, stage.span()))
                 } else {
                     self.run_stages(args, current, true)
                 };
@@ -393,11 +415,7 @@ impl Engine {
         self.depth += 1;
         if self.depth > MAX_EVAL_DEPTH {
             self.depth -= 1;
-            return Err(QueryError::new(
-                QueryErrorKind::RecursionLimit,
-                expr.span(),
-                String::new(),
-            ));
+            return Err(self.error(QueryErrorKind::RecursionLimit, expr.span()));
         }
         let result = self.eval_expr_inner(expr);
         self.depth -= 1;
@@ -750,13 +768,12 @@ impl Engine {
             // properties are fixed, and a wrong one is still an error.
             Ok(vec![Value::Null])
         } else {
-            Err(QueryError::new(
+            Err(self.error(
                 QueryErrorKind::PropertyNotFound {
                     property: name.to_string(),
                     on_type: current.kind().to_string(),
                 },
                 span,
-                String::new(),
             ))
         }
     }
@@ -787,13 +804,14 @@ impl Engine {
             // itself, so it is not evaluated here. With any other count
             // the arity check below rejects the call.
             if let (Some(form), [arg]) = (Form::of(&func), args) {
-                return bounded(match form {
+                let values = match form {
                     Form::Select => self.eval_select(arg),
                     Form::Any => self.eval_any_all(false, arg),
                     Form::All => self.eval_any_all(true, arg),
                     Form::SortBy => self.eval_sort_by(arg),
                     Form::GroupBy => self.eval_group_by(arg),
-                }?);
+                }?;
+                return bounded(values).map_err(|e| self.locate(e, span));
             }
 
             // Evaluate arguments
@@ -820,27 +838,25 @@ impl Engine {
                 eval_args.len()
             };
             if !func.accepts_arity(provided) {
-                return Err(QueryError::new(
+                return Err(self.error(
                     QueryErrorKind::InvalidArity {
                         function: name.to_string(),
                         expected: describe_arity(&func.arity),
                         found: provided,
                     },
                     span,
-                    String::new(),
                 ));
             }
 
-            bounded(func.call(&eval_args, &self.context)?)
+            func.call(&eval_args, &self.context)
+                .and_then(bounded)
+                .map_err(|e| self.locate(e, span))
         } else {
             // Unknown function
             let suggestions = self.registry.suggest_function(name);
-            Err(QueryError::new(
-                QueryErrorKind::UnknownFunction(name.to_string()),
-                span,
-                String::new(),
-            )
-            .with_suggestions(suggestions.into_iter().map(String::from).collect()))
+            Err(self
+                .error(QueryErrorKind::UnknownFunction(name.to_string()), span)
+                .with_suggestions(suggestions.into_iter().map(String::from).collect()))
         }
     }
 
@@ -1118,7 +1134,7 @@ impl Engine {
         op: BinaryOp,
         lefts: Vec<Value>,
         right: &Expr,
-        _span: Span,
+        span: Span,
     ) -> Result<Vec<Value>, QueryError> {
         let lefts = operand(lefts);
 
@@ -1163,7 +1179,8 @@ impl Engine {
                 let rights = operand(self.eval_expr(right)?);
                 for right in &rights {
                     for left in &lefts {
-                        results.push(apply_binary(op, left, right)?);
+                        let result = apply_binary(op, left, right);
+                        results.push(result.map_err(|e| self.locate(e, span))?);
                     }
                 }
             }
@@ -1176,7 +1193,7 @@ impl Engine {
         &mut self,
         op: UnaryOp,
         expr: &Expr,
-        _span: Span,
+        span: Span,
     ) -> Result<Vec<Value>, QueryError> {
         operand(self.eval_expr(expr)?)
             .into_iter()
@@ -1184,13 +1201,12 @@ impl Engine {
                 UnaryOp::Not => Ok(Value::Bool(!val.is_truthy())),
                 UnaryOp::Neg => match val {
                     Value::Number(n) => Ok(Value::Number(-n)),
-                    other => Err(QueryError::new(
+                    other => Err(self.error(
                         QueryErrorKind::InvalidOperation(format!(
                             "{} cannot be negated",
                             other.kind()
                         )),
-                        Span::default(),
-                        String::new(),
+                        span,
                     )),
                 },
             })
@@ -1200,7 +1216,7 @@ impl Engine {
     fn eval_object(
         &mut self,
         pairs: &[(String, Expr)],
-        _span: Span,
+        span: Span,
     ) -> Result<Vec<Value>, QueryError> {
         let mut obj = IndexMap::new();
 
@@ -1214,17 +1230,17 @@ impl Engine {
             obj.insert(key.clone(), value);
         }
 
-        bounded(vec![Value::Object(obj)])
+        bounded(vec![Value::Object(obj)]).map_err(|e| self.locate(e, span))
     }
 
-    fn eval_array(&mut self, elements: &[Expr], _span: Span) -> Result<Vec<Value>, QueryError> {
+    fn eval_array(&mut self, elements: &[Expr], span: Span) -> Result<Vec<Value>, QueryError> {
         let mut arr = Vec::new();
 
         for elem in elements {
             arr.extend(self.eval_expr(elem)?);
         }
 
-        bounded(vec![Value::Array(arr)])
+        bounded(vec![Value::Array(arr)]).map_err(|e| self.locate(e, span))
     }
 
     fn eval_conditional(

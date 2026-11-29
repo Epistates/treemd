@@ -2,6 +2,8 @@
 //!
 //! Parses tokens into an Abstract Syntax Tree (AST).
 
+use std::sync::Arc;
+
 use super::ast::Span;
 use super::ast::*;
 use super::error::{QueryError, QueryErrorKind};
@@ -64,6 +66,18 @@ impl<'a> Parser<'a> {
             return Err(self.too_tall());
         }
         Ok(())
+    }
+
+    /// The span from `start` through the last token read: the whole of an
+    /// expression that began at `start`.
+    ///
+    /// An expression's span used to be put together from those of its
+    /// parts, but `.` has no span of its own and answers with the first
+    /// character of the query, so `. + 1` anywhere was said to start at
+    /// column 0.
+    fn span_from(&self, start: Span) -> Span {
+        let last = &self.tokens[self.pos.saturating_sub(1)];
+        start.merge(last.span)
     }
 
     fn too_tall(&self) -> QueryError {
@@ -149,6 +163,12 @@ fn parse_query(p: &mut Parser) -> Result<Query, QueryError> {
         expressions.push(parse_piped_expr(p)?);
     }
 
+    // Each keeps the text it came from, for errors found while it runs.
+    let source: Arc<str> = Arc::from(p.source);
+    for expression in &mut expressions {
+        expression.source = Arc::clone(&source);
+    }
+
     if !p.is_at_end() {
         return Err(QueryError::new(
             QueryErrorKind::UnexpectedToken {
@@ -194,6 +214,7 @@ fn is_element_selector(expr: &Expr) -> bool {
 }
 
 fn parse_hierarchy_expr(p: &mut Parser) -> Result<Expr, QueryError> {
+    let start = p.current_span();
     let mut expr = parse_or_expr(p)?;
 
     // Handle hierarchy operators (> and >>).
@@ -208,36 +229,32 @@ fn parse_hierarchy_expr(p: &mut Parser) -> Result<Expr, QueryError> {
 
         if descendant {
             p.advance();
-            let start_span = expr.span();
             let child = parse_or_expr(p)?;
             p.built_on(left_height.max(p.height))?;
-            let end_span = child.span();
             expr = Expr::Hierarchy {
                 parent: Box::new(expr),
                 child: Box::new(child),
                 direct: false,
-                span: start_span.merge(end_span),
+                span: p.span_from(start),
             };
         } else if child_op {
             p.advance();
-            let start_span = expr.span();
             let right = parse_or_expr(p)?;
             p.built_on(left_height.max(p.height))?;
-            let end_span = right.span();
 
             if is_element_selector(&expr) && is_element_selector(&right) {
                 expr = Expr::Hierarchy {
                     parent: Box::new(expr),
                     child: Box::new(right),
                     direct: true,
-                    span: start_span.merge(end_span),
+                    span: p.span_from(start),
                 };
             } else {
                 expr = Expr::Binary {
                     op: BinaryOp::Gt,
                     left: Box::new(expr),
                     right: Box::new(right),
-                    span: start_span.merge(end_span),
+                    span: p.span_from(start),
                 };
             }
         } else {
@@ -249,20 +266,19 @@ fn parse_hierarchy_expr(p: &mut Parser) -> Result<Expr, QueryError> {
 }
 
 fn parse_or_expr(p: &mut Parser) -> Result<Expr, QueryError> {
+    let start = p.current_span();
     let mut left = parse_and_expr(p)?;
 
     while p.matches(&[TokenKind::Or]) {
-        let start_span = left.span();
         let left_height = p.height;
         let right = parse_and_expr(p)?;
         p.built_on(left_height.max(p.height))?;
-        let end_span = right.span();
 
         left = Expr::Binary {
             op: BinaryOp::Or,
             left: Box::new(left),
             right: Box::new(right),
-            span: start_span.merge(end_span),
+            span: p.span_from(start),
         };
     }
 
@@ -270,20 +286,19 @@ fn parse_or_expr(p: &mut Parser) -> Result<Expr, QueryError> {
 }
 
 fn parse_and_expr(p: &mut Parser) -> Result<Expr, QueryError> {
+    let start = p.current_span();
     let mut left = parse_equality_expr(p)?;
 
     while p.matches(&[TokenKind::And]) {
-        let start_span = left.span();
         let left_height = p.height;
         let right = parse_equality_expr(p)?;
         p.built_on(left_height.max(p.height))?;
-        let end_span = right.span();
 
         left = Expr::Binary {
             op: BinaryOp::And,
             left: Box::new(left),
             right: Box::new(right),
-            span: start_span.merge(end_span),
+            span: p.span_from(start),
         };
     }
 
@@ -291,6 +306,7 @@ fn parse_and_expr(p: &mut Parser) -> Result<Expr, QueryError> {
 }
 
 fn parse_equality_expr(p: &mut Parser) -> Result<Expr, QueryError> {
+    let start = p.current_span();
     let mut left = parse_comparison_expr(p)?;
 
     loop {
@@ -302,17 +318,15 @@ fn parse_equality_expr(p: &mut Parser) -> Result<Expr, QueryError> {
             break;
         };
 
-        let start_span = left.span();
         let left_height = p.height;
         let right = parse_comparison_expr(p)?;
         p.built_on(left_height.max(p.height))?;
-        let end_span = right.span();
 
         left = Expr::Binary {
             op,
             left: Box::new(left),
             right: Box::new(right),
-            span: start_span.merge(end_span),
+            span: p.span_from(start),
         };
     }
 
@@ -320,6 +334,7 @@ fn parse_equality_expr(p: &mut Parser) -> Result<Expr, QueryError> {
 }
 
 fn parse_comparison_expr(p: &mut Parser) -> Result<Expr, QueryError> {
+    let start = p.current_span();
     let mut left = parse_alt_expr(p)?;
 
     loop {
@@ -346,17 +361,15 @@ fn parse_comparison_expr(p: &mut Parser) -> Result<Expr, QueryError> {
             break;
         };
 
-        let start_span = left.span();
         let left_height = p.height;
         let right = parse_alt_expr(p)?;
         p.built_on(left_height.max(p.height))?;
-        let end_span = right.span();
 
         left = Expr::Binary {
             op,
             left: Box::new(left),
             right: Box::new(right),
-            span: start_span.merge(end_span),
+            span: p.span_from(start),
         };
     }
 
@@ -364,20 +377,19 @@ fn parse_comparison_expr(p: &mut Parser) -> Result<Expr, QueryError> {
 }
 
 fn parse_alt_expr(p: &mut Parser) -> Result<Expr, QueryError> {
+    let start = p.current_span();
     let mut left = parse_additive_expr(p)?;
 
     while p.matches(&[TokenKind::SlashSlash]) {
-        let start_span = left.span();
         let left_height = p.height;
         let right = parse_additive_expr(p)?;
         p.built_on(left_height.max(p.height))?;
-        let end_span = right.span();
 
         left = Expr::Binary {
             op: BinaryOp::Alt,
             left: Box::new(left),
             right: Box::new(right),
-            span: start_span.merge(end_span),
+            span: p.span_from(start),
         };
     }
 
@@ -385,6 +397,7 @@ fn parse_alt_expr(p: &mut Parser) -> Result<Expr, QueryError> {
 }
 
 fn parse_additive_expr(p: &mut Parser) -> Result<Expr, QueryError> {
+    let start = p.current_span();
     let mut left = parse_multiplicative_expr(p)?;
 
     loop {
@@ -396,17 +409,15 @@ fn parse_additive_expr(p: &mut Parser) -> Result<Expr, QueryError> {
             break;
         };
 
-        let start_span = left.span();
         let left_height = p.height;
         let right = parse_multiplicative_expr(p)?;
         p.built_on(left_height.max(p.height))?;
-        let end_span = right.span();
 
         left = Expr::Binary {
             op,
             left: Box::new(left),
             right: Box::new(right),
-            span: start_span.merge(end_span),
+            span: p.span_from(start),
         };
     }
 
@@ -414,6 +425,7 @@ fn parse_additive_expr(p: &mut Parser) -> Result<Expr, QueryError> {
 }
 
 fn parse_multiplicative_expr(p: &mut Parser) -> Result<Expr, QueryError> {
+    let start = p.current_span();
     let mut left = parse_unary_expr(p)?;
 
     loop {
@@ -427,17 +439,15 @@ fn parse_multiplicative_expr(p: &mut Parser) -> Result<Expr, QueryError> {
             break;
         };
 
-        let start_span = left.span();
         let left_height = p.height;
         let right = parse_unary_expr(p)?;
         p.built_on(left_height.max(p.height))?;
-        let end_span = right.span();
 
         left = Expr::Binary {
             op,
             left: Box::new(left),
             right: Box::new(right),
-            span: start_span.merge(end_span),
+            span: p.span_from(start),
         };
     }
 
@@ -502,22 +512,20 @@ fn parse_unary_expr_inner(p: &mut Parser) -> Result<Expr, QueryError> {
     if p.matches(&[TokenKind::Not]) {
         let expr = parse_equality_expr(p)?;
         p.built_on(p.height)?;
-        let end_span = expr.span();
         return Ok(Expr::Unary {
             op: UnaryOp::Not,
             expr: Box::new(expr),
-            span: start_span.merge(end_span),
+            span: p.span_from(start_span),
         });
     }
 
     if p.matches(&[TokenKind::Minus]) {
         let expr = parse_unary_expr(p)?;
         p.built_on(p.height)?;
-        let end_span = expr.span();
         return Ok(Expr::Unary {
             op: UnaryOp::Neg,
             expr: Box::new(expr),
-            span: start_span.merge(end_span),
+            span: p.span_from(start_span),
         });
     }
 
@@ -554,24 +562,29 @@ fn _pipe(p: &mut Parser, left: Expr, right: Expr, span: Span) -> Result<Expr, Qu
 }
 
 fn parse_postfix_expr(p: &mut Parser) -> Result<Expr, QueryError> {
+    let start = p.current_span();
     let mut expr = parse_primary_expr(p)?;
 
     loop {
-        if p.matches(&[TokenKind::Dot]) {
+        if p.check(&TokenKind::Dot) {
             // Property access on the *result of* `expr`, e.g. `.h2.text`.
             //
             // The property must be applied to each value produced by the left
             // expression, not to the whole document. Model that as a pipe:
             // `expr | .name`. (`_pipe` is the evaluator's piping special form,
             // and it save/restores `current` around each stage.)
-            let start_span = expr.span();
+            //
+            // The property's span is its own `.name`, which is where an
+            // error about it should point, and the pipe's the whole chain.
+            let dot_span = p.current_span();
+            p.advance();
             let (name, name_span) = parse_key(p)?;
 
             let property = Expr::Property {
                 name,
-                span: start_span.merge(name_span),
+                span: dot_span.merge(name_span),
             };
-            expr = _pipe(p, expr, property, start_span.merge(name_span))?;
+            expr = _pipe(p, expr, property, p.span_from(start))?;
         } else if p.check(&TokenKind::LBracket) {
             // Index: [0], [-1], [0:3], [], or a key: ["my-key"]
             let (filter_or_index, span) = parse_filter_or_index(p)?;
@@ -584,12 +597,11 @@ fn parse_postfix_expr(p: &mut Parser) -> Result<Expr, QueryError> {
                     exact: true,
                     ..
                 }) => {
-                    let start_span = expr.span();
                     let property = Expr::Property {
                         name: pattern,
-                        span: start_span.merge(span),
+                        span,
                     };
-                    expr = _pipe(p, expr, property, start_span.merge(span))?;
+                    expr = _pipe(p, expr, property, p.span_from(start))?;
                     continue;
                 }
                 FilterOrIndex::Filter(_) => {
@@ -610,7 +622,6 @@ fn parse_postfix_expr(p: &mut Parser) -> Result<Expr, QueryError> {
             // call that holds a list, which takes about twice the stack to
             // drop that a boxed operand does.
             p.built_on(p.height.max(2) + 1)?;
-            let start_span = expr.span();
             expr = Expr::Function {
                 name: "_index".to_string(),
                 args: vec![
@@ -643,7 +654,7 @@ fn parse_postfix_expr(p: &mut Parser) -> Result<Expr, QueryError> {
                         },
                     },
                 ],
-                span: start_span.merge(span),
+                span: p.span_from(start),
             };
         } else if p.check(&TokenKind::LParen) {
             // Function call with current expression as first argument
@@ -1087,7 +1098,7 @@ fn parse_array_literal(p: &mut Parser, start_span: Span) -> Result<Expr, QueryEr
 }
 
 /// One `if` or `elif` branch of a conditional: its condition, its `then`
-/// expression, where it starts, and the height of the taller of the two.
+/// expression, the span of the two, and the height of the taller.
 struct Branch {
     condition: Expr,
     then_branch: Expr,
@@ -1121,7 +1132,7 @@ fn parse_conditional(p: &mut Parser, start_span: Span) -> Result<Expr, QueryErro
         branches.push(Branch {
             condition,
             then_branch,
-            span: branch_span,
+            span: p.span_from(branch_span),
             height,
         });
         // Every branch is a level of the tree, so stop here rather than
@@ -1152,11 +1163,12 @@ fn parse_conditional(p: &mut Parser, start_span: Span) -> Result<Expr, QueryErro
     let mut else_branch = last_else.map(Box::new);
     while let Some(branch) = branches.pop() {
         p.built_on(branch.height.max(p.height))?;
-        let mut span = branch.span.merge(branch.then_branch.span());
         // The outermost conditional's span includes the `end`.
-        if branches.is_empty() {
-            span = span.merge(end_span);
-        }
+        let span = if branches.is_empty() {
+            branch.span.merge(end_span)
+        } else {
+            branch.span
+        };
         else_branch = Some(Box::new(Expr::Conditional {
             condition: Box::new(branch.condition),
             then_branch: Box::new(branch.then_branch),

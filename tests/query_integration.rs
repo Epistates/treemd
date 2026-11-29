@@ -889,6 +889,62 @@ fn string_repeat_overflow_errors_not_aborts() {
     run_err("# X\n", "\"x\" * 1e300");
 }
 
+/// The part of `q` that the error from running it underlines.
+fn underlined(md: &str, q: &str) -> String {
+    let doc = parse_markdown(md);
+    let error = query::execute(&doc, q).unwrap_err().to_string();
+    // The last such line: a regex error brings a caret line of its own.
+    let is_carets = |l: &&str| l.trim_start().starts_with('^');
+    let Some(carets) = error.lines().rev().find(is_carets) else {
+        panic!("no caret line in: {error}");
+    };
+    // The query line is printed after a four-column gutter, `1 | `.
+    let start = carets.find('^').unwrap() - 4;
+    let len = carets.matches('^').count();
+    q[start..start + len].to_string()
+}
+
+/// An error found while running a query printed as a single line. It had
+/// the span of what failed but not the query's text, so there was nothing
+/// to show it against, and an operator's error had no span at all.
+#[test]
+fn a_runtime_error_points_at_the_expression_that_failed() {
+    assert_eq!(underlined(GUIDE, ".h | .nme"), ".nme");
+    assert_eq!(underlined(GUIDE, ".h2.nme"), ".nme");
+    assert_eq!(underlined(GUIDE, ".h | bogus"), "bogus");
+    assert_eq!(underlined(GUIDE, ".h | count(1)"), "count(1)");
+    assert_eq!(underlined(GUIDE, "1 + (2 / 0)"), "2 / 0");
+    assert_eq!(underlined(GUIDE, "1 + 2 % 0 + 3"), "2 % 0");
+    assert_eq!(
+        underlined(GUIDE, r#".h1 | .level + "a""#),
+        r#".level + "a""#
+    );
+    assert_eq!(underlined(GUIDE, ".h1 | -.text"), "-.text");
+    assert_eq!(underlined(GUIDE, r#""x" * 1e300"#), r#""x" * 1e300"#);
+    // A function's own error is placed at the call.
+    assert_eq!(
+        underlined(GUIDE, r#".h | select(matches("("))"#),
+        r#"matches("(")"#
+    );
+    // `.` has no span of its own, and used to drag the span of whatever
+    // held it back to the first character of the query.
+    assert_eq!(underlined(GUIDE, ".h1 | .text | . + 1"), ". + 1");
+    assert_eq!(underlined(GUIDE, ".h1 | .text | 1 + ."), "1 + .");
+    assert_eq!(underlined(GUIDE, ".h1 | .text | -."), "-.");
+    // A value nested too deeply is reported where it was built.
+    let stages = " | [.]".repeat(257);
+    assert_eq!(underlined("", &format!("1{stages}")), "[.]");
+
+    // The whole message, as the command prints it.
+    let doc = parse_markdown(GUIDE);
+    let error = query::execute(&doc, ".h | .nme").unwrap_err().to_string();
+    assert_eq!(
+        error,
+        "error: Property 'nme' not found on heading\n  --> query\n  |\n\
+         1 | .h | .nme\n         ^^^^  no such property"
+    );
+}
+
 /// The expected count printed as a Rust range: "expects 0..=0 arguments".
 #[test]
 fn arity_errors_say_the_count_in_words() {
