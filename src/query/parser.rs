@@ -88,7 +88,8 @@ impl<'a> Parser<'a> {
             self.source.to_string(),
         )
         .with_help(format!(
-            "at most {MAX_HEIGHT} operators, indexes or elif branches can follow one another"
+            "a chain of operators, indexes or elif branches this long is a tree more than \
+             {MAX_HEIGHT} levels tall; split it into several queries"
         ))
     }
 
@@ -1480,7 +1481,12 @@ mod tests {
 
         let err = parse_str(&format!("{tallest}+1")).unwrap_err();
         assert!(matches!(err.0.kind, QueryErrorKind::RecursionLimit));
-        assert!(err.0.help.as_deref().is_some_and(|h| h.contains("4096")));
+        assert!(
+            err.0
+                .help
+                .as_deref()
+                .is_some_and(|h| h.contains("4096 levels tall"))
+        );
 
         // The height is the tree's, not one chain's: a chain can be the
         // first operand of another.
