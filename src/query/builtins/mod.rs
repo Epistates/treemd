@@ -465,51 +465,57 @@ fn fn_endswith(args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryEr
     Ok(vec![Value::Bool(result)])
 }
 
-/// How many compiled patterns [`compiled_regex`] keeps. A query uses a
-/// handful, and one whose pattern differs for every value gains nothing
-/// from keeping more.
+/// How many compiled patterns are kept. A query uses a handful, and one
+/// whose pattern differs for every value gains nothing from keeping more.
 const REGEX_CACHE_SIZE: usize = 32;
 
 thread_local! {
     static REGEX_CACHE: RefCell<HashMap<String, Regex>> = RefCell::new(HashMap::new());
 }
 
-/// The compiled regex for `pattern`, or the error for one that is invalid,
-/// rather than silently treating it as a non-match.
+/// Run `with` on the compiled regex for `pattern`, or give the error for a
+/// pattern that is invalid, rather than silently treating it as a
+/// non-match.
 ///
-/// Compiled once and kept. `matches` compiled its pattern for every value
-/// it was given, which with a class such as `\w` or `\d` in it is a third
-/// of a millisecond each time: `select(matches("^\\w+ \\d+$"))` took 7
-/// seconds over 20,000 headings.
-pub(crate) fn compiled_regex(pattern: &str) -> Result<Regex, QueryError> {
+/// The regex is compiled once and kept. `matches` compiled its pattern for
+/// every value it was given, which with a class such as `\w` or `\d` in it
+/// is a third of a millisecond each time: `select(matches("^\\w+ \\d+$"))`
+/// took 7 seconds over 20,000 headings. It is used where it is kept, too:
+/// a clone starts with empty scratch space, and filling that for each
+/// value cost more than the match.
+fn with_regex<T>(pattern: &str, with: impl FnOnce(&Regex) -> T) -> Result<T, QueryError> {
     REGEX_CACHE.with_borrow_mut(|cache| {
-        if let Some(regex) = cache.get(pattern) {
-            return Ok(regex.clone());
+        if !cache.contains_key(pattern) {
+            let regex = Regex::new(pattern).map_err(|e| {
+                QueryError::new(
+                    QueryErrorKind::InvalidRegex {
+                        pattern: pattern.to_string(),
+                        error: e.to_string(),
+                    },
+                    Span::default(),
+                    String::new(),
+                )
+            })?;
+            if cache.len() >= REGEX_CACHE_SIZE {
+                cache.clear();
+            }
+            cache.insert(pattern.to_string(), regex);
         }
-        let regex = Regex::new(pattern).map_err(|e| {
-            QueryError::new(
-                QueryErrorKind::InvalidRegex {
-                    pattern: pattern.to_string(),
-                    error: e.to_string(),
-                },
-                Span::default(),
-                String::new(),
-            )
-        })?;
-        if cache.len() >= REGEX_CACHE_SIZE {
-            cache.clear();
-        }
-        cache.insert(pattern.to_string(), regex.clone());
-        Ok(regex)
+        Ok(with(&cache[pattern]))
     })
+}
+
+/// The compiled regex for `pattern`, to keep, as a regex filter does.
+pub(crate) fn compiled_regex(pattern: &str) -> Result<Regex, QueryError> {
+    with_regex(pattern, Regex::clone)
 }
 
 fn fn_matches(args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryError> {
     let input = args.first().unwrap_or(&Value::Null);
     let pattern = args.get(1).map(|v| v.to_text()).unwrap_or_default();
-    let re = compiled_regex(&pattern)?;
+    let matched = with_regex(&pattern, |regex| regex.is_match(&input.to_text()))?;
 
-    Ok(vec![Value::Bool(re.is_match(&input.to_text()))])
+    Ok(vec![Value::Bool(matched)])
 }
 
 fn fn_has(args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryError> {
