@@ -45,6 +45,8 @@ fn release_terminal(mouse_captured: bool) -> Result<()> {
     let _ = stdout().execute(crossterm::cursor::Show);
     if mouse_captured {
         let _ = stdout().execute(DisableMouseCapture);
+        // What the mouse reported meanwhile is not the editor's to read.
+        tty::discard_pending_input();
     }
     tty::suspend_raw_mode()?;
     Ok(())

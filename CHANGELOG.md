@@ -85,6 +85,7 @@ The mouse now reaches everything the keys do, the query language gains what its 
 - **The mermaid status lines and the pointer beside a table's row follow the theme.** The first were a fixed yellow and gray, with `NO_COLOR` too, and the pointer was all but invisible on a dark theme
 - **Dialogs show their last answer.** Every confirmation was one row too short, so the save and create dialogs never showed `Cancel`
 - **Moving the mouse no longer redraws the screen.** Every cell the pointer crossed drew a full frame
+- **Quitting with the mouse moving leaves nothing on the command line.** The terminal goes on reporting the pointer until it has read the request to stop, and what it sent meanwhile was left for the shell, which printed it: `35;104;23M` after `q`. An editor opened with `e` and the shell after Ctrl+Z were given the same. It is read and thrown away before the terminal is handed back
 - **Scrolling a large document costs less.** The section shown was copied out of the document and hashed three times for every frame
 - **A status message that has run out goes while an image is decoding.** It stayed, and the loop polled every millisecond until the image was done
 - **A followed web link stays on the clipboard on X11.** It was copied through a clipboard made for the copy and dropped at once
