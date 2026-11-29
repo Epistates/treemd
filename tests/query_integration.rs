@@ -163,6 +163,22 @@ fn index_applies_to_each_array_in_a_stream() {
     );
 }
 
+/// A second index on a selector replaced the first, so `.h2[1:][0]` was
+/// `.h2[0]`.
+#[test]
+fn a_second_index_applies_to_what_the_first_one_left() {
+    assert_eq!(run(GUIDE, ".h2[1:][0] | text"), ["Usage"]);
+    assert_eq!(run(GUIDE, ".h2[1:][1:] | text"), ["API", "Sub"]);
+    assert_eq!(run(GUIDE, ".h2[-2:][-1] | text"), ["Sub"]);
+    assert_eq!(run(GUIDE, ".h2[1:][] | text"), ["Usage", "API", "Sub"]);
+    assert_eq!(run(GUIDE, ".h2[0][0] | text"), ["Install"]);
+    assert_eq!(run(GUIDE, ".h2[0][1] | text"), NOTHING);
+    // Front matter is one value, and an index picks from it as before.
+    assert_eq!(run(GUIDE, ".fm[0] | keys"), ["draft\ntags\ntitle"]);
+    assert_eq!(run(GUIDE, ".fm[-1] | keys"), ["draft\ntags\ntitle"]);
+    assert_eq!(run(GUIDE, ".fm[1:]"), NOTHING);
+}
+
 /// `nth(-1e300)` overflowed negating the saturated index (a panic in debug
 /// builds, the first element in release), and any index too far back gave
 /// the first element.

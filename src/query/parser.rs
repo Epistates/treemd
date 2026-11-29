@@ -530,62 +530,46 @@ fn parse_postfix_expr(p: &mut Parser) -> Result<Expr, QueryError> {
                 }
             };
 
-            // Apply index to current expression
-            // For now, we handle this in evaluation
-            if let Expr::Element {
-                kind,
-                name,
-                filters,
-                index: _,
-                span: elem_span,
-            } = expr
-            {
-                expr = Expr::Element {
-                    kind,
-                    name,
-                    filters,
-                    index: Some(index),
-                    span: elem_span.merge(span),
-                };
-            } else {
-                // Create a synthetic index expression
-                // This will be handled in evaluation
-                let start_span = expr.span();
-                expr = Expr::Function {
-                    name: "_index".to_string(),
-                    args: vec![
-                        expr,
-                        match index {
-                            IndexOp::Single(n) => Expr::Literal {
-                                value: Literal::Number(n as f64),
-                                span,
-                            },
-                            IndexOp::Slice { start, end } => Expr::Array {
-                                elements: vec![
-                                    Expr::Literal {
-                                        value: start
-                                            .map(|n| Literal::Number(n as f64))
-                                            .unwrap_or(Literal::Null),
-                                        span,
-                                    },
-                                    Expr::Literal {
-                                        value: end
-                                            .map(|n| Literal::Number(n as f64))
-                                            .unwrap_or(Literal::Null),
-                                        span,
-                                    },
-                                ],
-                                span,
-                            },
-                            IndexOp::Iterate => Expr::Literal {
-                                value: Literal::Null,
-                                span,
-                            },
+            // An index here applies to what `expr` yields, so it is its
+            // own node, which the evaluator handles. A selector takes its
+            // first index where it is parsed. A second one used to be
+            // folded into the selector in place of the first, so
+            // `.h2[1:][0]` was `.h2[0]`.
+            let start_span = expr.span();
+            expr = Expr::Function {
+                name: "_index".to_string(),
+                args: vec![
+                    expr,
+                    match index {
+                        IndexOp::Single(n) => Expr::Literal {
+                            value: Literal::Number(n as f64),
+                            span,
                         },
-                    ],
-                    span: start_span.merge(span),
-                };
-            }
+                        IndexOp::Slice { start, end } => Expr::Array {
+                            elements: vec![
+                                Expr::Literal {
+                                    value: start
+                                        .map(|n| Literal::Number(n as f64))
+                                        .unwrap_or(Literal::Null),
+                                    span,
+                                },
+                                Expr::Literal {
+                                    value: end
+                                        .map(|n| Literal::Number(n as f64))
+                                        .unwrap_or(Literal::Null),
+                                    span,
+                                },
+                            ],
+                            span,
+                        },
+                        IndexOp::Iterate => Expr::Literal {
+                            value: Literal::Null,
+                            span,
+                        },
+                    },
+                ],
+                span: start_span.merge(span),
+            };
         } else if p.check(&TokenKind::LParen) {
             // Function call with current expression as first argument
             // This handles: expr | func(args) where func might already be parsed
