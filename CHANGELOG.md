@@ -50,6 +50,14 @@ The mouse now reaches everything the keys do, and an audit of the whole program 
 - **Creating a file a link named, with edits unsaved, still asks about them.** The question was closed unanswered and the status said the file was opened
 - **A search no longer ends in an interactive mode left long before.** One opened from interactive mode goes back to it on `Esc`, and that was remembered after the search had moved on to the outline's filter
 - **`-s` says when several headings share the name**, with their lines; it reaches only the first. A heading in a quote came out with every line quoted but the first
+- **A picture that is not drawn takes no room.** Rows were reserved for every image and every mermaid block, drawn or not. A badge fetched from the web, or any image with `--no-images` or in a terminal without graphics, left thirteen blank rows under its paragraph and nothing to say what it was; a mermaid block left its header and up to a hundred and twenty, with its source nowhere to be read. An image that is not drawn is named by its alt text on the line it is written in, and a mermaid block that is not drawn, or could not be, is shown as its source. A diagram that fails says why in the status bar
+- **A mermaid block in a list item or a `<details>` block is no longer painted over the text after it.** It is drawn as code there, but was measured as a diagram, twenty-five rows and more where four were drawn
+- **A quote inside a list item, a `<details>` block or another quote is drawn once.** Its text showed twice, and what followed sat a row low
+- **A table's widest code cell is not wrapped.** The backticks around inline code are not drawn, and wrapping counted them, so in every column the widest code cell broke: `--verbose` came out as `--verbos` and `e`, neither styled as code
+- **The view follows the cursor down a table.** In a table taller than the screen the cursor walked off the bottom, the view having followed the table as a whole
+- **A 256-color terminal is sent only its 256 colors.** The text on a chip, on the pointer beside a selection and on the current search match was chosen in 24-bit color whatever the terminal
+- **Half-width katakana wraps where the pane ends.** Its sound marks take a cell each on screen and were counted as none, so its rows ran to twice the pane's width and lost their right half
+- **The mermaid status lines and the pointer beside a table's row follow the theme.** The first were a fixed yellow and gray, with `NO_COLOR` too, and the pointer was all but invisible on a dark theme
 - **Dialogs show their last answer.** Every confirmation was one row too short, so the save and create dialogs never showed `Cancel`
 - **Moving the mouse no longer redraws the screen.** Every cell the pointer crossed drew a full frame
 - **Scrolling a large document costs less.** The section shown was copied out of the document and hashed three times for every frame
