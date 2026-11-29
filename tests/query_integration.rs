@@ -179,6 +179,27 @@ fn a_second_index_applies_to_what_the_first_one_left() {
     assert_eq!(run(GUIDE, ".fm[1:]"), NOTHING);
 }
 
+/// `[]` is iteration, and on an object that is its values, as in jq.
+/// `{a: 1, b: 2} | .[]` and `.fm[]` handed the object back whole.
+#[test]
+fn empty_brackets_run_through_the_values_of_an_object() {
+    assert_eq!(run("", "{a: 1, b: 2} | .[]"), ["1", "2"]);
+    assert_eq!(run(GUIDE, ".fm[]"), ["false", "rust\ncli", "Demo"]);
+    assert_eq!(
+        run(GUIDE, ".fm | .[] | type"),
+        ["boolean", "array", "string"]
+    );
+    assert_eq!(run(GUIDE, ".fm[] | count"), ["3"]);
+    assert_eq!(run("", "{k: {b: 1, c: 2}} | .k[]"), ["1", "2"]);
+    // A key named like a selector (`.a` is `.link`) reads the same way.
+    assert_eq!(run("", "{a: {b: 1, c: 2}} | .a[]"), ["1", "2"]);
+    assert_eq!(run("", "{a: [1, 2], b: [3]} | .[] | .[]"), ["1", "2", "3"]);
+    assert_eq!(run("# No front matter\n", ".fm[]"), NOTHING);
+    // Arrays and selectors iterate as they did.
+    assert_eq!(run("", "[1, 2] | .[]"), ["1", "2"]);
+    assert_eq!(run(GUIDE, ".h1[] | text"), ["Title", "Second"]);
+}
+
 /// `nth(-1e300)` overflowed negating the saturated index (a panic in debug
 /// builds, the first element in release), and any index too far back gave
 /// the first element.

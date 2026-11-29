@@ -470,6 +470,12 @@ impl Engine {
         if let Some(value) = self.own_key(name) {
             let mut values = match value {
                 Value::Array(items) if index.is_some() || !filters.is_empty() => items,
+                // `[]` on an object is its values (see `eval_index`).
+                Value::Object(map) | Value::FrontMatter(map)
+                    if matches!(index, Some(IndexOp::Iterate)) =>
+                {
+                    map.into_values().collect()
+                }
                 other => vec![other],
             };
             for filter in filters {
@@ -853,9 +859,31 @@ impl Engine {
     /// `null`. Strings slice by character. When the values are neither, as
     /// in `(.h | select(.level == 2))[0]`, the stream itself is indexed.
     /// Negative indices count from the end either way.
+    ///
+    /// `[]` runs through an object's values as it does an array's items, so
+    /// `.fm[]` is each front matter value. It used to hand the object back
+    /// whole.
     fn eval_index(&mut self, target: &Expr, index_arg: &Expr) -> Result<Vec<Value>, QueryError> {
         let target_vals = self.eval_expr(target)?;
         let index = decode_index_arg(index_arg);
+
+        let holds_items = |v: &Value| matches!(v, Value::Array(_)) || v.as_map().is_some();
+        if matches!(index, IndexOp::Iterate)
+            && !target_vals.is_empty()
+            && target_vals.iter().all(holds_items)
+        {
+            let mut results = Vec::new();
+            for value in target_vals {
+                match value {
+                    Value::Object(map) | Value::FrontMatter(map) => {
+                        results.extend(map.into_values())
+                    }
+                    Value::Array(items) => results.extend(items),
+                    other => results.push(other),
+                }
+            }
+            return Ok(results);
+        }
 
         if !target_vals.is_empty() && target_vals.iter().all(|v| matches!(v, Value::Array(_))) {
             let mut results = Vec::new();
