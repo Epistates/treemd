@@ -3,6 +3,9 @@
 //! The AST represents the parsed structure of a query expression.
 
 use std::fmt;
+use std::sync::Arc;
+
+use regex::Regex;
 
 /// A complete query consisting of one or more piped expressions.
 #[derive(Debug, Clone)]
@@ -22,15 +25,22 @@ impl Query {
 pub struct PipedExpr {
     /// Pipeline stages executed left-to-right
     pub stages: Vec<Expr>,
+    /// The query text the stages were parsed from, which their spans index
+    /// into, so that an error found while running them can show where it
+    /// was. Empty for stages put together by hand.
+    pub(crate) source: Arc<str>,
 }
 
 impl PipedExpr {
     pub fn new(stages: Vec<Expr>) -> Self {
-        Self { stages }
+        Self {
+            stages,
+            source: Arc::from(""),
+        }
     }
 
     pub fn single(expr: Expr) -> Self {
-        Self { stages: vec![expr] }
+        Self::new(vec![expr])
     }
 }
 
@@ -236,6 +246,9 @@ pub enum Filter {
 
     /// Type filter: `[anchor]`, `[external]` for links
     Type { type_name: String, span: Span },
+
+    /// Regex filter: `[/Chapter \d+/]`, compiled when the query is parsed
+    Regex { regex: Regex, span: Span },
 }
 
 /// Index operation for element access.

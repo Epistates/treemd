@@ -1,16 +1,14 @@
-mod layout;
 mod popups;
 #[cfg(test)]
 mod screenshots;
 mod table;
 pub mod util;
 
-use layout::{DynamicLayout, Section};
-
 use crate::config::CodeFences;
 use crate::keybindings::{Action, KeybindingMode};
-use crate::tui::app::{App, AppMode, Focus, OutlineSearch, Overlay};
-use crate::tui::content_view::ContentView;
+use crate::tui::app::{App, AppMode, Focus, OutlineSearch, Overlay, Target, Targets};
+use crate::tui::content_view::{ContentView, Region, Rendered};
+use crate::tui::interactive::{ElementId, Pictures};
 use crate::tui::theme::Theme;
 use popups::{
     render_cell_edit_overlay, render_command_palette, render_file_create_confirm,
@@ -25,13 +23,18 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, HighlightSpacing, List, ListItem, Paragraph, Scrollbar,
     ScrollbarOrientation, ScrollbarState,
 };
-use table::render_table;
+use table::{render_table, render_table_grid};
 use util::detect_checkbox_in_text;
 
+/// The narrowest the outline is drawn, and the narrowest the content beside
+/// it. A terminal with room for less than both shows the content alone.
+pub(crate) const MIN_OUTLINE_WIDTH: u16 = 20;
+pub(crate) const MIN_CONTENT_WIDTH: u16 = 40;
+
 pub fn render(frame: &mut Frame, app: &mut App) {
-    // Re-index interactive elements if mermaid image dimensions arrived last frame.
-    #[cfg(all(feature = "mermaid", unix))]
-    app.reindex_mermaid_if_needed();
+    // Lay the section out again if what is drawn as pictures has changed:
+    // a diagram's size arrived, or one could not be drawn.
+    app.reindex_if_pictures_changed();
 
     // Update content metrics before rendering to ensure content height and scroll are correct
     app.update_content_metrics();
@@ -46,87 +49,97 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     // dark title bar. The terminal theme's colors are the terminal's.
     frame.render_widget(Block::new().style(app.theme.content_style()), area);
 
-    // Create dynamic main layout
-    // Show search bar if: outline search is active OR in document search mode (typing or viewing results)
+    // The rows of the screen, top to bottom. The search bar takes one only
+    // while a search is on: the outline's filter, or the document's (typing
+    // or reading its results).
     let show_search_bar = app.outline_search.is_on() || app.mode == AppMode::DocSearch;
-    let main_layout = DynamicLayout::vertical(area)
-        .section(Section::Title, Constraint::Length(1))
-        .section_if(show_search_bar, Section::Search, Constraint::Length(1))
-        .section(Section::Content, Constraint::Min(0))
-        .section(Section::Status, Constraint::Length(1))
-        .section(Section::Footer, Constraint::Length(1))
-        .build();
+    let [title, search, content_area, status, footer] = area.layout(&Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(u16::from(show_search_bar)),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ]));
+
+    // What this frame draws that the mouse can act on, front-most last. A
+    // popup covers everything but the footer, whose hints are its keys.
+    let mut targets = Targets::new(Rect {
+        height: area.height.saturating_sub(footer.height),
+        ..area
+    });
 
     // Render title bar
-    render_title_bar(frame, app, main_layout.require(Section::Title));
-
-    // Render search bar if visible
-    if let Some(search_area) = main_layout.get(Section::Search) {
-        render_search_bar(frame, app, search_area);
-    }
-
-    // Create horizontal layout for outline and content (conditional based on outline visibility)
-    let content_area = main_layout.require(Section::Content);
+    render_title_bar(frame, app, title);
 
     // Update viewport height for scroll calculations (subtract 2 for block borders)
     app.set_viewport_height(content_area.height.saturating_sub(2));
 
-    // Minimum widths: outline needs at least 20 cols to be usable, content needs at least 40
-    const MIN_OUTLINE_WIDTH: u16 = 20;
-    const MIN_CONTENT_WIDTH: u16 = 40;
-    const MIN_TOTAL_WIDTH: u16 = MIN_OUTLINE_WIDTH + MIN_CONTENT_WIDTH;
-
     // Decide whether to show outline based on terminal width
-    let effective_show_outline =
-        app.show_outline && !app.outline_popup && content_area.width >= MIN_TOTAL_WIDTH;
-
-    let content_chunks = if effective_show_outline {
-        let content_width = 100 - app.outline_width;
-        Layout::horizontal([
-            Constraint::Percentage(app.outline_width),
-            Constraint::Percentage(content_width),
-        ])
-        .split(content_area)
-    } else {
-        // Full-width content when outline is hidden
-        Layout::horizontal([Constraint::Percentage(100)]).split(content_area)
-    };
-
-    app.pane_areas = crate::tui::app::PaneAreas {
-        outline: effective_show_outline.then(|| content_chunks[0]),
-        content: Some(content_chunks[usize::from(effective_show_outline)]),
-    };
+    let effective_show_outline = app.show_outline
+        && !app.outline_popup
+        && content_area.width >= MIN_OUTLINE_WIDTH + MIN_CONTENT_WIDTH;
+    // With no outline on screen the keys go to what is. In a terminal too
+    // narrow for it they still moved through the outline, unseen, and the
+    // section changed where the text should have scrolled.
+    if !effective_show_outline && !app.is_outline_popup_open() {
+        app.focus = Focus::Content;
+    }
 
     // Render outline (left pane) only if effectively visible (user toggle AND enough width)
     if effective_show_outline {
-        render_outline(frame, app, content_chunks[0]);
+        // The outline takes its share and the content the rest. As two
+        // shares, the second was 100 less the first, which a width past
+        // 100 in the config took below zero.
+        let [outline, content] = content_area.layout(&Layout::horizontal([
+            Constraint::Percentage(app.outline_width),
+            Constraint::Fill(1),
+        ]));
+        targets.add(outline, Target::Pane(Focus::Outline));
+        targets.add(content, Target::Pane(Focus::Content));
+        render_outline(frame, app, outline, &mut targets);
         // Render content (right pane)
-        render_content(frame, app, content_chunks[1]);
+        render_content(frame, app, content, &mut targets);
+        // The border between them, and the padding beside it, so there is
+        // more than one column to catch.
+        targets.add(
+            Rect {
+                width: 2,
+                ..content.inner(ratatui::layout::Margin::new(0, 1))
+            },
+            Target::Divider,
+        );
     } else {
         // Full-width content
-        render_content(frame, app, content_chunks[0]);
+        targets.add(content_area, Target::Pane(Focus::Content));
+        render_content(frame, app, content_area, &mut targets);
     }
 
     if app.is_outline_popup_open() {
-        render_outline_popup(frame, app, content_area);
+        render_outline_popup(frame, app, content_area, &mut targets);
+    }
+
+    // The search bar, once the content is laid out: its count is of the
+    // matches in what is now on screen.
+    if show_search_bar {
+        render_search_bar(frame, app, search);
     }
 
     // Render status bar at bottom
-    render_status_bar(frame, app, main_layout.require(Section::Status));
+    render_status_bar(frame, app, status);
 
     // Render keybinding hints footer
-    render_footer(frame, app, main_layout.require(Section::Footer));
+    render_footer(frame, app, footer, &mut targets);
 
     // Render the popup in front, if any
     match app.overlay {
-        Some(Overlay::Help) => render_help_popup(frame, app, area),
-        Some(Overlay::ThemePicker) => render_theme_picker(frame, app, area),
+        Some(Overlay::Help) => render_help_popup(frame, app, area, &mut targets),
+        Some(Overlay::ThemePicker) => render_theme_picker(frame, app, area, &mut targets),
         None => {}
     }
 
     // Render cell edit overlay if in cell edit mode
     if matches!(app.mode, crate::tui::app::AppMode::CellEdit) {
-        render_cell_edit_overlay(frame, app, area);
+        render_cell_edit_overlay(frame, app, area, &mut targets);
     }
 
     // Render image modal if viewing an image
@@ -134,40 +147,42 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     // Render link picker if in link follow mode with links
     if matches!(app.mode, crate::tui::app::AppMode::LinkFollow) && !app.links_in_view.is_empty() {
-        render_link_picker(frame, app, area);
+        render_link_picker(frame, app, area, &mut targets);
     }
 
     // Render file picker modal (FileSearch is only used as a fallback for old code)
     if app.mode == AppMode::FilePicker {
-        render_file_picker(frame, app, area);
+        render_file_picker(frame, app, area, &mut targets);
     }
 
     // Render file creation confirmation dialog
     if matches!(app.mode, AppMode::ConfirmFileCreate)
         && let Some(message) = &app.pending_file_create_message
     {
-        render_file_create_confirm(frame, message, &app.theme);
+        render_file_create_confirm(frame, message, &app.theme, &mut targets);
     }
 
     // Render save width confirmation dialog
     if matches!(app.mode, AppMode::ConfirmSaveWidth) {
-        render_save_width_confirm(frame, app.outline_width, &app.theme);
+        render_save_width_confirm(frame, app.outline_width, &app.theme, &mut targets);
     }
 
     // Render save before quit confirmation dialog
     if matches!(app.mode, AppMode::ConfirmSaveBeforeQuit) {
-        render_save_before_quit_confirm(frame, app.pending_edits.len(), &app.theme);
+        render_save_before_quit_confirm(frame, app.pending_edits.len(), &app.theme, &mut targets);
     }
 
     // Render save before navigate confirmation dialog
     if matches!(app.mode, AppMode::ConfirmSaveBeforeNav) {
-        render_save_before_nav_confirm(frame, app.pending_edits.len(), &app.theme);
+        render_save_before_nav_confirm(frame, app.pending_edits.len(), &app.theme, &mut targets);
     }
 
     // Render command palette
     if matches!(app.mode, AppMode::CommandPalette) {
-        render_command_palette(frame, app, &app.theme);
+        render_command_palette(frame, app, &mut targets);
     }
+
+    app.targets = targets;
 }
 
 /// The top row: the app and the document on the left, its size on the right.
@@ -218,18 +233,25 @@ fn pane_block(theme: &Theme, title: String, focused: bool) -> Block<'static> {
         .title(title)
 }
 
-/// A pane's scrollbar on its right border: a thumb and no track or arrows,
-/// and nothing at all when everything fits.
+/// A pane's scrollbar on its right border: a thumb and no track or arrows.
+/// `positions` is how many places the thumb can be, and `position` the one
+/// it is at.
+///
+/// The state is made here, from what the frame is drawing. It was kept on
+/// the app, written in thirty places to follow the scroll, and read in two.
+///
+/// ratatui 0.31 moves the thumb by the content's length less the viewport's,
+/// where 0.30 moves it by the length given. When moving to it, the content
+/// pane should give its rows as the length and the pane's height through
+/// `viewport_content_length`, or its thumb will reach the end a screen early.
 fn render_pane_scrollbar(
     frame: &mut Frame,
     theme: &Theme,
     area: Rect,
-    state: &mut ScrollbarState,
-    overflows: bool,
+    positions: usize,
+    position: usize,
 ) {
-    if !overflows {
-        return;
-    }
+    let mut state = ScrollbarState::new(positions).position(position);
     let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
         .begin_symbol(None)
         .end_symbol(None)
@@ -242,7 +264,7 @@ fn render_pane_scrollbar(
             vertical: 1,
             horizontal: 0,
         }),
-        state,
+        &mut state,
     );
 }
 
@@ -326,7 +348,12 @@ fn render_search_bar(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 /// The outline as a popup centered over the content, sized to its headings.
-fn render_outline_popup(frame: &mut Frame, app: &mut App, content_area: Rect) {
+fn render_outline_popup(
+    frame: &mut Frame,
+    app: &mut App,
+    content_area: Rect,
+    targets: &mut Targets,
+) {
     let rows = u16::try_from(app.outline_items.len()).unwrap_or(u16::MAX);
     let max = util::popup_area(content_area, 60, 80, 30, 5);
     let height = rows
@@ -338,12 +365,13 @@ fn render_outline_popup(frame: &mut Frame, app: &mut App, content_area: Rect) {
         height,
         ..max
     };
-    app.pane_areas.outline = Some(area);
+    targets.popup(area);
+    targets.add(area, Target::Pane(Focus::Outline));
     frame.render_widget(Clear, area);
-    render_outline(frame, app, area);
+    render_outline(frame, app, area, targets);
 }
 
-fn render_outline(frame: &mut Frame, app: &mut App, area: Rect) {
+fn render_outline(frame: &mut Frame, app: &mut App, area: Rect, targets: &mut Targets) {
     use crate::tui::app::DOCUMENT_OVERVIEW;
     use util::build_highlighted_line;
 
@@ -415,16 +443,61 @@ fn render_outline(frame: &mut Frame, app: &mut App, area: Rect) {
     let overflows = app.outline_items.len() > usize::from(area.height.saturating_sub(2));
     let theme = theme.clone();
     frame.render_stateful_widget(list, area, &mut app.outline_state);
-    render_pane_scrollbar(
-        frame,
-        &theme,
-        area,
-        &mut app.outline_scroll_state,
-        overflows,
-    );
+    // The outline scrolls by its selection, which is where its thumb is.
+    if overflows {
+        render_pane_scrollbar(
+            frame,
+            &theme,
+            area,
+            app.outline_items.len(),
+            app.outline_state.selected().unwrap_or(0),
+        );
+    }
+
+    // Each visible row, and on it the arrow that folds the heading. The
+    // list has scrolled itself to keep the selection in view.
+    let rows = area.inner(ratatui::layout::Margin::new(1, 1));
+    let first = app.outline_state.offset();
+    for (row, (index, item)) in app
+        .outline_items
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(usize::from(rows.height))
+        .enumerate()
+    {
+        let line = Rect {
+            y: rows.y + row as u16,
+            height: 1,
+            ..rows
+        };
+        targets.add(line, Target::Heading(index));
+        if item.has_children && item.heading_index.is_some() {
+            // Past the selection bar and the indent.
+            let indent = 1 + 2 * item.level.saturating_sub(1) as u16;
+            let arrow = Rect {
+                x: line.x.saturating_add(indent),
+                width: 2,
+                ..line
+            };
+            targets.add(arrow.intersection(line), Target::Fold(index));
+        }
+    }
+    if overflows {
+        targets.add(scrollbar_column(area), Target::Scrollbar(Focus::Outline));
+    }
 }
 
-fn render_content(frame: &mut Frame, app: &mut App, area: Rect) {
+/// The column of a pane's right border its scrollbar is drawn on.
+fn scrollbar_column(pane: Rect) -> Rect {
+    Rect {
+        x: pane.right().saturating_sub(1),
+        width: 1,
+        ..pane.inner(ratatui::layout::Margin::new(0, 1))
+    }
+}
+
+fn render_content(frame: &mut Frame, app: &mut App, area: Rect, targets: &mut Targets) {
     // Clone theme early to avoid borrow conflicts
     let theme = app.theme.clone();
 
@@ -441,7 +514,8 @@ fn render_content(frame: &mut Frame, app: &mut App, area: Rect) {
     // border. Images and diagrams are placed in the same area.
     // With the outline hidden, by the user or for want of width, the keys
     // act on what is left, and this pane looks it.
-    let focused = app.focus == Focus::Content || app.pane_areas.outline.is_none();
+    let focused =
+        app.focus == Focus::Content || targets.area(Target::Pane(Focus::Outline)).is_none();
     let block =
         pane_block(&theme, title, focused).padding(ratatui::widgets::Padding::horizontal(1));
     let text_area = block.inner(area);
@@ -450,6 +524,7 @@ fn render_content(frame: &mut Frame, app: &mut App, area: Rect) {
     // on changed, so a frame that only scrolls slices rows out of it.
     let view = content_view(app, &theme, text_area.width);
     app.content_height = view.rows.len();
+    app.apply_scroll_restore();
     app.apply_element_scroll();
     app.apply_popup_scroll();
 
@@ -458,7 +533,6 @@ fn render_content(frame: &mut Frame, app: &mut App, area: Rect) {
     if app.content_scroll > max_scroll {
         app.content_scroll = max_scroll;
     }
-    app.content_scroll_state = ScrollbarState::new(max_scroll).position(app.content_scroll);
 
     // Only the visible rows are drawn. They are already wrapped to the pane,
     // so the paragraph does no wrapping of its own.
@@ -491,13 +565,14 @@ fn render_content(frame: &mut Frame, app: &mut App, area: Rect) {
     #[cfg(all(feature = "mermaid", unix))]
     render_mermaid_images(frame, app, text_area);
 
-    render_pane_scrollbar(
-        frame,
-        &theme,
-        area,
-        &mut app.content_scroll_state.clone(),
-        max_scroll > 0,
-    );
+    if max_scroll > 0 {
+        render_pane_scrollbar(frame, &theme, area, max_scroll, app.content_scroll);
+    }
+
+    targets.add(text_area, Target::Text);
+    if max_scroll > 0 {
+        targets.add(scrollbar_column(area), Target::Scrollbar(Focus::Content));
+    }
 }
 
 /// Hash of anything with a `Hash` impl, for a cache key.
@@ -520,22 +595,17 @@ fn content_view(app: &mut App, theme: &Theme, width: u16) -> std::sync::Arc<Cont
     use crate::tui::app::AppMode;
     use std::sync::Arc;
 
-    let displayed = app.displayed_section_content();
+    let (displayed_key, displayed) = app.displayed_section();
 
     let selected_element_id = if app.mode == AppMode::Interactive {
         app.interactive_state.current_element().map(|elem| elem.id)
     } else {
         None
     };
-    #[cfg(all(feature = "mermaid", unix))]
-    let mermaid_rows = app.mermaid_placeholder_rows.clone();
-    #[cfg(not(all(feature = "mermaid", unix)))]
-    let mermaid_rows = std::collections::HashMap::new();
-    let mut mermaid_key: Vec<_> = mermaid_rows.iter().collect();
-    mermaid_key.sort_unstable();
+    let pictures = app.pictures.clone();
 
     let render_key = key_of((
-        displayed.as_str(),
+        displayed_key,
         width,
         format!("{theme:?}"),
         app.show_raw_source,
@@ -545,13 +615,16 @@ fn content_view(app: &mut App, theme: &Theme, width: u16) -> std::sync::Arc<Cont
             "{:?}{:?}",
             app.interactive_state.element_states, app.interactive_state.detail_mode
         ),
-        &mermaid_key,
+        pictures.key(),
     ));
     let rendered = match &app.content_cache.rendered {
         Some((key, rendered)) if *key == render_key => Arc::clone(rendered),
         _ => {
             let rendered = Arc::new(if app.show_raw_source {
-                (render_raw_markdown(&displayed, theme).lines, Vec::new())
+                Rendered {
+                    lines: render_raw_markdown(&displayed, theme).lines,
+                    ..Rendered::default()
+                }
             } else {
                 render_markdown_with_blocks(
                     &displayed,
@@ -560,7 +633,7 @@ fn content_view(app: &mut App, theme: &Theme, width: u16) -> std::sync::Arc<Cont
                     selected_element_id,
                     Some(&app.interactive_state),
                     Some(width),
-                    &mermaid_rows,
+                    &pictures,
                     app.code_fences,
                 )
             });
@@ -572,6 +645,9 @@ fn content_view(app: &mut App, theme: &Theme, width: u16) -> std::sync::Arc<Cont
     // Search highlighting only for document/content search mode; outline
     // search (s) only filters headings.
     let searching = app.mode == AppMode::DocSearch && !app.doc_search.query.is_empty();
+    if searching {
+        app.refresh_doc_search_matches(&rendered.lines, render_key);
+    }
     let view_key = key_of((
         render_key,
         searching.then_some((&app.doc_search.query, app.doc_search.current_idx)),
@@ -584,20 +660,18 @@ fn content_view(app: &mut App, theme: &Theme, width: u16) -> std::sync::Arc<Cont
         return view;
     }
 
-    let (lines, block_lines) = rendered.as_ref().clone();
-    let lines = if searching {
-        apply_search_highlighting(
-            Text::from(lines),
+    let mut rendered = rendered.as_ref().clone();
+    if searching {
+        rendered.lines = apply_search_highlighting(
+            Text::from(rendered.lines),
             &app.doc_search.query,
             app.doc_search.current_idx,
             app.doc_search.matches.len(),
             theme,
         )
-        .lines
-    } else {
-        lines
-    };
-    let view = Arc::new(ContentView::new(lines, width, block_lines));
+        .lines;
+    }
+    let view = Arc::new(ContentView::laid_out(rendered, width));
     app.content_cache.view = Some((view_key, Arc::clone(&view)));
     app.content_view = Arc::clone(&view);
     view
@@ -643,11 +717,20 @@ fn render_inline_images(frame: &mut Frame, app: &mut App, area: Rect) {
         .elements
         .iter()
         .filter_map(|element| match &element.element_type {
-            // Where the element was drawn, in screen rows, which is not where
-            // it was counted once anything above it wraps.
-            ElementType::Image { src, .. } => app
-                .element_rows(element)
-                .map(|rows| (element.id, rows, src.clone())),
+            // The rows the renderer left for it. An image in a paragraph or
+            // a list item is drawn from the row above them, which is where
+            // its frame goes when it is selected: the last row of its text.
+            // It was placed from the first row of its text, so under a
+            // paragraph that wrapped it covered every row but the first.
+            ElementType::Image { src, .. } => {
+                let (start, end) = app.content_view.rows_of(element.id)?;
+                let start = if element.id.sub_idx.is_some() {
+                    start.saturating_sub(1)
+                } else {
+                    start
+                };
+                Some((element.id, (start, end), src.clone()))
+            }
             _ => None,
         })
         .collect();
@@ -758,7 +841,7 @@ fn render_mermaid_images(frame: &mut Frame, app: &mut App, area: Rect) {
     use crate::tui::interactive::ElementType;
     use ratatui_image::sliced::{SignedPosition, SlicedImage};
 
-    if app.image_modal.path.is_some() || !app.images_enabled {
+    if app.image_modal.path.is_some() || !app.pictures.diagrams {
         return;
     }
 
@@ -788,10 +871,17 @@ fn render_mermaid_images(frame: &mut Frame, app: &mut App, area: Rect) {
         .elements
         .iter()
         .filter_map(|elem| {
+            // Those given rows to be drawn in. One nested in another block,
+            // or that could not be drawn, is shown as its source, which is
+            // not to be drawn over.
             if let ElementType::CodeBlock {
                 language, content, ..
             } = &elem.element_type
-                && language.as_deref() == Some("mermaid")
+                && elem.id.sub_idx.is_none()
+                && app
+                    .pictures
+                    .diagram_rows(language.as_deref(), content)
+                    .is_some()
             {
                 return app
                     .element_rows(elem)
@@ -865,22 +955,10 @@ fn render_mermaid_images(frame: &mut Frame, app: &mut App, area: Rect) {
             width: inner.width,
             height: 1,
         };
-        if let Some(error) = app.mermaid_render_errors.get(&hash) {
-            let prefix = "⚠ mermaid render failed: ";
-            let max_msg_len = (inner.width as usize).saturating_sub(prefix.len());
-            let truncated = util::truncate_with_ellipsis(error, max_msg_len);
-            let error_line = Line::from(vec![
-                Span::styled("⚠ ", Style::default().fg(Color::Yellow)),
-                Span::styled(
-                    format!("mermaid render failed: {}", truncated),
-                    Style::default().fg(Color::DarkGray),
-                ),
-            ]);
-            frame.render_widget(Paragraph::new(error_line), line_area);
-        } else if app.mermaid_pending.contains(&hash) {
+        if app.mermaid_pending.contains(&hash) {
             let pending_line = Line::from(Span::styled(
                 "⧗ rendering mermaid diagram…",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme.help_desc_fg),
             ));
             frame.render_widget(Paragraph::new(pending_line), line_area);
         }
@@ -1109,6 +1187,9 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
                 .fg(theme.status_bar_fg)
                 .add_modifier(Modifier::BOLD),
         ));
+    } else if let Some(element) = app.hovered_element() {
+        // What the pointer is over: where a link goes, before it is clicked.
+        left.push(Span::styled(app.interactive_state.describe(element), bar));
     } else {
         let context = match app.mode {
             AppMode::Interactive => app.interactive_state.get_status_hint(),
@@ -1352,35 +1433,70 @@ fn footer_hints(app: &App) -> Vec<Hint> {
 /// name a key that is typing text or driving a popup. Key labels come from
 /// the live keybindings, so they follow a remap. On a narrow terminal hints
 /// drop from the end, but the one for help always stays.
-fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
+///
+/// A hint is also something to click, which does what its key does. One for
+/// a single key takes the click anywhere on it. One for a pair, `j/k move`,
+/// takes it on either key.
+fn render_footer(frame: &mut Frame, app: &App, area: Rect, targets: &mut Targets) {
+    use unicode_width::UnicodeWidthStr;
+
     let theme = &app.theme;
     let key_style = theme.help_key_style();
     let desc_style = theme.help_desc_style();
 
-    let label = |mode: KeybindingMode, actions: &[Action]| -> String {
-        actions
-            .iter()
-            .filter_map(|a| app.keybindings.keys_for_action(mode, *a).into_iter().next())
-            .collect::<Vec<String>>()
-            .join("/")
-    };
-    let render = |hint: &Hint| -> Vec<Span<'static>> {
+    // A hint's spans, and each thing to click in it: the columns from the
+    // hint's start, and the action.
+    type Drawn = (Vec<Span<'static>>, Vec<(std::ops::Range<usize>, Action)>);
+    let render = |hint: &Hint| -> Drawn {
         match hint {
             Hint::Keys(mode, actions, desc) => {
-                let key = label(*mode, actions);
-                if key.is_empty() {
+                let keys: Vec<(String, Action)> = actions
+                    .iter()
+                    .filter_map(|action| {
+                        let key = app.keybindings.keys_for_action(*mode, *action);
+                        Some((key.into_iter().next()?, *action))
+                    })
+                    .collect();
+                if keys.is_empty() {
                     // Unbound in the user's config: there is no key to show.
-                    return Vec::new();
+                    return (Vec::new(), Vec::new());
                 }
-                vec![
-                    Span::styled(format!(" {key} "), key_style),
-                    Span::styled(format!(" {desc}  "), desc_style),
-                ]
+                let label = keys
+                    .iter()
+                    .map(|(key, _)| key.as_str())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let chip = format!(" {label} ");
+                let text = format!(" {desc}  ");
+                let clicks = match keys.as_slice() {
+                    // The trailing gap belongs to no hint.
+                    [(_, action)] => vec![(0..chip.width() + text.width() - 2, *action)],
+                    keys => {
+                        let mut at = 1;
+                        keys.iter()
+                            .map(|(key, action)| {
+                                let columns = at..at + key.width();
+                                at = columns.end + 1;
+                                (columns, *action)
+                            })
+                            .collect()
+                    }
+                };
+                (
+                    vec![
+                        Span::styled(chip, key_style),
+                        Span::styled(text, desc_style),
+                    ],
+                    clicks,
+                )
             }
-            Hint::Note(text) => vec![Span::styled(
-                format!(" {text}  "),
-                desc_style.add_modifier(Modifier::ITALIC),
-            )],
+            Hint::Note(text) => (
+                vec![Span::styled(
+                    format!(" {text}  "),
+                    desc_style.add_modifier(Modifier::ITALIC),
+                )],
+                Vec::new(),
+            ),
         }
     };
     let width = |spans: &[Span]| spans.iter().map(Span::width).sum::<usize>();
@@ -1393,19 +1509,31 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             "help",
         ))
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
-    let budget = usize::from(area.width).saturating_sub(width(&help));
+    let budget = usize::from(area.width).saturating_sub(width(&help.0));
     let mut spans: Vec<Span> = Vec::new();
-    for hint in footer_hints(app) {
-        let hint = render(&hint);
-        if width(&spans) + width(&hint) > budget {
-            break;
+    let mut place = |spans: &mut Vec<Span<'static>>, (hint, clicks): Drawn| {
+        let start = width(spans);
+        for (columns, action) in clicks {
+            let hint = Rect {
+                x: area.x.saturating_add((start + columns.start) as u16),
+                width: columns.len() as u16,
+                ..area
+            };
+            targets.add(hint.intersection(area), Target::Hint(action));
         }
         spans.extend(hint);
+    };
+    for hint in footer_hints(app) {
+        let hint = render(&hint);
+        if width(&spans) + width(&hint.0) > budget {
+            break;
+        }
+        place(&mut spans, hint);
     }
-    spans.extend(help);
+    place(&mut spans, help);
 
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(theme.footer_style()),
@@ -1449,24 +1577,55 @@ fn render_markdown_enhanced(
     selected_element_id: Option<crate::tui::interactive::ElementId>,
     interactive_state: Option<&crate::tui::interactive::InteractiveState>,
     available_width: Option<u16>,
-    mermaid_placeholder_rows: &std::collections::HashMap<u64, usize>,
+    pictures: &Pictures,
     fences: CodeFences,
 ) -> Text<'static> {
-    let (lines, _) = render_markdown_with_blocks(
-        content,
-        highlighter,
-        theme,
-        selected_element_id,
-        interactive_state,
-        available_width,
-        mermaid_placeholder_rows,
-        fences,
-    );
-    Text::from(lines)
+    Text::from(
+        render_markdown_with_blocks(
+            content,
+            highlighter,
+            theme,
+            selected_element_id,
+            interactive_state,
+            available_width,
+            pictures,
+            fences,
+        )
+        .lines,
+    )
 }
 
-/// [`render_markdown_enhanced`], also returning the line each top-level block
-/// starts on, which is what places interactive elements on screen.
+/// The bytes of `spans[index]` in the text the spans make up.
+fn span_bytes(spans: &[Span], index: usize) -> std::ops::Range<usize> {
+    let start: usize = spans[..index].iter().map(|span| span.content.len()).sum();
+    start..start + spans[index].content.len()
+}
+
+/// Regions for links drawn on `line` by a path that does not report where:
+/// a nested list item, a paragraph inside a `<details>`. Each is matched, in
+/// order, to the next span in the link style that holds its text.
+fn link_regions_by_style<'a>(
+    index: usize,
+    line: &Line,
+    links: impl Iterator<Item = (ElementId, &'a str)>,
+    theme: &Theme,
+    regions: &mut Vec<Region>,
+) {
+    let style = theme.link_style();
+    let mut next = 0;
+    for (id, text) in links {
+        let found = (next..line.spans.len())
+            .find(|&at| line.spans[at].style == style && line.spans[at].content == text);
+        if let Some(at) = found {
+            regions.push(Region::bytes(id, index, span_bytes(&line.spans, at)));
+            next = at + 1;
+        }
+    }
+}
+
+/// A section as lines, with the line each top-level block starts on, which
+/// places interactive elements on screen, and where each element was drawn,
+/// which is how a click finds one.
 #[allow(clippy::too_many_arguments)]
 fn render_markdown_with_blocks(
     content: &str,
@@ -1475,10 +1634,12 @@ fn render_markdown_with_blocks(
     selected_element_id: Option<crate::tui::interactive::ElementId>,
     interactive_state: Option<&crate::tui::interactive::InteractiveState>,
     available_width: Option<u16>,
-    _mermaid_placeholder_rows: &std::collections::HashMap<u64, usize>,
+    pictures: &Pictures,
     fences: CodeFences,
-) -> (Vec<Line<'static>>, Vec<usize>) {
+) -> Rendered {
     let mut lines = Vec::new();
+    let mut regions: Vec<Region> = Vec::new();
+    let mut headings = Vec::new();
 
     // Parse content into structured blocks
     let blocks = parse_content(content, 0);
@@ -1501,8 +1662,9 @@ fn render_markdown_with_blocks(
                 level,
                 content,
                 inline,
-                ..
+                anchor,
             } => {
+                headings.push((lines.len(), *level, anchor.clone()));
                 // Render sub-heading with appropriate styling
                 let mut formatted = if !inline.is_empty() {
                     render_inline_elements(inline, theme, selected_inline_idx)
@@ -1527,68 +1689,64 @@ fn render_markdown_with_blocks(
                 lines.push(Line::from(formatted));
             }
             ContentBlock::Paragraph { content, inline } => {
-                let mut formatted = if !inline.is_empty() {
-                    render_inline_elements(inline, theme, selected_inline_idx)
+                let (mut formatted, marks) = if !inline.is_empty() {
+                    inline_spans(inline, theme, selected_inline_idx, pictures)
                 } else {
-                    format_inline_markdown(content, theme)
+                    (format_inline_markdown(content, theme), Vec::new())
                 };
 
                 // Add selection indicator (with background for visibility)
                 if is_block_selected {
                     formatted.insert(0, Span::styled("→ ", theme.marker_style()));
                 }
+                // Each link, and each image named where it is not drawn.
+                let shift = usize::from(is_block_selected);
+                for (inline_idx, span) in marks {
+                    regions.push(Region::bytes(
+                        ElementId::new(block_idx, Some(inline_idx)),
+                        lines.len(),
+                        span_bytes(&formatted, span + shift),
+                    ));
+                }
 
                 lines.push(Line::from(formatted));
 
-                // If paragraph contains images, add blank lines to reserve space for them
-                // Images will be rendered on top at this position, so we need to push text below down
-                let has_images = inline
-                    .iter()
-                    .any(|elem| matches!(elem, InlineElement::Image { .. }));
-                if has_images {
+                // If the paragraph has an image that is drawn, add blank lines
+                // to reserve space for it. Images are rendered on top at this
+                // position, so the text below has to be pushed down
+                if pictures.shows_any(inline) {
                     // Reserve space for image rendering overlay
                     use crate::tui::interactive::PARAGRAPH_IMAGE_PLACEHOLDER_LINES;
+                    let first = lines.len();
                     for _ in 0..PARAGRAPH_IMAGE_PLACEHOLDER_LINES {
                         lines.push(Line::from(vec![]));
+                    }
+                    for (inline_idx, elem) in inline.iter().enumerate() {
+                        if matches!(elem, InlineElement::Image { src, .. } if pictures.shows(src)) {
+                            regions.push(Region::lines(
+                                ElementId::new(block_idx, Some(inline_idx)),
+                                first..lines.len(),
+                            ));
+                        }
                     }
                 }
             }
             ContentBlock::Code {
                 language, content, ..
             } => {
-                #[cfg(all(feature = "mermaid", unix))]
-                let is_mermaid = language.as_deref() == Some("mermaid");
-                #[cfg(not(all(feature = "mermaid", unix)))]
-                let is_mermaid = false;
+                let first = lines.len();
 
-                if is_mermaid {
-                    // Mermaid diagram: render header + placeholder lines for image overlay
+                // A mermaid block that is drawn as a diagram: its header,
+                // and the rows the diagram is drawn over. One that is not,
+                // or could not be, is the code it is.
+                if let Some(rows) = pictures.diagram_rows(language.as_deref(), content) {
                     let mut header_spans = vec![];
                     if is_block_selected {
                         header_spans.push(Span::styled("→ ", theme.marker_style()));
                     }
                     header_spans.push(Span::styled("▸ mermaid diagram", theme.code_fence_style()));
                     lines.push(Line::from(header_spans));
-
-                    // Reserve blank lines for the image overlay.
-                    // Use pixel-accurate row count once the image has been rendered;
-                    // fall back to the source-line heuristic on first load.
-                    #[cfg(all(feature = "mermaid", unix))]
-                    use crate::tui::app::App as MermaidApp;
-                    use crate::tui::interactive::mermaid_placeholder_lines;
-                    let placeholder_rows = {
-                        #[cfg(all(feature = "mermaid", unix))]
-                        {
-                            let hash = MermaidApp::mermaid_source_hash(content);
-                            _mermaid_placeholder_rows
-                                .get(&hash)
-                                .copied()
-                                .unwrap_or_else(|| mermaid_placeholder_lines(content))
-                        }
-                        #[cfg(not(all(feature = "mermaid", unix)))]
-                        mermaid_placeholder_lines(content)
-                    };
-                    for _ in 0..placeholder_rows {
+                    for _ in 0..rows {
                         lines.push(Line::from(vec![]));
                     }
                 } else {
@@ -1602,6 +1760,10 @@ fn render_markdown_with_blocks(
                         available_width,
                     ));
                 }
+                regions.push(Region::lines(
+                    ElementId::new(block_idx, None),
+                    first..lines.len(),
+                ));
             }
             ContentBlock::List { ordered, items } => {
                 for (idx, item) in items.iter().enumerate() {
@@ -1653,6 +1815,12 @@ fn render_markdown_with_blocks(
                         selected_line_offset
                     };
                     let item_first_row = lines.len();
+                    // A task's box is a control: a click on it ticks the
+                    // task. The rest of its row selects it, like any element.
+                    let task_id = item.checked.map(|_| ElementId::new(block_idx, Some(idx)));
+                    // The item's links placed exactly, by their index in
+                    // `item.inline`. The others are found by their style below.
+                    let mut placed_links: Vec<usize> = Vec::new();
 
                     // Check if content has nested items (contains newlines with indentation)
                     let has_nested = item.content.contains('\n');
@@ -1689,6 +1857,12 @@ fn render_markdown_with_blocks(
                                     Style::default().fg(theme.list_bullet),
                                 ));
                                 spans.extend(formatted);
+                                if let Some(id) = task_id {
+                                    regions.push(
+                                        Region::bytes(id, lines.len(), span_bytes(&spans, 1))
+                                            .activating(),
+                                    );
+                                }
                                 lines.push(Line::from(spans));
                             } else {
                                 // Nested items: detect indentation and add bullet/checkbox
@@ -1741,10 +1915,10 @@ fn render_markdown_with_blocks(
                         // Only the item's own run: the rest of `inline` is its
                         // nested blocks, which are drawn below it.
                         let own = crate::parser::content::own_inline(item);
-                        let formatted = if !own.is_empty() {
-                            render_inline_elements(own, theme, selected_link_inline_idx)
+                        let (formatted, marks) = if !own.is_empty() {
+                            inline_spans(own, theme, selected_link_inline_idx, pictures)
                         } else {
-                            format_inline_markdown(&item.content, theme)
+                            (format_inline_markdown(&item.content, theme), Vec::new())
                         };
 
                         let mut spans = vec![];
@@ -1766,26 +1940,70 @@ fn render_markdown_with_blocks(
                         };
 
                         spans.push(Span::styled(prefix, Style::default().fg(theme.list_bullet)));
+                        // The pointer and the marker come before the text.
+                        let before = spans.len();
                         spans.extend(formatted);
+                        if let Some(id) = task_id {
+                            regions.push(
+                                Region::bytes(id, lines.len(), span_bytes(&spans, 1)).activating(),
+                            );
+                        }
+                        for (inline_idx, span) in marks {
+                            // A link, or an image named where it is not
+                            // drawn: each is found by its own number.
+                            let sub_idx = if matches!(own[inline_idx], InlineElement::Link { .. }) {
+                                placed_links.push(inline_idx);
+                                idx * LINK_ITEM_MULTIPLIER + inline_idx + LINK_OFFSET
+                            } else {
+                                idx * crate::tui::interactive::ITEM_MULTIPLIER
+                                    + inline_idx * crate::tui::interactive::NESTED_MULTIPLIER
+                                    + crate::tui::interactive::INLINE_IMAGE_OFFSET
+                            };
+                            regions.push(Region::bytes(
+                                ElementId::new(block_idx, Some(sub_idx)),
+                                lines.len(),
+                                span_bytes(&spans, span + before),
+                            ));
+                        }
                         lines.push(Line::from(spans));
+                    }
+                    if let Some(id) = task_id {
+                        regions.push(Region::lines(id, item_first_row..item_first_row + 1));
                     }
 
                     // An image in a list item is drawn over these rows by
                     // `render_inline_images`, the same way a paragraph's is.
                     // Without them the image has nowhere to go and is simply
                     // never painted, which is what used to happen.
-                    if crate::tui::interactive::list_item_has_image(item) {
+                    use crate::tui::interactive::{
+                        CODE_BLOCK_OFFSET, IMAGE_OFFSET, INLINE_IMAGE_OFFSET, ITEM_MULTIPLIER,
+                        NESTED_MULTIPLIER, TABLE_OFFSET,
+                    };
+                    if pictures.shows_any(&item.inline) {
                         use crate::tui::interactive::PARAGRAPH_IMAGE_PLACEHOLDER_LINES;
+                        let first = lines.len();
                         for _ in 0..PARAGRAPH_IMAGE_PLACEHOLDER_LINES {
                             lines.push(Line::from(vec![]));
+                        }
+                        for (inline_idx, elem) in item.inline.iter().enumerate() {
+                            if matches!(elem, InlineElement::Image { src, .. } if pictures.shows(src))
+                            {
+                                regions.push(Region::lines(
+                                    ElementId::new(
+                                        block_idx,
+                                        Some(
+                                            idx * ITEM_MULTIPLIER
+                                                + inline_idx * NESTED_MULTIPLIER
+                                                + INLINE_IMAGE_OFFSET,
+                                        ),
+                                    ),
+                                    first..lines.len(),
+                                ));
+                            }
                         }
                     }
 
                     // Render nested blocks within this list item (e.g., code blocks)
-                    use crate::tui::interactive::{
-                        CODE_BLOCK_OFFSET, IMAGE_OFFSET, ITEM_MULTIPLIER, NESTED_MULTIPLIER,
-                        TABLE_OFFSET,
-                    };
                     for (nested_idx, nested_block) in item.blocks.iter().enumerate() {
                         // Check if this nested block is selected
                         let is_nested_selected = selected_element_id
@@ -1815,6 +2033,18 @@ fn render_markdown_with_blocks(
                             nested_width,
                             fences,
                         );
+                        let base = idx * ITEM_MULTIPLIER + nested_idx * NESTED_MULTIPLIER;
+                        let offset = match nested_block {
+                            ContentBlock::Code { .. } => Some(CODE_BLOCK_OFFSET),
+                            ContentBlock::Table { .. } => Some(TABLE_OFFSET),
+                            _ => None,
+                        };
+                        if let Some(offset) = offset {
+                            regions.push(Region::lines(
+                                ElementId::new(block_idx, Some(base + offset)),
+                                lines.len()..lines.len() + nested_lines.len(),
+                            ));
+                        }
                         for (line_idx, nested_line) in nested_lines.into_iter().enumerate() {
                             let mut indented_spans = vec![];
 
@@ -1843,6 +2073,40 @@ fn render_markdown_with_blocks(
                         line.spans[0] = Span::raw("   ");
                         line.spans
                             .insert(0, Span::styled("→ ", theme.marker_style()));
+                    }
+
+                    // The item's other links: in a nested item, or a line of
+                    // its own text drawn without its inline run.
+                    let mut by_line: std::collections::BTreeMap<usize, Vec<(ElementId, &str)>> =
+                        std::collections::BTreeMap::new();
+                    for (inline_idx, elem) in item.inline.iter().enumerate() {
+                        if let InlineElement::Link {
+                            text, line_offset, ..
+                        } = elem
+                            && !placed_links.contains(&inline_idx)
+                        {
+                            by_line
+                                .entry(item_first_row + line_offset.unwrap_or(0))
+                                .or_default()
+                                .push((
+                                    ElementId::new(
+                                        block_idx,
+                                        Some(idx * LINK_ITEM_MULTIPLIER + inline_idx + LINK_OFFSET),
+                                    ),
+                                    text.as_str(),
+                                ));
+                        }
+                    }
+                    for (row, links) in by_line {
+                        if let Some(line) = lines.get(row) {
+                            link_regions_by_style(
+                                row,
+                                line,
+                                links.into_iter(),
+                                theme,
+                                &mut regions,
+                            );
+                        }
                     }
                 }
             }
@@ -1923,7 +2187,7 @@ fn render_markdown_with_blocks(
                 };
 
                 // Use available_width for smart table collapsing
-                let table_lines = render_table(
+                let (table_lines, grid) = render_table_grid(
                     headers,
                     alignments,
                     rows,
@@ -1933,6 +2197,11 @@ fn render_markdown_with_blocks(
                     selected_cell,
                     available_width,
                 );
+                regions.push(Region::table(
+                    ElementId::new(block_idx, None),
+                    lines.len()..lines.len() + table_lines.len(),
+                    grid,
+                ));
                 lines.extend(table_lines);
             }
             ContentBlock::Image { alt, src, .. } => {
@@ -1954,13 +2223,20 @@ fn render_markdown_with_blocks(
                     format!("({})", src),
                     Style::default().fg(theme.blockquote_fg),
                 ));
+                let first = lines.len();
                 lines.push(Line::from(img_line));
 
-                // Add empty lines as placeholder for image rendering overlay
-                use crate::tui::interactive::IMAGE_PLACEHOLDER_LINES;
-                for _ in 0..IMAGE_PLACEHOLDER_LINES {
-                    lines.push(Line::from(""));
+                // Empty lines for the image to be drawn over, when it is
+                if pictures.shows(src) {
+                    use crate::tui::interactive::IMAGE_PLACEHOLDER_LINES;
+                    for _ in 0..IMAGE_PLACEHOLDER_LINES {
+                        lines.push(Line::from(""));
+                    }
                 }
+                regions.push(Region::lines(
+                    ElementId::new(block_idx, None),
+                    first..lines.len(),
+                ));
             }
             ContentBlock::Details {
                 summary,
@@ -1996,6 +2272,8 @@ fn render_markdown_with_blocks(
                 let rendered_summary = render_inline_elements(&summary_elements, theme, None);
                 summary_spans.extend(rendered_summary);
 
+                // The summary is the control that opens and closes the block.
+                regions.push(Region::lines(element_id, lines.len()..lines.len() + 1).activating());
                 lines.push(Line::from(summary_spans));
 
                 // Only render nested content if expanded
@@ -2059,7 +2337,7 @@ fn render_markdown_with_blocks(
 
                             // Reduce available width by indent (2 spaces)
                             let nested_width = available_width.map(|w| w.saturating_sub(2));
-                            let table_lines = render_table(
+                            let (table_lines, mut grid) = render_table_grid(
                                 nested_headers,
                                 nested_alignments,
                                 nested_rows,
@@ -2069,6 +2347,15 @@ fn render_markdown_with_blocks(
                                 selected_cell,
                                 nested_width,
                             );
+                            // Past the indent every nested line gets.
+                            for cols in &mut grid.cols {
+                                *cols = cols.start + 2..cols.end + 2;
+                            }
+                            regions.push(Region::table(
+                                ElementId::new(block_idx, Some(table_id)),
+                                lines.len()..lines.len() + table_lines.len(),
+                                grid,
+                            ));
 
                             for nested_line in table_lines {
                                 let mut spans = vec![Span::raw("  ")]; // Indent
@@ -2086,6 +2373,18 @@ fn render_markdown_with_blocks(
                                 block_width,
                                 fences,
                             );
+                            let first = lines.len();
+                            let nested_id = match nested_block {
+                                ContentBlock::Code { .. } => Some(code_id),
+                                ContentBlock::Image { .. } => Some(image_id),
+                                _ => None,
+                            };
+                            if let Some(sub_idx) = nested_id {
+                                regions.push(Region::lines(
+                                    ElementId::new(block_idx, Some(sub_idx)),
+                                    first..first + nested_lines.len(),
+                                ));
+                            }
                             for (line_idx, nested_line) in nested_lines.into_iter().enumerate() {
                                 let mut spans = vec![];
 
@@ -2098,6 +2397,20 @@ fn render_markdown_with_blocks(
 
                                 spans.extend(nested_line.spans);
                                 lines.push(Line::from(spans));
+                            }
+                            // A nested paragraph is one line, its links on it.
+                            if let ContentBlock::Paragraph { inline, .. } = nested_block
+                                && let Some(line) = lines.get(first)
+                            {
+                                let links = inline.iter().enumerate().filter_map(|(i, elem)| {
+                                    let InlineElement::Link { text, .. } = elem else {
+                                        return None;
+                                    };
+                                    let sub_idx =
+                                        nested_sub_idx + crate::tui::interactive::LINK_OFFSET + i;
+                                    Some((ElementId::new(block_idx, Some(sub_idx)), text.as_str()))
+                                });
+                                link_regions_by_style(first, line, links, theme, &mut regions);
                             }
                         }
                     }
@@ -2116,7 +2429,12 @@ fn render_markdown_with_blocks(
         lines.push(Line::from(""));
     }
 
-    (lines, block_lines)
+    Rendered {
+        lines,
+        block_lines,
+        regions,
+        headings,
+    }
 }
 
 /// Apply search highlighting to rendered text while preserving original span styles.
@@ -2416,7 +2734,7 @@ fn render_code_block(
             if lang_str == "mermaid" {
                 fence_spans.push(Span::styled(
                     " (enable 'mermaid' feature to render)",
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(theme.help_desc_fg),
                 ));
             }
 
@@ -2434,7 +2752,7 @@ fn render_code_block(
             if lang_str == "mermaid" {
                 label_spans.push(Span::styled(
                     " (enable 'mermaid' feature to render)",
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(theme.help_desc_fg),
                 ));
             }
 
@@ -2617,14 +2935,20 @@ fn render_block_to_lines(
                 lines.extend(callout_lines);
                 return lines;
             }
-            // Render blockquote with > prefix
-            let formatted = format_inline_markdown(content, theme);
-            let mut quote_spans = vec![Span::styled(
-                "│ ",
-                Style::default().fg(theme.blockquote_border),
-            )];
-            quote_spans.extend(formatted);
-            lines.push(Line::from(quote_spans));
+            // The quote's text is its blocks, so it is drawn from them, or
+            // from its raw content when the parser gave none. Both were
+            // drawn, so a quote in a list item or a `<details>` block
+            // showed its text twice, and what followed sat a row low.
+            if blocks.is_empty() {
+                for line in content.lines() {
+                    let mut quote_spans = vec![Span::styled(
+                        "│ ",
+                        Style::default().fg(theme.blockquote_border),
+                    )];
+                    quote_spans.extend(format_inline_markdown(line, theme));
+                    lines.push(Line::from(quote_spans));
+                }
+            }
 
             // Render nested blocks
             for nested in blocks {
@@ -2666,12 +2990,27 @@ fn render_block_to_lines(
     lines
 }
 
+/// The spans of text inside another block, where no image is given rows to
+/// be drawn in: each is named by its alt text.
 fn render_inline_elements(
     elements: &[InlineElement],
     theme: &Theme,
     selected_inline_idx: Option<usize>,
 ) -> Vec<Span<'static>> {
+    inline_spans(elements, theme, selected_inline_idx, &Pictures::default()).0
+}
+
+/// The spans `elements` are drawn as, and for each link, and each image
+/// that is named because it is not drawn, its index in `elements` and the
+/// span holding its text.
+fn inline_spans(
+    elements: &[InlineElement],
+    theme: &Theme,
+    selected_inline_idx: Option<usize>,
+    pictures: &Pictures,
+) -> (Vec<Span<'static>>, Vec<(usize, usize)>) {
     let mut spans = Vec::new();
+    let mut links = Vec::new();
 
     for (idx, element) in elements.iter().enumerate() {
         let is_selected = selected_inline_idx == Some(idx);
@@ -2700,11 +3039,9 @@ fn render_inline_elements(
                         .selected_link_style()
                         .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
                 } else {
-                    // Normal link style
-                    Style::default()
-                        .fg(theme.link_fg)
-                        .add_modifier(Modifier::UNDERLINED)
+                    theme.link_style()
                 };
+                links.push((idx, spans.len()));
                 spans.push(Span::styled(text.clone(), style));
             }
             InlineElement::Strikethrough { value } => {
@@ -2715,9 +3052,21 @@ fn render_inline_elements(
                         .add_modifier(Modifier::CROSSED_OUT),
                 ));
             }
-            InlineElement::Image { .. } => {
-                // Images are rendered separately, not as placeholder text
-                // This allows them to appear in-place without text alongside
+            // An image that is drawn is drawn in rows of its own, under
+            // the text, and leaves nothing in it.
+            InlineElement::Image { src, .. } if pictures.shows(src) => {}
+            // One that is not is named, as an image block is. It was left
+            // out all the same, so a paragraph that was only a badge was
+            // an empty line.
+            InlineElement::Image { alt, .. } => {
+                let name = if alt.is_empty() { "image" } else { alt };
+                links.push((idx, spans.len()));
+                spans.push(Span::styled(
+                    format!("🖼 {name}"),
+                    Style::default()
+                        .fg(theme.link_fg)
+                        .add_modifier(Modifier::ITALIC),
+                ));
             }
         }
     }
@@ -2726,7 +3075,7 @@ fn render_inline_elements(
         spans.push(Span::raw(""));
     }
 
-    spans
+    (spans, links)
 }
 
 pub(crate) fn format_inline_markdown<'a>(text: &str, theme: &Theme) -> Vec<Span<'a>> {
@@ -2760,12 +3109,7 @@ pub(crate) fn format_inline_markdown<'a>(text: &str, theme: &Theme) -> Vec<Span<
                         current.clear();
                     }
                     // Render link text with link styling
-                    spans.push(Span::styled(
-                        link_text,
-                        Style::default()
-                            .fg(theme.link_fg)
-                            .add_modifier(Modifier::UNDERLINED),
-                    ));
+                    spans.push(Span::styled(link_text, theme.link_style()));
                     i = k + 1; // Move past the closing )
                     continue;
                 }
@@ -3034,7 +3378,7 @@ mod tests {
                 assert_eq!(row, usize::from(width), "selected={selected}: {line:?}");
             }
             // The rows the content pane wraps these lines into.
-            let rendered = ContentView::new(lines, width, Vec::new()).rows.len();
+            let rendered = ContentView::new(lines, width).rows.len();
             assert_eq!(rendered, logical, "selected={selected}: block wrapped");
         }
     }
@@ -3323,7 +3667,6 @@ mod tests {
             ColorMode::Rgb,
         );
         let theme = Theme::from_name(crate::tui::theme::ThemeName::OceanDark);
-        let rows = std::collections::HashMap::new();
 
         let cases = [
             "a paragraph\n",
@@ -3363,6 +3706,9 @@ mod tests {
             "- item\n\n  ![a](a.png)\n",
             "- item ![a](a.png)\n\n  ```rust\n  code\n  ```\n",
             "> - quoted ![a](a.png)\n",
+            "> ![in a quote](a.png)\n",
+            "```mermaid\ngraph TD\n  A --> B\n```\n",
+            "- item\n\n  ```mermaid\n  graph TD\n    A --> B\n  ```\n",
             "# h\n\npara\n\n- list\n\n```rust\nfn x() {}\n```\n\n> quote\n",
         ];
 
@@ -3374,23 +3720,32 @@ mod tests {
             // measured by the indexer's own arms, so comparing against that
             // function instead would be checking one the live path never calls
             // for those blocks.
-            let mut state = crate::tui::interactive::InteractiveState::new();
-            state.index_elements(&parse_content(md, 0), &rows);
-            let counted = state.total_lines;
-            let drawn = render_markdown_enhanced(
-                md,
-                &hl,
-                &theme,
-                None,
-                None,
-                Some(80),
-                &rows,
-                CodeFences::Full,
-            )
-            .lines
-            .len();
-            if counted != drawn {
-                wrong.push(format!("  counted={counted:<3} drawn={drawn:<3} {md:?}"));
+            //
+            // Both with every picture drawn, which is given rows, and with
+            // none, where an image is named on the line it is written in.
+            let blocks = parse_content(md, 0);
+            for pictures in [Pictures::all_of(&blocks), Pictures::default()] {
+                let mut state = crate::tui::interactive::InteractiveState::new();
+                state.index_elements(&blocks, &pictures);
+                let counted = state.total_lines;
+                let drawn = render_markdown_enhanced(
+                    md,
+                    &hl,
+                    &theme,
+                    None,
+                    None,
+                    Some(80),
+                    &pictures,
+                    CodeFences::Full,
+                )
+                .lines
+                .len();
+                if counted != drawn {
+                    let pictures = if pictures.diagrams { "drawn" } else { "named" };
+                    wrong.push(format!(
+                        "  counted={counted:<3} drawn={drawn:<3} pictures {pictures}: {md:?}"
+                    ));
+                }
             }
         }
 
@@ -3417,7 +3772,7 @@ mod tests {
             selected,
             None,
             Some(80),
-            &std::collections::HashMap::new(),
+            &Pictures::default(),
             CodeFences::Full,
         )
         .lines
@@ -3431,6 +3786,18 @@ mod tests {
     /// Drawing that whole run on the item's row printed `☐ outerinnerdeep`, so
     /// each row has to carry only its own text, and a nested task keeps its
     /// checkbox rather than becoming a bullet.
+    /// A quote inside a list item was drawn from its raw content and then
+    /// again from its blocks, so its text showed twice.
+    #[test]
+    fn a_quote_in_a_list_item_is_drawn_once() {
+        let rows = drawn_rows("- item\n\n  > quoted words\n\nafter\n", None);
+        let quoted = rows
+            .iter()
+            .filter(|row| row.contains("quoted words"))
+            .count();
+        assert_eq!(quoted, 1, "{rows:#?}");
+    }
+
     #[test]
     fn a_nested_list_draws_each_item_on_its_own_row() {
         assert_eq!(
@@ -3813,6 +4180,111 @@ mod screen_tests {
             screen
                 .iter()
                 .any(|row| row.contains('▶') && row.contains("last one")),
+            "{screen:#?}"
+        );
+    }
+
+    /// Rows were reserved for every image and diagram, drawn or not. A
+    /// paragraph that was only a badge left thirteen blank rows, and with
+    /// no pictures a mermaid block was a header over a hundred more, its
+    /// source nowhere to be read.
+    #[test]
+    fn a_picture_that_is_not_drawn_takes_no_rows_and_is_named() {
+        let mut app = app_with(
+            "# A\n\n![build status](https://img.shields.io/x.svg)\n\nafter the badge\n\n\
+             text ![inline](missing.png) more\n\n```mermaid\ngraph TD\n  A --> B\n```\n",
+        );
+        let screen = draw(&mut app, 80, 24);
+        let row = |text: &str| {
+            screen
+                .iter()
+                .position(|row| row.contains(text))
+                .unwrap_or_else(|| panic!("{text:?} is not on screen:\n{}", screen.join("\n")))
+        };
+        assert_eq!(row("after the badge"), row("build status") + 2);
+        assert_eq!(row("inline"), row("after the badge") + 2);
+        assert_eq!(row("```mermaid"), row("inline") + 2);
+        assert_eq!(row("graph TD"), row("```mermaid") + 1);
+    }
+
+    /// The matches were found once, as the query was typed. After the
+    /// selection moved to another heading, `n` went to where a match had
+    /// been in the section before, and the count was that section's.
+    #[test]
+    fn a_search_follows_the_section_on_screen() {
+        let mut app =
+            app_with("# A\n\nneedle one\n\nneedle two\n\n# B\n\nplain\n\nplain\n\nneedle\n");
+        draw(&mut app, 80, 24);
+        let _ = app.execute_action(Action::EnterDocSearch);
+        app.doc_search.query = "needle".to_string();
+        app.update_doc_search_matches();
+        let _ = app.execute_action(Action::ConfirmAction);
+        assert_eq!(app.doc_search.matches.len(), 2);
+
+        // Another heading, as a click on the outline or the wheel over it
+        // selects one.
+        app.outline_step(true);
+        assert_eq!(app.selected_heading_text(), Some("B"));
+        let screen = draw(&mut app, 80, 24);
+        assert_eq!(app.doc_search.matches.len(), 1);
+        assert_eq!(app.doc_search.current_idx, Some(0));
+        assert!(screen.iter().any(|row| row.contains("1/1")), "{screen:#?}");
+        // The one match is on the fifth line of B's text, not where A's were.
+        assert_eq!(app.doc_search.matches[0].line, 4);
+    }
+
+    /// In a terminal too narrow for the outline, the keys still moved
+    /// through it, unseen, changing section where the text should scroll.
+    #[test]
+    fn a_terminal_too_narrow_for_the_outline_gives_the_keys_to_the_text() {
+        let body: String = (0..40).map(|i| format!("line {i}\n\n")).collect();
+        let mut app = app_with(&format!("# A\n\n{body}# B\n"));
+        assert_eq!(app.focus, Focus::Outline);
+        draw(&mut app, 50, 20);
+        assert_eq!(app.focus, Focus::Content);
+        let _ = app.execute_action(Action::Next);
+        assert_eq!(app.selected_heading_text(), Some("A"));
+        assert_eq!(app.content_scroll, 1);
+    }
+
+    /// A cell longer than the editor's box was shown from its start, so
+    /// what was typed at its end was off the edge of the box.
+    #[test]
+    fn a_long_cell_is_edited_where_its_end_is() {
+        let mut app = app_with("# T\n\n| a |\n|---|\n| x |\n");
+        app.mode = AppMode::CellEdit;
+        app.cell_edit_value = format!("{} the end", "start of a long cell ".repeat(6));
+        let screen = draw(&mut app, 80, 24);
+        let row = screen
+            .iter()
+            .find(|row| row.contains("the end"))
+            .unwrap_or_else(|| panic!("the end of the cell is not shown:\n{}", screen.join("\n")));
+        assert!(row.contains('…'), "{row}");
+
+        assert_eq!(util::tail_with_ellipsis("short", 10), "short");
+        assert_eq!(util::tail_with_ellipsis("0123456789", 5), "…6789");
+        assert_eq!(util::tail_with_ellipsis("日本語日本語", 5), "…本語");
+    }
+
+    /// In a table taller than the screen the cursor walked off the bottom:
+    /// the view followed the table as a whole, which is its top.
+    #[test]
+    fn the_view_follows_the_cursor_down_a_tall_table() {
+        let rows: String = (0..60).map(|i| format!("| row {i} | x |\n")).collect();
+        let mut app = app_with(&format!("# T\n\n| a | b |\n|---|---|\n{rows}"));
+        draw(&mut app, 80, 24);
+        app.enter_interactive_mode();
+        let _ = app.execute_action(Action::InteractiveActivate);
+        assert!(app.interactive_state.is_in_table_mode());
+        for _ in 0..40 {
+            let _ = app.execute_action(Action::InteractiveNext);
+        }
+        let screen = draw(&mut app, 80, 24);
+        assert!(app.content_scroll > 0);
+        assert!(
+            screen
+                .iter()
+                .any(|row| row.contains("→") && row.contains("row 39")),
             "{screen:#?}"
         );
     }

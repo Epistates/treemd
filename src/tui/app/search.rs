@@ -26,6 +26,10 @@ pub struct DocSearchState {
     /// If the current match falls inside a link, this is the index into
     /// `links_in_view`.
     pub selected_link_idx: Option<usize>,
+    /// The rendering of the section the matches were found in, by its key.
+    /// Another section, a reload or a new width makes other lines, and the
+    /// matches are found again in those.
+    pub(crate) rendered_key: Option<u64>,
 }
 
 impl App {
@@ -62,6 +66,12 @@ impl App {
     }
 
     pub fn toggle_search(&mut self) {
+        // The filter is over the outline, so the outline has to be showing:
+        // with the popup closed it filtered, and selected in, a list nobody
+        // could see.
+        if self.outline_popup && !self.show_outline {
+            self.open_outline_popup();
+        }
         match self.outline_search {
             // If actively typing in search, toggle it off (clear and hide)
             OutlineSearch::Typing => {
@@ -94,8 +104,10 @@ impl App {
             self.search_query.clear();
             self.filter_outline(); // Reset outline filter
 
-            // Enter doc search with the same query
+            // Enter doc search with the same query. It was reached from the
+            // outline's filter, whatever an earlier search was reached from.
             self.mode = AppMode::DocSearch;
+            self.doc_search.from_interactive = false;
             self.doc_search.active = was_active; // Preserve active state
             self.doc_search.query = query;
             self.doc_search.matches.clear();
@@ -103,9 +115,15 @@ impl App {
             self.update_doc_search_matches();
         } else if self.mode == AppMode::DocSearch {
             if self.doc_search.active {
-                // Still typing -> switch to outline search
+                // Still typing -> switch to outline search. That leaves
+                // interactive mode for good: kept as where the search came
+                // from, a later search went back to it on Esc, with nothing
+                // selected.
                 let query = self.doc_search.query.clone();
                 self.mode = AppMode::Normal;
+                if std::mem::take(&mut self.doc_search.from_interactive) {
+                    self.interactive_state.exit();
+                }
                 self.doc_search.active = false;
                 self.doc_search.query.clear();
                 self.doc_search.matches.clear();
@@ -122,42 +140,45 @@ impl App {
         }
     }
 
+    /// The outline's rows under the search bar's query: every heading
+    /// whose text holds it.
+    pub(super) fn headings_matching_search(&self) -> Vec<OutlineItem> {
+        // Filter by search query, but always include overview entry if applicable
+        let query_lower = self.search_query.to_lowercase();
+        let has_preamble = Self::has_preamble_content(&self.document);
+
+        // Every heading, collapsed parents or not: a match under a
+        // collapsed heading was not found at all.
+        let mut items: Vec<OutlineItem> = Self::flatten_tree(&self.tree, &HashSet::new(), &[])
+            .into_iter()
+            .filter(|item| item.text.to_lowercase().contains(&query_lower))
+            .collect();
+
+        // Add overview entry if it matches the search or if document has preamble
+        if (has_preamble || self.document.headings.is_empty())
+            && DOCUMENT_OVERVIEW.to_lowercase().contains(&query_lower)
+        {
+            items.insert(
+                0,
+                OutlineItem {
+                    level: 0,
+                    text: DOCUMENT_OVERVIEW.to_string(),
+                    expanded: true,
+                    has_children: !self.tree.is_empty(),
+                    heading_index: None,
+                },
+            );
+        }
+        items
+    }
+
     pub fn filter_outline(&mut self) {
         // Save current selection
         let current_idx = self.selected_heading_index();
         let current_selection = self.selected_heading_text().map(|s| s.to_string());
 
-        if self.search_query.is_empty() {
-            // Reset to full tree with overview entry
-            self.rebuild_outline_items();
-        } else {
-            // Filter by search query, but always include overview entry if applicable
-            let query_lower = self.search_query.to_lowercase();
-            let has_preamble = Self::has_preamble_content(&self.document);
-
-            // Every heading, collapsed parents or not: a match under a
-            // collapsed heading was not found at all.
-            self.outline_items = Self::flatten_tree(&self.tree, &HashSet::new(), &[])
-                .into_iter()
-                .filter(|item| item.text.to_lowercase().contains(&query_lower))
-                .collect();
-
-            // Add overview entry if it matches the search or if document has preamble
-            if (has_preamble || self.document.headings.is_empty())
-                && DOCUMENT_OVERVIEW.to_lowercase().contains(&query_lower)
-            {
-                self.outline_items.insert(
-                    0,
-                    OutlineItem {
-                        level: 0,
-                        text: DOCUMENT_OVERVIEW.to_string(),
-                        expanded: true,
-                        has_children: !self.tree.is_empty(),
-                        heading_index: None,
-                    },
-                );
-            }
-        }
+        // The whole outline, or under a query the headings that match it.
+        self.rebuild_outline_items();
 
         // Try to restore previous selection, otherwise select first item
         if !self.outline_items.is_empty() {
@@ -166,8 +187,6 @@ impl App {
 
             if !restored {
                 self.outline_state.select(Some(0));
-                self.outline_scroll_state =
-                    ScrollbarState::new(self.outline_items.len()).position(0);
             }
         }
     }
@@ -213,18 +232,8 @@ impl App {
         // plain-text conversion of the source instead numbered lines that
         // were never drawn, so `n` scrolled to the wrong place.
         let view = std::sync::Arc::clone(&self.content_view);
-        // Find all exact substring matches (case-insensitive), as offsets
-        // into the line itself, the same matcher the highlighter uses
-        for (line_num, line) in view.line_text.iter().enumerate() {
-            for (start, end) in crate::tui::ui::util::find_ignore_case(line, &self.doc_search.query)
-            {
-                self.doc_search.matches.push(SearchMatch {
-                    line: line_num,
-                    col_start: start,
-                    len: end - start,
-                });
-            }
-        }
+        self.find_doc_search_matches(view.line_text.iter().map(String::as_str));
+        self.doc_search.rendered_key = self.content_cache.rendered.as_ref().map(|(key, _)| *key);
 
         // Select first match if any exist
         self.doc_search.current_idx = if self.doc_search.matches.is_empty() {
@@ -238,6 +247,54 @@ impl App {
     }
 
     /// Scroll to the current search match and detect if it's inside a link
+    /// Every match of the query in `lines`, as offsets into each line: an
+    /// exact substring, in any case, the same matcher the highlighter uses.
+    fn find_doc_search_matches<'a>(&mut self, lines: impl Iterator<Item = &'a str>) {
+        self.doc_search.matches.clear();
+        for (line_num, line) in lines.enumerate() {
+            for (start, end) in crate::tui::ui::util::find_ignore_case(line, &self.doc_search.query)
+            {
+                self.doc_search.matches.push(SearchMatch {
+                    line: line_num,
+                    col_start: start,
+                    len: end - start,
+                });
+            }
+        }
+    }
+
+    /// Find the matches again in `lines`, the section as it is now drawn,
+    /// when they were found in another rendering of it: the selection moved
+    /// to another heading, the file was reloaded, the pane's width changed
+    /// how a table wraps. `key` is that rendering's.
+    ///
+    /// The matches were found once, as the query was typed. After any of
+    /// those, `n` went to where a match had been in the lines of before.
+    pub(crate) fn refresh_doc_search_matches(&mut self, lines: &[ratatui::text::Line], key: u64) {
+        if self.doc_search.rendered_key == Some(key) {
+            return;
+        }
+        self.doc_search.rendered_key = Some(key);
+        let text: Vec<String> = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect();
+        self.find_doc_search_matches(text.iter().map(String::as_str));
+        // The same match, as near as the new lines have one.
+        let last = self.doc_search.matches.len().checked_sub(1);
+        self.doc_search.current_idx = self
+            .doc_search
+            .current_idx
+            .or(Some(0))
+            .zip(last)
+            .map(|(current, last)| current.min(last));
+    }
+
     pub(super) fn scroll_to_doc_search_match(&mut self) {
         // Reset link selection
         self.doc_search.selected_link_idx = None;
@@ -252,7 +309,6 @@ impl App {
             let half_viewport = usize::from(self.content_viewport_height / 2);
             self.content_scroll = match_line.saturating_sub(half_viewport);
             self.content_scroll = self.content_scroll.min(self.max_content_scroll());
-            self.content_scroll_state = self.content_scroll_state.position(self.content_scroll);
 
             // Check if this match is inside a link
             self.detect_link_at_search_match(m.line, m.col_start, m.len);
@@ -445,5 +501,64 @@ mod tests {
         app.toggle_help();
         assert_eq!(app.text_input(), None);
         assert!(!app.apply_text_input_paste("b"));
+    }
+
+    /// An applied filter was dropped by anything that rebuilt the outline,
+    /// folding a match or the todo filter, while the search bar stayed up.
+    #[test]
+    fn an_applied_filter_survives_a_rebuild_of_the_outline() {
+        let mut app = App::new(
+            crate::parser::parse_markdown(
+                "# Alpha\n\n## Alphabet\n\n- [ ] task\n\n# Beta\n\n## Gamma\n",
+            ),
+            "t.md".into(),
+            std::path::PathBuf::from("t.md"),
+            Config::default(),
+            ColorMode::Rgb,
+            false,
+        );
+        app.execute_action(Action::EnterSearchMode);
+        app.search_query = "alph".to_string();
+        app.filter_outline();
+        app.execute_action(Action::ConfirmAction);
+        assert_eq!(app.outline_search, OutlineSearch::Applied);
+        assert_eq!(outline(&app), ["Alpha", "Alphabet"]);
+
+        // Enter on a match folds it, which rebuilds the outline.
+        app.execute_action(Action::ToggleExpand);
+        assert_eq!(outline(&app), ["Alpha", "Alphabet"]);
+        app.execute_action(Action::ToggleTodoFilter);
+        assert_eq!(outline(&app), ["Alpha", "Alphabet"]);
+        app.execute_action(Action::ToggleTodoFilter);
+
+        // Another document is another outline: the filter goes with the
+        // one it was over.
+        app.load_document(
+            crate::parser::parse_markdown("# Other\n"),
+            "o.md".into(),
+            std::path::PathBuf::from("o.md"),
+        );
+        assert_eq!(app.outline_search, OutlineSearch::Off);
+        assert_eq!(outline(&app), ["Other"]);
+    }
+
+    /// A search opened from interactive mode goes back to it on Esc. That
+    /// was remembered after the search had moved on to the outline's
+    /// filter, so a later search, from reading mode, ended in interactive
+    /// mode with nothing selected.
+    #[test]
+    fn a_later_search_does_not_return_to_an_interactive_mode_long_left() {
+        let mut app = app();
+        app.execute_action(Action::EnterInteractiveMode);
+        app.execute_action(Action::EnterDocSearch);
+        app.execute_action(Action::ToggleSearchMode);
+        app.execute_action(Action::ExitMode);
+        assert_eq!(app.mode, AppMode::Normal);
+
+        app.execute_action(Action::EnterSearchMode);
+        app.execute_action(Action::ToggleSearchMode);
+        assert_eq!(app.mode, AppMode::DocSearch);
+        app.execute_action(Action::ExitMode);
+        assert_eq!(app.mode, AppMode::Normal);
     }
 }

@@ -301,6 +301,41 @@ fn restore_tmux_passthrough() {
         .status();
 }
 
+/// Throw away what the terminal has sent that nobody has read, once it has
+/// been asked to stop reporting the mouse and before raw mode is given up.
+///
+/// A terminal that reports the mouse goes on reporting until it has read
+/// the request to stop, so reports are on their way while treemd leaves,
+/// of the pointer moving most of all. Left unread, they were the shell's to
+/// read once raw mode was off, and it printed them: `35;104;23M` on the
+/// line after `q`. The same went to an editor opened from treemd.
+///
+/// It reads until the terminal has been quiet for a moment, for no longer
+/// than a tenth of a second in all.
+pub fn discard_pending_input() {
+    const QUIET: Duration = Duration::from_millis(20);
+    const LONGEST: Duration = Duration::from_millis(100);
+
+    let started = std::time::Instant::now();
+    while started.elapsed() < LONGEST && matches!(poll(QUIET), Ok(true)) {
+        if read().is_err() {
+            break;
+        }
+    }
+    // And whatever is in the terminal's queue that was no whole event.
+    #[cfg(unix)]
+    {
+        use std::io::IsTerminal;
+        if io::stdin().is_terminal() {
+            // SAFETY: flushing the input queue of a terminal we hold open
+            // has no memory-safety preconditions.
+            unsafe {
+                libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
+            }
+        }
+    }
+}
+
 /// Best-effort terminal restore: leave alternate screen and disable raw mode.
 ///
 /// Safe to call from a panic hook or during shutdown.
@@ -314,6 +349,7 @@ pub fn restore() {
     // and we still want to leave the altscreen and drop raw mode.
     let _ = stdout().execute(DisableBracketedPaste);
     let _ = stdout().execute(DisableMouseCapture);
+    discard_pending_input();
     let _ = stdout().execute(LeaveAlternateScreen);
     // The TUI hides the cursor while drawing. Ratatui shows it again when its
     // terminal is dropped, which a panic or a signal exit does not reach.

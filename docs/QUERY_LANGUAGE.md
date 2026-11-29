@@ -53,14 +53,23 @@ treemd -q '.h2 | count' doc.md                  # Number of h2s
 | `.h1` - `.h6` | Headings at specific level | `.h2` |
 | `.h[text]` | Headings whose text contains `text`, ignoring case | `.h[Install]` |
 | `.h["text"]` | Headings whose whole text is `text`, ignoring case | `.h["Getting Started"]` |
-| `.h[/regex/]` | **Not implemented**. Use `.h \| select(matches("Chapter [0-9]+"))` | `.h[/Chapter \d+/]` |
+| `.h[/regex/]` | Headings whose text matches the regex, minding case | `.h[/Chapter \d+/]` |
 | `.h1[text]` | Level + text filter combined | `.h1[Features]` |
 
 A bracketed word is matched as text, keywords included, so `.h[end]` finds
 "The End". Everything up to the `]` is the text, spaces and punctuation
-included: `.h[Getting Started]`, `.code[c++]`, `.code[objective-c]`. A regex
-in brackets is not recognized: it is read as literal text, which matches
-nothing, or fails to parse with exit `3`.
+included: `.h[Getting Started]`, `.h[Tips, Tricks]`, `.h[What's New]`,
+`.code[c++]`, `.code[objective-c]`. Brackets inside the text are matched, so
+`.h[Array[T]]` filters on `Array[T]`. Text that starts with a quote is a
+quoted filter, and has to be quoted as a whole.
+
+A filter written between slashes is a regex: `.h[/Chapter \d+/]`. It minds
+case, as `matches` does, so write `(?i)` in it to ignore case. The pattern
+ends at the `/` before the `]`, so it can hold a `/` or a character class
+such as `[0-9]`. A pattern that is not a valid regex is a parse error (exit
+`3`). Text that starts with a slash but does not end with one, as in
+`.h[/usr/bin]`, is ordinary text. Filters can follow one another, and an
+index comes last: `.h[/\d/][chapter][0]`.
 
 ### Code Blocks
 
@@ -69,7 +78,7 @@ nothing, or fails to parse with exit `3`.
 | `.code` | All code blocks | `.code` |
 | `.code[lang]` | Code blocks with language (whole-string, case-insensitive) | `.code[rust]` |
 | `.code["lang"]` | Same, explicit string | `.code["python"]` |
-| `.code[/regex/]` | **Not implemented**. Use `.code \| select(.lang == "js" or .lang == "ts")` | `.code[/^(js\|ts)$/]` |
+| `.code[/regex/]` | Code blocks whose language matches the regex | `.code[/^(js\|ts)$/]` |
 
 A bracket filter on `.code` matches the **language**, never the block body.
 To search bodies, use `.code | select(contains("TODO"))`.
@@ -99,7 +108,7 @@ ordinary text filters, so `.h[external]` finds "External APIs".
 | `.list` | `.ul`, `.ol`, `.lists` | All lists |
 | `.blockquote` | `.quote`, `.bq` | All blockquotes |
 | `.para` | `.p`, `.paragraph` | All paragraphs |
-| `.frontmatter` | `.fm`, `.meta`, `.yaml` | YAML front matter, as an object |
+| `.frontmatter` | `.fm`, `.meta`, `.yaml` | YAML front matter, or TOML between `+++` lines, as an object |
 
 `.img` finds images written standalone, inline in a sentence, in a heading,
 inside a blockquote, wrapped in a link, and in a list item whether the list is
@@ -150,24 +159,47 @@ A selector does not always mean "everywhere in the document":
 ```
 
 `>` is the hierarchy operator only between two selectors. Between anything
-else it is greater-than, so `select(2 > .level)` is a comparison.
+else it is greater-than, so `select(2 > .level)` and
+`select(3 > .level and .level > 1)` are comparisons. On an object whose keys
+are named like selectors, each name reads its key, so
+`{code: 3, link: 2} | .code > .link` compares too.
 
 ### Heading Relationships
 
-`.children` and `.parent` are heading properties:
+Six functions walk the outline from a heading. Each yields headings as a
+stream, and nothing where there is nothing to yield:
+
+```bash
+.h3 | parent | text          # The heading each h3 sits under
+.h1[0] | children | text     # Headings directly under the first h1
+.h1[0] | descendants | count # Every heading in its section, at any depth
+.h2[0] | siblings | text     # The other children of the same parent
+.h2[0] | next | text         # The sibling after it
+.h2[1] | prev | text         # The sibling before it
+children | text              # On the document: the top-level headings
+```
+
+| Function | Yields |
+|----------|--------|
+| `parent` | The nearest heading above at a shallower level, or nothing |
+| `children` | The headings directly under it |
+| `descendants` | Every heading under it, at any depth, as `>> .h` does |
+| `siblings` | The other children of its parent, in document order |
+| `next`, `prev` | The sibling after it, or before it, or nothing |
+
+A heading with no parent is a child of the document, so top-level headings
+are each other's siblings, and on the document itself `children` and
+`descendants` start from the top. On anything else these functions fail
+with `Type error: expected heading, found code`.
+
+`.children` and `.parent` are also heading properties, which give one value
+where the functions give a stream: `.children` is an array (empty when there
+are none), and `.parent` is a heading or `null`.
 
 ```bash
 .h1[0].children[] | .text    # Direct child headings of the first h1
 .h3 | .parent | .text        # The heading each h3 sits under
 ```
-
-`.children` is an array (empty when there are none), and `.parent` is a
-heading or `null`.
-
-**Not implemented** as functions: `parent`, `children`, `siblings`, `next`,
-`prev` and `descendants` all report `Unknown function`. Use the properties
-above, `.h1 >> .h` for descendants, and `.h2[0] | .parent | .children[]` for
-siblings (which includes the heading itself).
 
 ---
 
@@ -184,6 +216,7 @@ siblings (which includes the heading itself).
 .h2[:3]                      # Same as above
 .h2[2:]                      # From third h2 to end
 .h2[-2:]                     # Last two h2s
+.h2[1:][0]                   # A second index picks from what the first left
 
 # Table access
 .table[0]                    # First table
@@ -214,6 +247,8 @@ The `[]` operator without index iterates over all elements:
 .table[].rows[]              # All rows of all tables
 .code[] | lang               # Language of each code block
 [1, 2] | .[]                 # Items of an array
+{a: 1, b: 2} | .[]           # Values of an object
+.fm[]                        # Each front matter value
 ```
 
 ---
@@ -257,8 +292,25 @@ or a `select`, the input is a single value again, so
 `.h | {n: (.children | count)}` gives each heading's child count.
 
 A stage that starts with a collection function works on the whole stream
-too, so `.h | count > 3` is one `true` or `false` and `.h | count + 1` is one
-number.
+too, whatever follows the function:
+
+```bash
+.h | count > 3               # One true or false
+.h | count + 1               # One number
+.h | first.text              # The first heading's text
+.h | sort_by(.level)[0]      # The shallowest heading
+.h | sort_by(.level).text    # Every heading's text, shallowest first
+.h | if count > 3 then "long" else "short" end
+```
+
+Two things keep a function to each value. Parentheses do:
+`.h | (count)` counts each heading on its own. And an ordering function
+under an operator works on each value, so
+`.h | text | limit(3) + "..."` shortens each heading's text.
+
+The outline functions `children`, `siblings` and `descendants` yield a
+stream themselves, from one heading or from many, so
+`.h1[0] | children | count` counts the first h1's children.
 
 ### Multiple Outputs
 
@@ -267,13 +319,14 @@ Comma generates multiple outputs:
 ```bash
 .h1, .h2                     # Both h1s and h2s
 .code[rust], .code[python]   # Rust and Python code
+(.h1, .h2) | text            # The text of both
 ```
 
 A comma separates whole queries, so it binds more loosely than `|`:
-`.h1 | text, .h2` is `(.h1 | text)` then `.h2`. A comma **inside
-parentheses** is not implemented. `(.h1, .h2) | text` fails with
-`Expected ')', found ','`. Pipe each branch separately instead:
-`.h1 | text, .h2 | text`.
+`.h1 | text, .h2` is `(.h1 | text)` then `.h2`. Inside parentheses a comma
+yields what each side does, in turn, so the rest of the pipeline applies to
+all of it: `(.h1, .h2) | text`, `(.h3, .h4) | count`. Selectors listed this
+way can lead a hierarchy too: `(.h1, .h2) > .code`.
 
 ---
 
@@ -329,9 +382,6 @@ parentheses** is not implemented. `(.h1, .h2) | text` fails with
 | `.alt` | string | Alt text |
 | `.title` | string? | Title attribute, `null` when the image has none |
 
-Access these as properties (`.img[0].alt`). Only `src`/`url`/`href` exist as
-pipe functions; `.img | alt` reports `Unknown function`.
-
 ### Other Properties
 
 | Value | Properties |
@@ -344,6 +394,20 @@ pipe functions; `.img | alt` reports `Unknown function`.
 Asking an element for a property it does not have is an error,
 `Property 'nme' not found on heading`, rather than `null` as in jq. Objects
 and front matter are the exception: a missing key is `null`.
+
+### Properties by Bare Name
+
+After a pipe, a property can be written without its dot: `.img | alt` is
+`.img | .alt`, and `.h | level` is `.h | .level`. That holds for any name
+that is not a function, on any input that has a property or key of that
+name, front matter and objects included (`.fm | title`).
+
+A function of the same name comes first. Most give what the property does
+(`text`, `url`, `lang`, `content`, `md`), but `type` names the kind of value
+(`.link | type` is `link`, where `.link | .type` is `external`) and
+`children` and `parent` yield a stream (see
+[Heading Relationships](#heading-relationships)). A name that is neither a
+function nor a property of the input is `Unknown function`.
 
 ---
 
@@ -375,7 +439,12 @@ The `select(condition)` function filters elements:
 .code | select(.text | lines > 10)     # Long code blocks
 .h | select(.content | words > 100)    # Substantial sections
 .h | select(.code | count > 0)         # Sections with code
+.h | select(.code | .lang == "rust")   # Sections with a Rust block
 ```
+
+A condition can yield several values, as the last one does for a section
+with several code blocks. The input is kept, once, when any of them is
+truthy.
 
 ---
 
@@ -441,6 +510,18 @@ The `select(condition)` function filters elements:
 section. On the document, or on their own, they count the whole document.
 `stats` always describes the whole document.
 
+### Outline Functions
+
+| Function | Description | Example |
+|----------|-------------|---------|
+| `parent` | The heading a heading sits under | `.h3 \| parent \| text` |
+| `children` | The headings directly under it | `.h1[0] \| children` |
+| `descendants` | Every heading under it | `.h1[0] \| descendants \| count` |
+| `siblings` | The other children of its parent | `.h2[0] \| siblings` |
+| `next`, `prev` | The sibling after or before it | `.h2[0] \| next` |
+
+See [Heading Relationships](#heading-relationships).
+
 ### Boolean Functions
 
 | Function | Description | Example |
@@ -465,21 +546,37 @@ produce an empty stream.
 
 | Operator | Meaning |
 |----------|---------|
-| `==`, `!=` | Equality. Values of different types are never equal: `1 == "1"` is `false` |
+| `==`, `!=` | Equality. Values of different types are never equal: `1 == "1"` is `false`. Arrays are equal item by item and objects key by key, in whatever order the keys were written: `{a: 1, b: 2} == {b: 2, a: 1}` |
 | `<`, `<=`, `>`, `>=` | Comparison. Numbers and strings compare as you would expect; values of different types follow jq's order, null < booleans < numbers < strings < arrays < objects, so `1 < "a"` is `true` |
-| `and`, `or`, `not` | Logic. `not` is a prefix (`not .x`) or a pipe stage (`.x \| not`) |
+| `and`, `or`, `not` | Logic. `not` is a prefix (`not .x`) or a pipe stage (`.x \| not`). `and` and `or` leave their right side alone when the left settles the answer, so `false and (1 / 0)` is `false` |
 | `+` | Adds numbers; joins strings, arrays and objects (keys on the right win). `null + x` is `x` |
 | `-` | Subtracts numbers; removes from an array every item of another: `[1, 2, 3] - [2]` is `[1, 3]` |
 | `*` | Multiplies numbers. `"ab" * 3` repeats a string |
 | `/` | Divides numbers. A string divided by a string splits it: `"a,b" / ","` |
 | `%` | Remainder of whole numbers, as in jq: `5.9 % 3` is `2` |
-| `a // b` | `a`, or `b` when `a` is null, false, `0` or empty |
+| `a // b` | `a`, or `b` when `a` is null, false, `0` or empty. `b` is evaluated only then |
 | `( )` | Grouping |
 
 Any other pair of types is an error, as in jq, so `.text + 1` fails with
 `Invalid operation: string ("Intro") and number (1) cannot be added` and
 exits `5`. Turn a
 number into text first: `.text + " " + (.level | tostring)`.
+
+An operand can yield several values. As in jq, an operator then gives one
+result for each combination, the right operand's values changing slowest:
+
+```bash
+.h2.text + "!"               # Each h2's text with a "!"
+(1, 2) + (10, 20)            # 11, 12, 21, 22
+.h | select(.children[].text == "Usage")   # Headings with a child "Usage"
+(.code | .lang) // "none"    # Every language, or "none" if there is none
+```
+
+`a // b` is every value of `a` that is not null, false, `0` or empty, or
+failing any, the values of `b`. `not`, a unary minus and the condition of an
+`if` take each value of their operand in turn. Unlike jq, an operand that
+yields nothing counts as `null`, so `.fm.draft != true` is `true` of a
+document with no front matter and `.h2[Missing] // "none"` is `none`.
 
 From tightest to loosest: `* / %`, `+ -`, `//`, comparisons, `== !=`, `not`,
 `and`, `or`, `> >>` between selectors, `|`, `,`. A prefix `not` takes the
@@ -513,14 +610,19 @@ An object value that yields one value holds that value; several become an
 array. Wrap a value in `[...]` when it should always be an array, as
 `subsections` is above.
 
-**Property projection shorthand is not implemented.** Every key needs an
-explicit value, so `{level, text}` fails with `Expected ':', found ','`.
-Write the pairs out:
+A key on its own takes the value of that name from the input, as in jq, so
+these two are the same:
 
 ```bash
+.h | {level, text}
 .h | {level: .level, text: .text}
-.link | {text: .text, url: .url, type: .type}
 ```
+
+The two forms mix: `.link | {text, url, kind: .type}`. The name means what
+`.name` means, so a selector's name selects: `.h2 | {text, code}` holds each
+h2's code blocks.
+
+Keys print in the order they were written, in every output format.
 
 ---
 
@@ -541,6 +643,10 @@ Write the pairs out:
 # Fallback
 .code | .lang // "unknown"       # Default if null
 ```
+
+A condition that yields several values picks a branch for each, as in jq.
+One that starts with a collection function takes the whole stream, so
+`.h | if count > 3 then "long" else "short" end` answers once.
 
 ---
 
@@ -717,8 +823,8 @@ treemd -q '[.h[] | {level: .level, text: .text, slug: (.text | slugify)}]' --que
 
 ## Error Messages
 
-Parse errors carry a source span pointing at the offending token. Errors go
-to stderr. As in jq, a query that does not parse exits `3` and one that fails
+An error shows the query with the part that failed underlined. Errors go to
+stderr. As in jq, a query that does not parse exits `3` and one that fails
 while running exits `5`, so neither is mistaken for `-e`'s `1` for no results.
 
 ```
@@ -730,18 +836,33 @@ error: Expected expression, found '|'
           ^  unexpected token
 ```
 
-Errors found while running the query are a single line with no span. An
-unknown function may add a "did you mean" line:
+Errors found while running the query look the same. An unknown function may
+add a "did you mean" line, and a query written over several lines shows the
+line the error is on:
 
 ```
-$ treemd -q '.h99' doc.md
-error: Property 'h99' not found on document
+$ treemd -q '.h1 | .nme' doc.md
+error: Property 'nme' not found on heading
+  --> query
+  |
+1 | .h1 | .nme
+          ^^^^  no such property
 
-$ treemd -q '.h1 | nonexistent' doc.md
-error: Unknown function 'nonexistent'
+$ treemd -q '.h1 | conut' doc.md
+error: Unknown function 'conut'
+  --> query
+  |
+1 | .h1 | conut
+          ^^^^^  unknown function
+  |
+  = help: did you mean 'count'?
 
 $ treemd -q 'count(1)' doc.md
 error: Function 'count' takes no arguments, got 1
+  --> query
+  |
+1 | count(1)
+    ^^^^^^^^  wrong argument count
 ```
 
 A filter that matches nothing is **not** an error: it prints nothing and
@@ -767,7 +888,7 @@ query          = pipeline ( "," pipeline )* ;
 pipeline       = hierarchy ( "|" hierarchy )* ;
 
 (* ">" is the child operator only between two selectors, and greater-than
-   otherwise. *)
+   otherwise, where it binds as a comparison. *)
 hierarchy      = or_expr ( ( ">" | ">>" ) or_expr )* ;
 or_expr        = and_expr ( "or" and_expr )* ;
 and_expr       = equality ( "and" equality )* ;
@@ -785,17 +906,19 @@ postfix        = primary ( "." ( identifier | string ) | index | "[" string "]" 
 primary        = "." identifier filter* index?   (* selector, or key/property *)
                | "." string                      (* key: ."my-key" *)
                | "."                             (* identity *)
-               | "(" pipeline ")"
+               | "(" pipeline ( "," pipeline )* ")"   (* each in turn *)
                | object | array | conditional
                | string | number | "true" | "false" | "null"
-               | identifier ( "(" args ")" )? ;   (* function call *)
+               | identifier ( "(" args ")" )? ;   (* function, or property *)
 
-filter         = "[" ( string | word | bare ) "]" ;
-bare           = ? any text up to the "]", right after a selector ? ;
+filter         = "[" ( string | word | regex | bare ) "]" ;
+regex          = "/" ? a regex, up to the "/" before the "]" ? "/" ;
+bare           = ? any text up to the matching "]", right after a selector ? ;
 index          = "[" ( integer | integer? ":" integer? )? "]" ;
 args           = pipeline ( "," pipeline )* ;
 
-object         = "{" ( key ":" pipeline ( "," key ":" pipeline )* )? "}" ;
+object         = "{" ( pair ( "," pair )* )? "}" ;
+pair           = key ( ":" pipeline )? ;         (* a key alone: its value *)
 key            = identifier | string ;
 array          = "[" ( pipeline ( "," pipeline )* )? "]" ;
 conditional    = "if" pipeline "then" pipeline
@@ -819,13 +942,23 @@ these is a property. A `-` directly before a digit is part of the number
 where an operand is expected (`-3`, `[-1]`), and subtraction otherwise
 (`5-3`).
 
+### Limits
+
+A query that goes past one of these fails with an error. None is close to
+anything written by hand.
+
+- Parentheses, brackets, braces, function arguments and `if` can nest 255
+  deep, and a run of indexes (`[0][1]...`) counts as nesting.
+- Binary operators and `elif` branches can follow one another about 4000
+  times: the longest sum has 4096 terms. Pipes and top-level commas have
+  no limit.
+- Arrays and objects can nest 256 deep in a value.
+
+Past the first two the error is `Expression nesting too deep`, and past the
+third `Invalid operation: value nested more than 256 levels deep`.
+
 ---
 
 ## Not Implemented
 
-- Regex filters in brackets: `.h[/re/]`, `.code[/re/]`
-- Navigation functions: `parent`, `children`, `siblings`, `next`, `prev`,
-  `descendants` (the `.parent` and `.children` properties exist)
-- Property projection shorthand: `{level, text}`
-- A comma inside parentheses: `(.h1, .h2)`
 - An interactive query REPL, and shell completion for query syntax

@@ -62,7 +62,11 @@ pub struct Cli {
     ///   treemd https://raw.githubusercontent.com/rust-lang/rust/HEAD/README.md
     ///   treemd github:epistates/treemd
     #[arg(verbatim_doc_comment)]
-    #[arg(add = markdown_file_completer())]
+    #[cfg_attr(feature = "unstable-dynamic", arg(add = markdown_file_completer()))]
+    #[cfg_attr(
+        not(feature = "unstable-dynamic"),
+        arg(value_hint = clap::ValueHint::FilePath)
+    )]
     pub file: Vec<PathBuf>,
 
     /// Print a man page to stdout (roff format)
@@ -245,7 +249,7 @@ pub struct Cli {
     ///
     /// Example: -q '.h2' --query-output json
     #[arg(verbatim_doc_comment)]
-    #[arg(long = "query-output", value_name = "FORMAT")]
+    #[arg(long = "query-output", value_name = "FORMAT", requires = "query")]
     pub query_output: Option<String>,
 
     /// Exit with status 1 when the query matches nothing
@@ -379,9 +383,4 @@ fn markdown_file_completer() -> ArgValueCompleter {
     }
 
     ArgValueCompleter::new(MarkdownCompleter)
-}
-
-#[cfg(not(feature = "unstable-dynamic"))]
-fn markdown_file_completer() -> clap::builder::ValueHint {
-    clap::ValueHint::FilePath
 }

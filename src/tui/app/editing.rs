@@ -2,23 +2,23 @@
 
 use super::*;
 
-/// A pending table cell edit that hasn't been saved to file yet
+/// A table cell edit that has not been saved to the file yet.
+///
+/// It is undone where it was made: the bytes the new source took are
+/// replaced by what was there. It used to be found again by its table, row
+/// and column, which failed once the edit had changed what the parser made
+/// of the table (a first cell of `- note` in a table without outer pipes
+/// turns its row into a list), and the edit was then dropped from the list
+/// with its text still in the document, where the next save wrote it.
 #[derive(Debug, Clone)]
 pub struct PendingEdit {
-    /// Source line (0-indexed) where the table's section starts; table
-    /// counting for this edit begins at this line
-    pub section_start_line: usize,
-    /// Which table within the section (0-indexed)
-    pub table_index: usize,
-    /// Row within the table (0 = header, 1+ = data rows, excludes separator)
-    pub row: usize,
-    /// Column within the table (0-indexed)
-    pub col: usize,
-    /// The cell's source before editing, exactly as written between its
-    /// pipes, which undo writes back verbatim
-    pub original_value: String,
-    /// The new value after editing
-    pub new_value: String,
+    /// Where in the document the cell's new source was written.
+    offset: usize,
+    /// The cell's source before the edit, exactly as written between its
+    /// pipes, which undo writes back verbatim.
+    original: String,
+    /// The source written in its place.
+    written: String,
 }
 
 impl App {
@@ -27,16 +27,29 @@ impl App {
         !self.pending_edits.is_empty()
     }
 
-    /// Drop all buffered edits.
+    /// Whether a change on disk has to wait: an edit is buffered, or a cell
+    /// is being typed into. Reloading under the cell editor moved the edit
+    /// to whatever cell had taken its row and column.
+    pub fn holds_unsaved_work(&self) -> bool {
+        self.has_unsaved_changes() || self.mode == AppMode::CellEdit
+    }
+
     /// Put back every buffered edit, newest first, so the document is what
     /// was loaded. Clearing the list alone left the edits in the text, where
     /// the next save (a checkbox toggle) wrote them anyway.
     pub fn discard_pending_edits(&mut self) {
         while !self.pending_edits.is_empty() {
-            if self.undo_last_edit().is_err() {
-                self.pending_edits.pop();
+            if let Err(error) = self.undo_last_edit() {
+                self.status_message = Some(format!("✗ Could not discard an edit: {error}"));
+                return;
             }
         }
+    }
+
+    /// Forget the buffered edits without undoing them, once the document
+    /// they were made in has been replaced by the file's.
+    pub fn forget_pending_edits(&mut self) {
+        self.pending_edits.clear();
     }
 
     /// Toggle a checkbox and save changes to the file
@@ -49,21 +62,12 @@ impl App {
         use crate::parser::content::parse_content;
         use crate::parser::output::Block;
 
-        let clean = |raw: &str| -> String {
-            raw.trim_start()
-                .trim_start_matches("[x]")
-                .trim_start_matches("[X]")
-                .trim_start_matches("[ ]")
-                .trim()
-                .to_string()
-        };
+        const MISMATCH: &str =
+            "The tasks in this section could not be matched to the file, so nothing was changed";
 
-        // The selected element's block and item index are in the section as
-        // displayed, where hidden frontmatter or display math can remove
-        // whole blocks. Hiding never adds or removes a list item, though, so
-        // the item's place among the section's task items is the same in the
-        // source, and the source's own text is what the file is matched by.
-        let task_items = |blocks: &[Block]| -> Vec<(usize, usize, String, Option<bool>)> {
+        // Each task of the top-level lists, by its block and item, with
+        // whether it is checked.
+        let task_items = |blocks: &[Block]| -> Vec<(usize, usize, bool)> {
             blocks
                 .iter()
                 .enumerate()
@@ -75,41 +79,49 @@ impl App {
                     items
                         .iter()
                         .enumerate()
-                        .filter(|(_, item)| item.checked.is_some())
-                        .map(move |(i_i, item)| (b_i, i_i, clean(&item.content), item.checked))
+                        .filter_map(move |(i_i, item)| Some((b_i, i_i, item.checked?)))
                 })
                 .collect()
         };
-        let displayed = parse_content(&self.displayed_section_content(), 0);
-        let ordinal = task_items(&displayed)
+
+        // The selected element's block and item index are in the section as
+        // displayed, where hidden frontmatter or display math can remove
+        // whole blocks. Hiding never adds or removes a list item, though, so
+        // the item's place among the section's tasks is the same in the
+        // source, and its place there is where the file is changed.
+        //
+        // It was found in the file by its text instead, among every line
+        // that looked like a task, so a task with the same words in a
+        // nested item or a `<details>` block was ticked in its place, and
+        // one whose text the match could not reproduce was "not found".
+        let displayed = task_items(&parse_content(&self.displayed_section_content(), 0));
+        let ordinal = displayed
             .iter()
-            .position(|(b_i, i_i, _, _)| (*b_i, *i_i) == (block_idx, item_idx))
-            .ok_or_else(|| "Could not find checkbox content".to_string())?;
-        let source = task_items(&parse_content(&self.current_section_content(), 0));
-        let (_, _, target_text, _) = source
-            .get(ordinal)
-            .cloned()
+            .position(|(b_i, i_i, _)| (*b_i, *i_i) == (block_idx, item_idx))
             .ok_or_else(|| "Could not find checkbox content".to_string())?;
 
-        // Its occurrence among identical checkboxes (same text, same state)
-        // before it in this section, so duplicates toggle the right line.
-        let occurrence = source[..ordinal]
-            .iter()
-            .filter(|(_, _, text, state)| *state == Some(checked) && *text == target_text)
-            .count();
+        let section = self.current_section_range();
+        let source = &self.document.content[section.clone()];
+        let tasks = crate::tui::edits::top_level_tasks(source);
+        // Both readings of the section have to agree on its tasks, or the
+        // place of one in the first says nothing about the second.
+        let parsed = task_items(&parse_content(source, 0));
+        let agree = parsed.len() == displayed.len()
+            && parsed.len() == tasks.len()
+            && parsed
+                .iter()
+                .zip(&tasks)
+                .all(|((_, _, parsed), (_, found))| parsed == found);
+        let (offset, _) = *tasks
+            .get(ordinal)
+            .filter(|(_, state)| agree && *state == checked)
+            .ok_or_else(|| MISMATCH.to_string())?;
 
         // Apply the toggle on the in-memory content (which includes any
         // buffered table edits) so toggling can never drop them.
         let had_pending = self.has_unsaved_changes();
-        let line_range = self.current_section_line_range();
-        let new_content = crate::tui::edits::toggle_checkbox(
-            &self.document.content,
-            line_range,
-            &target_text,
-            checked,
-            occurrence,
-            crate::parser::utils::strip_markdown_inline,
-        )?;
+        let new_content =
+            crate::tui::edits::toggle_task(&self.document.content, section.start + offset)?;
 
         self.write_document(&new_content)?;
 
@@ -128,9 +140,8 @@ impl App {
         // Re-index interactive elements
         self.reindex_interactive_elements();
 
-        // Restore scroll position (clamped to valid range)
-        self.content_scroll = saved_scroll.min(self.max_content_scroll());
-        self.content_scroll_state = self.content_scroll_state.position(self.content_scroll);
+        // Restore scroll position
+        self.restore_scroll(saved_scroll);
 
         // Restore interactive element selection if still valid
         if let Some(idx) = saved_element_idx
@@ -171,19 +182,35 @@ impl App {
         self.document.content[..clamped].matches('\n').count()
     }
 
+    /// The bytes of the document the content pane shows a section of: the
+    /// selected heading's section, trimmed as [`Self::current_section_content`]
+    /// trims it, or the whole document when no heading is selected or the
+    /// outline is a popup over all of it.
+    pub(super) fn current_section_range(&self) -> std::ops::Range<usize> {
+        let content = &self.document.content;
+        let Some(index) = self.shown_heading_index() else {
+            return 0..content.len();
+        };
+        let end = self.document.section_end(index);
+        let start = self.document.body_start(index).min(end);
+        let body = &content[start..end];
+        let start = start + (body.len() - body.trim_start().len());
+        start..start + body.trim().len()
+    }
+
     /// 0-indexed `[start, end)` source line range of the currently selected
     /// section (heading line through the line before the next heading at the
-    /// same or higher level), or the whole document when nothing is selected.
+    /// same or higher level), or the whole document when nothing is selected
+    /// or the outline is a popup over all of it: the tables on screen are
+    /// then the whole document's, and are counted from its top.
     pub(super) fn current_section_line_range(&self) -> (usize, usize) {
         // Exclusive upper bound in the same 0-indexed line space as
         // `line_of_offset` (newline count), so start/end/total never disagree.
         let total = self.line_of_offset(self.document.content.len()) + 1;
-        let Some(idx) = self.selected_heading_index() else {
+        let Some(idx) = self.shown_heading_index() else {
             return (0, total);
         };
-        let Some(heading) = self.document.headings.get(idx) else {
-            return (0, total);
-        };
+        let heading = &self.document.headings[idx];
         let start = self.line_of_offset(heading.offset);
         let end = self.document.headings[idx + 1..]
             .iter()
@@ -271,28 +298,33 @@ impl App {
         let table_index = self.calculate_current_table_index()?;
         let section_start_line = self.current_section_line_range().0;
 
-        // Apply the edit to the in-memory document content first; only
-        // record it as pending once it has actually been applied.
-        let new_content = crate::tui::edits::replace_table_cell(
+        // The cell has to be the one the editor opened on. The document can
+        // change while the editor is up, and its row and column then name
+        // another cell.
+        let range = crate::tui::edits::table_cell_range(
             &self.document.content,
             section_start_line,
             table_index,
             self.cell_edit_row,
             self.cell_edit_col,
-            &sanitized_value,
         )?;
+        if self.document.content[range.clone()] != self.cell_edit_original_source {
+            return Err("the cell changed while it was being edited".to_string());
+        }
+
+        // Apply the edit to the in-memory document content first; only
+        // record it as pending once it has actually been applied.
+        let written = crate::tui::edits::cell_source_for(&sanitized_value);
+        let new_content =
+            crate::tui::edits::replace_range(&self.document.content, range.clone(), &written);
         self.apply_edited_content(new_content);
 
         // Store the edit in the pending buffer for undo capability
-        let pending_edit = PendingEdit {
-            section_start_line,
-            table_index,
-            row: self.cell_edit_row,
-            col: self.cell_edit_col,
-            original_value: self.cell_edit_original_source.clone(),
-            new_value: sanitized_value,
-        };
-        self.pending_edits.push(pending_edit);
+        self.pending_edits.push(PendingEdit {
+            offset: range.start,
+            original: self.cell_edit_original_source.clone(),
+            written,
+        });
 
         let edit_count = self.pending_edits.len();
         self.status_message = Some(format!(
@@ -413,6 +445,7 @@ impl App {
                 .zip(&self.document.headings)
                 .all(|(new, old)| new.level == old.level && new.text == old.text);
         self.document = document;
+        self.document_revision += 1;
         self.tree = self.document.build_tree();
         if !same_headings {
             let selected = self.outline_state.selected();
@@ -420,7 +453,6 @@ impl App {
             let last = self.outline_items.len().checked_sub(1);
             self.outline_state
                 .select(selected.zip(last).map(|(i, last)| i.min(last)));
-            self.outline_scroll_state = ScrollbarState::new(self.outline_items.len());
             self.previous_selection = None;
         }
         self.metrics_dirty = true;
@@ -428,36 +460,35 @@ impl App {
 
     /// Undo the last pending edit
     pub fn undo_last_edit(&mut self) -> Result<(), String> {
-        if let Some(edit) = self.pending_edits.pop() {
-            // Put the original source back exactly, escapes and formatting
-            // included. Writing the parser's text instead turned `x \| y`
-            // into `x | y`, splitting the cell in two.
-            let new_content = crate::tui::edits::replace_table_cell_source(
-                &self.document.content,
-                edit.section_start_line,
-                edit.table_index,
-                edit.row,
-                edit.col,
-                &edit.original_value,
-            )?;
-
-            self.apply_edited_content(new_content);
-
-            if self.pending_edits.is_empty() {
-                self.status_message = Some("✓ Undone - no unsaved changes".to_string());
-            } else {
-                let remaining = self.pending_edits.len();
-                self.status_message = Some(format!(
-                    "✓ Undone ({} unsaved change{} remaining)",
-                    remaining,
-                    if remaining == 1 { "" } else { "s" }
-                ));
-            }
-            Ok(())
-        } else {
+        let Some(edit) = self.pending_edits.last() else {
             self.status_message = Some("Nothing to undo".to_string());
-            Ok(())
+            return Ok(());
+        };
+        // Put the original source back exactly, escapes and formatting
+        // included, where the new source was written. Later edits were
+        // undone first, so it is still there.
+        let written = edit.offset..edit.offset + edit.written.len();
+        if self.document.content.get(written.clone()) != Some(edit.written.as_str()) {
+            return Err("the document is no longer as the edit left it".to_string());
         }
+        let new_content =
+            crate::tui::edits::replace_range(&self.document.content, written, &edit.original);
+        // Only now is it undone: popped first, a failure above lost the
+        // edit from the list and kept its text.
+        self.pending_edits.pop();
+        self.apply_edited_content(new_content);
+
+        if self.pending_edits.is_empty() {
+            self.status_message = Some("✓ Undone - no unsaved changes".to_string());
+        } else {
+            let remaining = self.pending_edits.len();
+            self.status_message = Some(format!(
+                "✓ Undone ({} unsaved change{} remaining)",
+                remaining,
+                if remaining == 1 { "" } else { "s" }
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -646,5 +677,209 @@ mod save_tests {
         );
         assert!(app.write_document("# t\n- [x] a\n").is_err());
         assert!(!std::path::Path::new("<stdin>").exists());
+    }
+
+    /// Tick the task that is the `nth` interactive element of the section.
+    fn toggle_task_element(app: &mut App, nth: usize) -> Result<(), String> {
+        app.enter_interactive_mode();
+        let tasks: Vec<usize> = app
+            .interactive_state
+            .elements
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e.element_type, ElementType::Checkbox { .. }))
+            .map(|(index, _)| index)
+            .collect();
+        app.interactive_state.current_index = Some(tasks[nth]);
+        app.activate_interactive_element()
+    }
+
+    fn file_app(content: &str) -> (tempfile::TempDir, std::path::PathBuf, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("note.md");
+        std::fs::write(&path, content).unwrap();
+        let app = app_for(&path);
+        (dir, path, app)
+    }
+
+    /// The task was found in the file by its text, so with the same words
+    /// in a nested item or a `<details>` block, another task was ticked and
+    /// the status said saved.
+    #[test]
+    fn the_task_that_is_selected_is_the_one_ticked() {
+        let original = "# A\n\n- [ ] parent\n  - [ ] review\n- [ ] review\n\n<details>\n<summary>S</summary>\n\n- [ ] review\n\n</details>\n\n- [ ] review\n";
+        let (_dir, path, mut app) = file_app(original);
+        app.select_outline_index(0);
+
+        // The second top-level task: line 4, not the nested line 3.
+        toggle_task_element(&mut app, 1).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            saved,
+            original.replacen(
+                "\n- [ ] review\n\n<details>",
+                "\n- [x] review\n\n<details>",
+                1
+            )
+        );
+
+        // The third: the one after the `<details>` block, not the one in it.
+        toggle_task_element(&mut app, 2).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.ends_with("</details>\n\n- [x] review\n"), "{saved}");
+        assert_eq!(saved.matches("[x]").count(), 2);
+    }
+
+    /// A task whose text the old line match could not reproduce was "not
+    /// found": a wikilink, inline HTML, an expression with asterisks.
+    #[test]
+    fn a_task_is_ticked_whatever_its_text() {
+        let original =
+            "# A\n\n- [ ] see [[Note|the note]]\n- [ ] press <kbd>x</kbd>\n- [ ] 2 * 3 * 4\n";
+        let (_dir, path, mut app) = file_app(original);
+        app.select_outline_index(0);
+        for nth in 0..3 {
+            toggle_task_element(&mut app, nth).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original.replace("[ ]", "[x]")
+        );
+    }
+
+    /// With a table inside a `<details>` block above it, an edit to the
+    /// table below was written into the one in the block.
+    #[test]
+    fn a_cell_edit_goes_to_the_table_selected_and_not_one_in_details() {
+        let original = "# A\n\n<details>\n<summary>S</summary>\n\n| k | v |\n|---|---|\n| - | - |\n\n</details>\n\n| a | b |\n|---|---|\n| - | - |\n";
+        let (_dir, _path, mut app) = file_app(original);
+        app.select_outline_index(0);
+        edit_first_body_cell(&mut app, "edited");
+        assert!(
+            app.document
+                .content
+                .ends_with("| a | b |\n|---|---|\n| edited | - |\n"),
+            "{}",
+            app.document.content
+        );
+        assert!(
+            app.document
+                .content
+                .contains("| k | v |\n|---|---|\n| - | - |\n\n</details>")
+        );
+    }
+
+    /// The document changing under the cell editor moved the edit to
+    /// whatever cell had taken its row and column.
+    #[test]
+    fn a_cell_that_changed_while_it_was_edited_is_not_overwritten() {
+        let original = "# A\n\n| a | b |\n|---|---|\n| one | 2 |\n";
+        let (_dir, _path, mut app) = file_app(original);
+        app.select_outline_index(0);
+        app.enter_interactive_mode();
+        app.interactive_state.current_index = Some(0);
+        app.interactive_state.enter_table_mode().unwrap();
+        app.interactive_state.table_move_down(1);
+        app.enter_cell_edit_mode().unwrap();
+        assert!(app.holds_unsaved_work(), "a reload waits for the editor");
+
+        // A row appears above the cell all the same.
+        let changed = "# A\n\n| a | b |\n|---|---|\n| new | row |\n| one | 2 |\n";
+        app.apply_edited_content(changed.to_string());
+        app.cell_edit_value = "typed".to_string();
+        let error = app.save_edited_cell().unwrap_err();
+        assert!(
+            error.contains("changed while it was being edited"),
+            "{error}"
+        );
+        assert_eq!(app.document.content, changed);
+        assert!(app.pending_edits.is_empty());
+    }
+
+    /// An edit can change what the parser makes of its own table: a first
+    /// cell of `- note` in a table without outer pipes turns the row into a
+    /// list. Undo then could not find the cell, dropped the edit from the
+    /// list, and left its text in the document for the next save to write.
+    #[test]
+    fn an_edit_that_breaks_its_table_is_still_undone() {
+        let original = "# A\n\na | b\n--|--\none | 2\n";
+        let (_dir, _path, mut app) = file_app(original);
+        app.select_outline_index(0);
+        edit_first_body_cell(&mut app, "- note");
+        assert_ne!(app.document.content, original);
+        assert_eq!(app.pending_edits.len(), 1);
+
+        app.undo_last_edit().unwrap();
+        assert_eq!(app.document.content, original);
+        assert!(app.pending_edits.is_empty());
+    }
+
+    /// The scroll is in rows of the wrapped text. After a reload it was held
+    /// to the number of lines in the source, so a section of a few long
+    /// paragraphs, many rows from few lines, went back to its top.
+    #[test]
+    fn a_reload_keeps_the_view_where_it_was_in_wrapped_text() {
+        let paragraph = "word ".repeat(400);
+        let original = format!("# A\n\n{paragraph}\n\n{paragraph}\n");
+        let (_dir, path, mut app) = file_app(&original);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut draw = |app: &mut App| {
+            terminal
+                .draw(|frame| crate::tui::ui::render(frame, app))
+                .unwrap();
+        };
+        draw(&mut app);
+        assert!(
+            app.max_content_scroll() > 40,
+            "{}",
+            app.max_content_scroll()
+        );
+        app.content_scroll = 40;
+        draw(&mut app);
+
+        std::fs::write(&path, format!("{original}\nadded elsewhere\n")).unwrap();
+        assert!(app.reload_current_file().unwrap());
+        app.update_content_metrics();
+        draw(&mut app);
+        assert_eq!(app.content_scroll, 40);
+    }
+
+    /// Every dialog closed to Normal mode. Cancelled over a table being
+    /// edited, that left the table's cursor set under a mode that could
+    /// not move it.
+    #[test]
+    fn a_cancelled_dialog_goes_back_to_the_mode_it_was_opened_over() {
+        let (_dir, _path, mut app) = file_app("# A\n\n| a | b |\n|---|---|\n| one | 2 |\n");
+        app.select_outline_index(0);
+        edit_first_body_cell(&mut app, "x");
+        // As Enter leaves it once the cell is saved.
+        app.mode = AppMode::Interactive;
+        assert!(app.interactive_state.is_in_table_mode());
+
+        app.execute_action(crate::keybindings::Action::Quit);
+        assert_eq!(app.mode, AppMode::ConfirmSaveBeforeQuit);
+        app.execute_action(crate::keybindings::Action::CancelAction);
+        assert_eq!(app.mode, AppMode::Interactive);
+        assert!(app.interactive_state.is_in_table_mode());
+    }
+
+    /// Creating a file a link named, with edits unsaved: opening it asks
+    /// about the edits. That question was closed unanswered, and the status
+    /// said the file was opened.
+    #[test]
+    fn creating_a_linked_file_still_asks_about_unsaved_edits() {
+        let (_dir, path, mut app) = file_app("# A\n\n| a | b |\n|---|---|\n| one | 2 |\n");
+        app.select_outline_index(0);
+        edit_first_body_cell(&mut app, "x");
+
+        let new = path.with_file_name("new.md");
+        app.pending_file_create = Some(new.clone());
+        app.ask(AppMode::ConfirmFileCreate);
+        app.confirm_file_create().unwrap();
+        assert!(new.is_file());
+        assert_eq!(app.mode, AppMode::ConfirmSaveBeforeNav);
+        assert!(app.pending_navigation.is_some());
+        assert_eq!(app.current_file_path, path, "not opened yet");
     }
 }

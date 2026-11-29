@@ -3,9 +3,11 @@
 //! Executes parsed queries against markdown documents.
 
 use indexmap::IndexMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::ast::*;
+use super::builtins::Form;
 use super::error::{QueryError, QueryErrorKind};
 use super::registry::{Registry, StreamMode};
 use super::value::*;
@@ -40,6 +42,9 @@ pub struct EvalContext {
     pub raw_content: String,
     /// How headings' `.slug` and `slugify` make slugs
     pub slug_style: SlugStyle,
+    /// The document's link reference definitions (`[logo]: logo.png`), as
+    /// they are written, one to a line, for a section parsed on its own.
+    reference_definitions: String,
 }
 
 impl EvalContext {
@@ -77,8 +82,33 @@ impl EvalContext {
             document,
             raw_content: doc.content.clone(),
             slug_style,
+            reference_definitions: reference_definitions(&doc.content),
         }
     }
+}
+
+/// Every link reference definition in `content`, as written, in the order
+/// they are written, one to a line.
+fn reference_definitions(content: &str) -> String {
+    // What a definition cannot be written without.
+    if !content.contains("]:") {
+        return String::new();
+    }
+    let options = pulldown_cmark::Options::ENABLE_TABLES
+        | pulldown_cmark::Options::ENABLE_STRIKETHROUGH
+        | pulldown_cmark::Options::ENABLE_TASKLISTS;
+    let parser = pulldown_cmark::Parser::new_ext(content, options);
+    let mut spans: Vec<std::ops::Range<usize>> = parser
+        .reference_definitions()
+        .iter()
+        .map(|(_, definition)| definition.span.clone())
+        .collect();
+    spans.sort_by_key(|span| span.start);
+    spans
+        .into_iter()
+        .filter_map(|span| content.get(span))
+        .flat_map(|definition| [definition.trim_end(), "\n"])
+        .collect()
 }
 
 /// Maximum evaluation recursion depth. Mirrors the parser's `MAX_DEPTH` and
@@ -87,12 +117,24 @@ impl EvalContext {
 /// would produce).
 const MAX_EVAL_DEPTH: usize = 256;
 
+/// How deep arrays and objects may nest in a value.
+///
+/// Cloning, comparing, printing and dropping a value all recurse once for
+/// each level, and a pipeline can add a level at every stage without
+/// nesting the query at all: `1 | [.] | [.] ...` with 50,000 stages built a
+/// value 50,000 deep and overflowed the stack. The limit is the one on
+/// nesting in the query, which a literal such as `[[[1]]]` already had.
+const MAX_VALUE_DEPTH: usize = MAX_EVAL_DEPTH;
+
 /// Query execution engine.
 pub struct Engine {
     registry: Arc<Registry>,
     context: EvalContext,
     /// Current evaluation recursion depth (guarded in `eval_expr`).
     depth: usize,
+    /// The text of the query being run, which its spans index into. Empty
+    /// when the query was put together by hand.
+    source: Arc<str>,
 }
 
 impl Engine {
@@ -108,7 +150,29 @@ impl Engine {
             registry: Arc::new(registry),
             context,
             depth: 0,
+            source: Arc::from(""),
         }
+    }
+
+    /// An error of `kind`, at `span` of the query being run.
+    ///
+    /// Errors found while running a query were given their span but not
+    /// the query's text, and without the text there is nothing to point
+    /// at: they printed as one line, where a parse error shows the query
+    /// with the offending part underlined.
+    fn error(&self, kind: QueryErrorKind, span: Span) -> QueryError {
+        QueryError::new(kind, span, self.source.to_string())
+    }
+
+    /// `error`, placed at `span` unless it already says where it happened.
+    /// An operator or a function knows what went wrong, but not where in
+    /// the query it stands.
+    fn locate(&self, mut error: QueryError, span: Span) -> QueryError {
+        if error.0.source.is_empty() {
+            error.0.span = span;
+            error.0.source = self.source.to_string();
+        }
+        error
     }
 
     /// Make headings' `.slug`, and `slugify`, in `style` rather than the
@@ -148,6 +212,7 @@ impl Engine {
     }
 
     fn eval_piped(&mut self, piped: &PipedExpr) -> Result<Vec<Value>, QueryError> {
+        self.source = Arc::clone(&piped.source);
         let document = Value::Document(self.context.document.clone());
         self.eval_stages(&piped.stages, document)
     }
@@ -166,20 +231,47 @@ impl Engine {
     /// heading).
     fn eval_stages(&mut self, stages: &[Expr], input: Value) -> Result<Vec<Value>, QueryError> {
         let saved = self.context.current.clone();
-        let result = self.run_stages(stages, input);
+        let result = self.run_stages(stages, vec![input], false);
         self.context.current = saved;
         result
     }
 
-    fn run_stages(&mut self, stages: &[Expr], input: Value) -> Result<Vec<Value>, QueryError> {
-        let mut current = vec![input];
-        let mut is_stream = false;
-
+    /// Run `stages` over the values in `current`, which are a stream when
+    /// `is_stream` and one value otherwise.
+    fn run_stages(
+        &mut self,
+        stages: &[Expr],
+        mut current: Vec<Value>,
+        mut is_stream: bool,
+    ) -> Result<Vec<Value>, QueryError> {
         for stage in stages {
             let mode = self.stream_mode(stage);
             let collect = is_stream && mode != StreamMode::PerValue;
 
-            current = if collect {
+            current = if !collect {
+                let mut next = Vec::new();
+                for value in current {
+                    self.context.current = value;
+                    next.extend(self.eval_expr(stage)?);
+                }
+                next
+            } else if let Expr::Function { name, args, .. } = stage
+                && name == "_pipe"
+            {
+                // A property chain on a collection function, `first.text`:
+                // the function takes the stream and the properties follow
+                // as stages of their own, so `sort_by(.level).text` is
+                // `sort_by(.level) | .text`. Counted as a level of nesting,
+                // which a pipe evaluated as an expression would be.
+                self.depth += 1;
+                let out = if self.depth > MAX_EVAL_DEPTH {
+                    Err(self.error(QueryErrorKind::RecursionLimit, stage.span()))
+                } else {
+                    self.run_stages(args, current, true)
+                };
+                self.depth -= 1;
+                out?
+            } else {
                 self.context.current = Value::Array(current);
                 let out = self.eval_expr(stage)?;
                 match (mode, <[Value; 1]>::try_from(out)) {
@@ -187,13 +279,6 @@ impl Engine {
                     (_, Ok(single)) => single.into(),
                     (_, Err(out)) => out,
                 }
-            } else {
-                let mut next = Vec::new();
-                for value in current {
-                    self.context.current = value;
-                    next.extend(self.eval_expr(stage)?);
-                }
-                next
             };
 
             is_stream = self.yields_stream(stage, is_stream);
@@ -202,25 +287,65 @@ impl Engine {
         Ok(current)
     }
 
-    /// How the function a pipeline stage calls treats a piped stream.
+    /// How a pipeline stage treats a piped stream, which is how the
+    /// function it starts with does.
     ///
-    /// A stage that starts with a reducing function, as `count > 3` and
-    /// `count + 1` do, reduces too: it compares or adds to the count of the
-    /// whole stream. It used to run once per value, so `.h | count > 3`
-    /// printed `false` for each heading.
+    /// That function is the call itself, or the one at the head of a
+    /// property chain (`first.text`), an index (`sort_by(.level)[0]`), an
+    /// operator (`count > 3`, `-count`, `not count > 3`) or a condition
+    /// (`if count > 3 ...`). Only a bare call and the left of a binary
+    /// operator used to be looked at, so the other shapes ran once per
+    /// value: `.h | first.text` printed every heading's text.
+    ///
+    /// Whatever wraps a reducing function reduces too. An ordering
+    /// function's stream stays a stream through a property chain or a slice
+    /// (`sort_by(.level)[1:]`), and an index picks one value from it. Under
+    /// an operator or a condition an ordering function is not looked
+    /// through, as it never was, so `.h | text | limit(3) + "..."` still
+    /// shortens each text.
     fn stream_mode(&self, stage: &Expr) -> StreamMode {
-        match stage {
-            Expr::Function { name, .. } if !is_internal_form(name) => self
-                .registry
-                .get_function(name)
-                .map(|f| f.stream)
-                .unwrap_or_default(),
-            Expr::Binary { left, .. } => match self.stream_mode(left) {
-                StreamMode::Reduce => StreamMode::Reduce,
-                _ => StreamMode::PerValue,
-            },
-            _ => StreamMode::PerValue,
+        // What the wrapper nearest the head makes of an ordering function.
+        let mut ordered = StreamMode::Reorder;
+        let mut head = stage;
+        loop {
+            head = match head {
+                Expr::Binary { left: inner, .. }
+                | Expr::Unary { expr: inner, .. }
+                | Expr::Conditional {
+                    condition: inner, ..
+                } => {
+                    ordered = StreamMode::PerValue;
+                    inner
+                }
+                Expr::Function { name, args, .. } if is_internal_form(name) => {
+                    let sliced = matches!(
+                        args.get(1).map(decode_index_arg),
+                        Some(IndexOp::Slice { .. })
+                    );
+                    if name == "_index" && !sliced {
+                        ordered = StreamMode::Reduce;
+                    }
+                    match args.first() {
+                        Some(first) => first,
+                        None => return StreamMode::PerValue,
+                    }
+                }
+                Expr::Function { name, .. } => {
+                    let mode = self.registry.get_function(name).map(|f| f.stream);
+                    return match mode.unwrap_or_default() {
+                        StreamMode::Reorder => ordered,
+                        mode => mode,
+                    };
+                }
+                _ => return StreamMode::PerValue,
+            };
         }
+    }
+
+    /// Whether `stage` takes a stream whole, as one array, when it is
+    /// piped one.
+    fn collects(&self, stage: &Expr) -> bool {
+        self.stream_mode(stage) != StreamMode::PerValue
     }
 
     /// Whether `expr`, given an input that is (`input`) or is not a stream,
@@ -230,42 +355,90 @@ impl Engine {
     /// so that `.h | text | first` is the first heading's text even in a
     /// document with one heading, rather than that text's first character.
     fn yields_stream(&self, expr: &Expr, input: bool) -> bool {
+        self.yields_stream_within(expr, input, MAX_EVAL_DEPTH)
+    }
+
+    /// [`Self::yields_stream`], looking at most `depth` levels into `expr`.
+    ///
+    /// This runs outside `eval_expr` and its depth guard, so it keeps its
+    /// own count, and like the evaluator it walks a chain of operators or
+    /// `elif` branches in a loop. Past the depth the evaluator stops at,
+    /// the answer cannot matter.
+    fn yields_stream_within(&self, expr: &Expr, input: bool, depth: usize) -> bool {
+        let Some(depth) = depth.checked_sub(1) else {
+            return input;
+        };
         match expr {
             Expr::Element { kind, index, .. } => match (kind, index) {
                 (ElementKind::FrontMatter, _) | (_, Some(IndexOp::Single(_))) => input,
                 _ => true,
             },
             Expr::Hierarchy { .. } => true,
-            Expr::Group { expr, .. } => self.yields_stream(expr, input),
-            Expr::Conditional {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                // With no `else` the input passes through unchanged.
-                self.yields_stream(then_branch, input)
-                    || else_branch
-                        .as_deref()
-                        .map_or(input, |e| self.yields_stream(e, input))
+            Expr::Group { expr, .. } => self.yields_stream_within(expr, input, depth),
+            Expr::Conditional { .. } => {
+                // Each value of the condition picks a branch. With no
+                // `else` the input passes through unchanged. A condition
+                // that starts with a collection function takes the stream
+                // as one value, and then so do the branches.
+                let input = input && !self.collects(expr);
+                let mut branch = expr;
+                while let Expr::Conditional {
+                    condition,
+                    then_branch,
+                    else_branch,
+                    ..
+                } = branch
+                {
+                    if self.yields_stream_within(condition, input, depth)
+                        || self.yields_stream_within(then_branch, input, depth)
+                    {
+                        return true;
+                    }
+                    match else_branch.as_deref() {
+                        Some(next) => branch = next,
+                        None => return input,
+                    }
+                }
+                self.yields_stream_within(branch, input, depth)
             }
             Expr::Function { name, args, .. } => match name.as_str() {
                 "_pipe" => args
                     .iter()
-                    .fold(input, |s, stage| self.yields_stream(stage, s)),
+                    .fold(input, |s, stage| self.yields_stream_within(stage, s, depth)),
                 // An index or a slice keeps its target's shape: one array
                 // sliced is one array, and a stream sliced is a stream.
                 "_index" => match args.get(1).map(decode_index_arg) {
                     Some(IndexOp::Single(_) | IndexOp::Slice { .. }) => {
-                        self.yields_stream(&args[0], input)
+                        self.yields_stream_within(&args[0], input, depth)
                     }
                     _ => true,
                 },
-                _ => match self.stream_mode(expr) {
-                    StreamMode::PerValue | StreamMode::Reorder => input,
-                    StreamMode::Reduce => false,
+                _ => match self.registry.get_function(name).and_then(Form::of) {
+                    // Any number of headings from one.
+                    Some(Form::Children | Form::Siblings | Form::Descendants) => true,
+                    _ => match self.stream_mode(expr) {
+                        StreamMode::PerValue | StreamMode::Reorder => input,
+                        StreamMode::Reduce => false,
+                    },
                 },
             },
-            Expr::Binary { .. } if self.stream_mode(expr) == StreamMode::Reduce => false,
+            // One result for each combination of the operands' values. An
+            // operator that starts with a collection function takes the
+            // stream as one value, so `.h | count > 3` is one answer.
+            Expr::Binary { .. } => {
+                let input = input && !self.collects(expr);
+                let mut operand = expr;
+                while let Expr::Binary { left, right, .. } = operand {
+                    if self.yields_stream_within(right, input, depth) {
+                        return true;
+                    }
+                    operand = left;
+                }
+                self.yields_stream_within(operand, input, depth)
+            }
+            Expr::Unary { expr: operand, .. } => {
+                self.yields_stream_within(operand, input && !self.collects(expr), depth)
+            }
             _ => input,
         }
     }
@@ -274,11 +447,7 @@ impl Engine {
         self.depth += 1;
         if self.depth > MAX_EVAL_DEPTH {
             self.depth -= 1;
-            return Err(QueryError::new(
-                QueryErrorKind::RecursionLimit,
-                expr.span(),
-                String::new(),
-            ));
+            return Err(self.error(QueryErrorKind::RecursionLimit, expr.span()));
         }
         let result = self.eval_expr_inner(expr);
         self.depth -= 1;
@@ -348,11 +517,15 @@ impl Engine {
         // `{p: 1} | .p` into every paragraph in the document. On the
         // document itself the selector still wins, so `.h2` and `. | .code`
         // select elements as they always have.
-        if !matches!(self.context.current, Value::Document(_))
-            && let Some(value) = self.context.current.get_property(name)
-        {
+        if let Some(value) = self.own_key(name) {
             let mut values = match value {
                 Value::Array(items) if index.is_some() || !filters.is_empty() => items,
+                // `[]` on an object is its values (see `eval_index`).
+                Value::Object(map) | Value::FrontMatter(map)
+                    if matches!(index, Some(IndexOp::Iterate)) =>
+                {
+                    map.into_values().collect()
+                }
                 other => vec![other],
             };
             for filter in filters {
@@ -380,6 +553,24 @@ impl Engine {
         }
 
         Ok(elements)
+    }
+
+    /// The key or property `name` of the current value, which a selector of
+    /// that name reads in place of selecting elements. The document has
+    /// none: on it the selector always wins.
+    fn own_key(&self, name: &str) -> Option<Value> {
+        if matches!(self.context.current, Value::Document(_)) {
+            return None;
+        }
+        self.context.current.get_property(name)
+    }
+
+    /// Whether `expr` is a selector that reads a key of the current value.
+    fn reads_key(&self, mut expr: &Expr) -> bool {
+        while let Expr::Group { expr: inner, .. } = expr {
+            expr = inner;
+        }
+        matches!(expr, Expr::Element { name, .. } if self.own_key(name).is_some())
     }
 
     /// Every element of `kind` in the document.
@@ -474,28 +665,13 @@ impl Engine {
         let scope_end = end_heading.map_or(self.context.raw_content.len(), |h| h.offset);
 
         match kind {
-            ElementKind::Heading(level_filter) => {
-                // Walking the subtree with the lowest level seen so far: a
-                // heading is a direct child when nothing between it and the
-                // parent sits at a shallower level than it does.
-                let mut shallowest = u8::MAX;
-                let mut results = Vec::new();
-                for h in headings[parent_idx + 1..]
-                    .iter()
-                    .take_while(|h| h.level > parent_level)
-                {
-                    let is_child = h.level <= shallowest;
-                    shallowest = shallowest.min(h.level);
-                    if direct && !is_child {
-                        continue;
-                    }
-                    if level_filter.is_some_and(|level| h.level != level) {
-                        continue;
-                    }
-                    results.push(Value::Heading(h.clone()));
-                }
-                results
-            }
+            ElementKind::Heading(level_filter) => self
+                .headings_under(Some(parent), direct)
+                .into_iter()
+                .filter(|h| level_filter.is_none_or(|level| h.level == level))
+                .cloned()
+                .map(Value::Heading)
+                .collect(),
             ElementKind::Code => {
                 // A block's start_line is its opening fence's row in the
                 // document, so the global list scopes by line. Re-parsing
@@ -530,12 +706,24 @@ impl Engine {
             // Images, tables, lists, paragraphs and blockquotes carry no
             // source position, so the section is parsed on its own. None of
             // them holds a line number for that to get wrong.
+            //
+            // It is parsed with the document's reference definitions after
+            // it. On its own, an image or a link written by reference,
+            // `![logo][logo-ref]`, whose definition sits under another
+            // heading was not one: `.h2[Tips] | .img` found nothing where
+            // `.img` found it.
             ElementKind::Image
             | ElementKind::Table
             | ElementKind::List
             | ElementKind::Blockquote
             | ElementKind::Paragraph => {
-                let section = extract_blocks(&self.context.raw_content[scope_start..scope_end]);
+                let slice = &self.context.raw_content[scope_start..scope_end];
+                let definitions = &self.context.reference_definitions;
+                let section = if definitions.is_empty() {
+                    extract_blocks(slice)
+                } else {
+                    extract_blocks(&format!("{slice}\n\n{definitions}"))
+                };
                 match kind {
                     ElementKind::Image => section.images.into_iter().map(Value::Image).collect(),
                     ElementKind::Table => section.tables.into_iter().map(Value::Table).collect(),
@@ -553,6 +741,89 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// The headings under `parent` in the outline, or under the document
+    /// itself for `None`: its children when `direct`, and otherwise every
+    /// heading down to the next one at its level or above.
+    fn headings_under(&self, parent: Option<&HeadingValue>, direct: bool) -> Vec<&HeadingValue> {
+        let headings = &self.context.headings;
+        let (after, level) = match parent {
+            Some(parent) => (parent.index + 1, parent.level),
+            None => (0, 0),
+        };
+        // Walking the subtree with the lowest level seen so far: a heading
+        // is a direct child when nothing between it and the parent sits at
+        // a shallower level than it does.
+        let mut shallowest = u8::MAX;
+        let mut found = Vec::new();
+        for h in headings
+            .get(after..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|h| h.level > level)
+        {
+            let is_child = h.level <= shallowest;
+            shallowest = shallowest.min(h.level);
+            if is_child || !direct {
+                found.push(h);
+            }
+        }
+        found
+    }
+
+    /// The heading `heading` sits under: the nearest one before it at a
+    /// shallower level.
+    fn parent_of(&self, heading: &HeadingValue) -> Option<&HeadingValue> {
+        self.context
+            .headings
+            .get(..heading.index)?
+            .iter()
+            .rev()
+            .find(|h| h.level < heading.level)
+    }
+
+    /// `parent`, `children`, `siblings`, `next`, `prev` and `descendants`:
+    /// the headings that stand in that relation to the input heading, as a
+    /// stream. Siblings are the other children of the same parent, in
+    /// document order, and `next` and `prev` the ones on either side. A
+    /// heading with no parent has none, and the document, which is the
+    /// root of the outline, has children and descendants.
+    fn eval_navigation(&self, form: Form, span: Span) -> Result<Vec<Value>, QueryError> {
+        let found = match (&self.context.current, form) {
+            (Value::Heading(h), Form::Children) => self.headings_under(Some(h), true),
+            (Value::Heading(h), Form::Descendants) => self.headings_under(Some(h), false),
+            (Value::Document(_), Form::Children) => self.headings_under(None, true),
+            (Value::Document(_), Form::Descendants) => self.headings_under(None, false),
+            (Value::Heading(h), Form::Parent) => self.parent_of(h).into_iter().collect(),
+            (Value::Heading(h), Form::Siblings) => {
+                let mut family = self.headings_under(self.parent_of(h), true);
+                family.retain(|sibling| sibling.index != h.index);
+                family
+            }
+            (Value::Heading(h), Form::Next | Form::Prev) => {
+                let family = self.headings_under(self.parent_of(h), true);
+                let at = family.iter().position(|sibling| sibling.index == h.index);
+                let beside = match form {
+                    Form::Next => at.map(|at| at + 1),
+                    _ => at.and_then(|at| at.checked_sub(1)),
+                };
+                beside
+                    .and_then(|i| family.get(i).copied())
+                    .into_iter()
+                    .collect()
+            }
+            (other, _) => {
+                return Err(self.error(
+                    QueryErrorKind::TypeError {
+                        expected: "heading",
+                        found: other.kind().to_string(),
+                    },
+                    span,
+                ));
+            }
+        };
+        Ok(found.into_iter().cloned().map(Value::Heading).collect())
     }
 
     fn apply_filter(
@@ -575,6 +846,17 @@ impl Engine {
                     _ => text_filter_matches(v, type_name, false),
                 })
                 .collect()),
+            // Tried on what a text filter is: a code block's language, and
+            // anything else's text. A regex minds case, as `matches` does.
+            Filter::Regex { regex, .. } => Ok(elements
+                .into_iter()
+                .filter(|v| match v {
+                    Value::Code(code) => {
+                        code.language.as_deref().is_some_and(|l| regex.is_match(l))
+                    }
+                    _ => regex.is_match(&v.to_text()),
+                })
+                .collect()),
         }
     }
 
@@ -590,10 +872,8 @@ impl Engine {
                     return Ok(vec![Value::Array(children)]);
                 }
                 "parent" => {
-                    let parent = self.context.headings[..heading.index]
-                        .iter()
-                        .rev()
-                        .find(|h| h.level < heading.level)
+                    let parent = self
+                        .parent_of(heading)
                         .map_or(Value::Null, |h| Value::Heading(h.clone()));
                     return Ok(vec![parent]);
                 }
@@ -609,13 +889,12 @@ impl Engine {
             // properties are fixed, and a wrong one is still an error.
             Ok(vec![Value::Null])
         } else {
-            Err(QueryError::new(
+            Err(self.error(
                 QueryErrorKind::PropertyNotFound {
                     property: name.to_string(),
                     on_type: current.kind().to_string(),
                 },
                 span,
-                String::new(),
             ))
         }
     }
@@ -635,18 +914,6 @@ impl Engine {
             "_index" if args.len() >= 2 => {
                 return self.eval_index(&args[0], &args[1]);
             }
-            // Higher-order forms whose single argument is an expression to be
-            // evaluated *per element* (with `current` bound to each element),
-            // not once against the whole input.
-            "any" | "all" if args.len() == 1 => {
-                return self.eval_any_all(name == "all", &args[0]);
-            }
-            "sort_by" if args.len() == 1 => {
-                return self.eval_sort_by(&args[0]);
-            }
-            "group_by" if args.len() == 1 => {
-                return self.eval_group_by(&args[0]);
-            }
             _ => {}
         }
 
@@ -654,6 +921,33 @@ impl Engine {
         let func = self.registry.get_function(name).cloned();
 
         if let Some(func) = func {
+            // A form is evaluated here, and an argument that is an
+            // expression for the engine to run is left unevaluated. With
+            // the wrong number of arguments the arity check below rejects
+            // the call.
+            if let Some(form) = Form::of(&func) {
+                let values = match (form, args) {
+                    (Form::Select, [cond]) => Some(self.eval_select(cond)),
+                    (Form::Any, [cond]) => Some(self.eval_any_all(false, cond)),
+                    (Form::All, [cond]) => Some(self.eval_any_all(true, cond)),
+                    (Form::SortBy, [key]) => Some(self.eval_sort_by(key)),
+                    (Form::GroupBy, [key]) => Some(self.eval_group_by(key)),
+                    (
+                        Form::Parent
+                        | Form::Children
+                        | Form::Siblings
+                        | Form::Next
+                        | Form::Prev
+                        | Form::Descendants,
+                        [],
+                    ) => Some(self.eval_navigation(form, span)),
+                    _ => None,
+                };
+                if let Some(values) = values {
+                    return values.and_then(bounded).map_err(|e| self.locate(e, span));
+                }
+            }
+
             // Evaluate arguments
             let mut eval_args = Vec::new();
 
@@ -678,27 +972,33 @@ impl Engine {
                 eval_args.len()
             };
             if !func.accepts_arity(provided) {
-                return Err(QueryError::new(
+                return Err(self.error(
                     QueryErrorKind::InvalidArity {
                         function: name.to_string(),
                         expected: describe_arity(&func.arity),
                         found: provided,
                     },
                     span,
-                    String::new(),
                 ));
             }
 
             func.call(&eval_args, &self.context)
+                .and_then(bounded)
+                .map_err(|e| self.locate(e, span))
+        } else if args.is_empty()
+            && let Some(value) = self.context.current.get_property(name)
+        {
+            // A bare name that is no function reads the input's property
+            // of that name, so `.img | alt` is `.img | .alt`. Only when
+            // the input has it: anything else is still an unknown
+            // function, with its suggestions.
+            Ok(vec![value])
         } else {
             // Unknown function
             let suggestions = self.registry.suggest_function(name);
-            Err(QueryError::new(
-                QueryErrorKind::UnknownFunction(name.to_string()),
-                span,
-                String::new(),
-            )
-            .with_suggestions(suggestions.into_iter().map(String::from).collect()))
+            Err(self
+                .error(QueryErrorKind::UnknownFunction(name.to_string()), span)
+                .with_suggestions(suggestions.into_iter().map(String::from).collect()))
         }
     }
 
@@ -717,9 +1017,31 @@ impl Engine {
     /// `null`. Strings slice by character. When the values are neither, as
     /// in `(.h | select(.level == 2))[0]`, the stream itself is indexed.
     /// Negative indices count from the end either way.
+    ///
+    /// `[]` runs through an object's values as it does an array's items, so
+    /// `.fm[]` is each front matter value. It used to hand the object back
+    /// whole.
     fn eval_index(&mut self, target: &Expr, index_arg: &Expr) -> Result<Vec<Value>, QueryError> {
         let target_vals = self.eval_expr(target)?;
         let index = decode_index_arg(index_arg);
+
+        let holds_items = |v: &Value| matches!(v, Value::Array(_)) || v.as_map().is_some();
+        if matches!(index, IndexOp::Iterate)
+            && !target_vals.is_empty()
+            && target_vals.iter().all(holds_items)
+        {
+            let mut results = Vec::new();
+            for value in target_vals {
+                match value {
+                    Value::Object(map) | Value::FrontMatter(map) => {
+                        results.extend(map.into_values())
+                    }
+                    Value::Array(items) => results.extend(items),
+                    other => results.push(other),
+                }
+            }
+            return Ok(results);
+        }
 
         if !target_vals.is_empty() && target_vals.iter().all(|v| matches!(v, Value::Array(_))) {
             let mut results = Vec::new();
@@ -771,14 +1093,34 @@ impl Engine {
         }
     }
 
-    /// Evaluate `cond` against `element` (with `current` bound to it) and return
-    /// its truthiness. Restores `current` afterward.
+    /// Whether `cond` holds for the current value: whether any value it
+    /// yields is truthy.
+    ///
+    /// `select` used to be handed its condition's values wrapped in an
+    /// array when there were two or more, and a non-empty array is truthy,
+    /// so `select(.code | .lang == "python")` kept every heading with two
+    /// code blocks whatever their languages. `any` and `all` looked at the
+    /// first value only.
+    fn holds(&mut self, cond: &Expr) -> Result<bool, QueryError> {
+        Ok(self.eval_expr(cond)?.iter().any(Value::is_truthy))
+    }
+
+    /// `select(cond)`: the input, once, when `cond` holds for it.
+    fn eval_select(&mut self, cond: &Expr) -> Result<Vec<Value>, QueryError> {
+        Ok(if self.holds(cond)? {
+            vec![self.context.current.clone()]
+        } else {
+            Vec::new()
+        })
+    }
+
+    /// Whether `cond` holds for `element` (with `current` bound to it).
+    /// Restores `current` afterward.
     fn eval_predicate(&mut self, element: &Value, cond: &Expr) -> Result<bool, QueryError> {
         let saved = std::mem::replace(&mut self.context.current, element.clone());
-        let result = self.eval_expr(cond);
+        let result = self.holds(cond);
         self.context.current = saved;
-        let vals = result?;
-        Ok(vals.into_iter().next().unwrap_or(Value::Null).is_truthy())
+        result
     }
 
     /// Evaluate `key_expr` against `element` (with `current` bound to it) and
@@ -858,8 +1200,16 @@ impl Engine {
         parent: &Expr,
         child: &Expr,
         direct: bool,
-        _span: Span,
+        span: Span,
     ) -> Result<Vec<Value>, QueryError> {
+        // Between two keys `>` is greater-than. The parser reads
+        // `.code > .link` as a hierarchy, since both names are selectors,
+        // but on an object with those keys each reads its key, and the
+        // hierarchy of two numbers was nothing at all.
+        if direct && self.reads_key(parent) {
+            return self.eval_binary(BinaryOp::Gt, parent, child, span);
+        }
+
         // Evaluate parent expression
         let parent_values = self.eval_expr(parent)?;
 
@@ -885,82 +1235,130 @@ impl Engine {
         Ok(results)
     }
 
+    /// Evaluate `left op right`.
+    ///
+    /// A chain such as `a + b + c` is a tree that leans left, one level
+    /// for each operator. It is walked down and then combined back up in a
+    /// loop, so only its first operand is a level of nesting. Each
+    /// operator used to be one, and a sum of 300 terms failed with
+    /// "Expression nesting too deep".
     fn eval_binary(
         &mut self,
         op: BinaryOp,
         left: &Expr,
         right: &Expr,
-        _span: Span,
+        span: Span,
     ) -> Result<Vec<Value>, QueryError> {
-        let left_vals = self.eval_expr(left)?;
-        let right_vals = self.eval_expr(right)?;
+        let mut links = vec![(op, right, span)];
+        let mut first = left;
+        while let Expr::Binary {
+            op,
+            left,
+            right,
+            span,
+        } = first
+        {
+            links.push((*op, right.as_ref(), *span));
+            first = left;
+        }
 
-        let left_val = left_vals.into_iter().next().unwrap_or(Value::Null);
-        let right_val = right_vals.into_iter().next().unwrap_or(Value::Null);
+        let mut values = self.eval_expr(first)?;
+        while let Some((op, right, span)) = links.pop() {
+            values = self.combine(op, values, right, span)?;
+        }
+        Ok(values)
+    }
 
-        let result = match op {
-            BinaryOp::Eq => Value::Bool(values_equal(&left_val, &right_val)),
-            BinaryOp::Ne => Value::Bool(!values_equal(&left_val, &right_val)),
-            // jq's order across types, the one `sort` uses: null, booleans,
-            // numbers, strings, arrays, objects. Values of different types
-            // used to compare as equal, so `<` and `>` were false while `<=`
-            // and `>=` were true for the same pair.
-            BinaryOp::Lt => Value::Bool(left_val.sort_cmp(&right_val).is_lt()),
-            BinaryOp::Le => Value::Bool(left_val.sort_cmp(&right_val).is_le()),
-            BinaryOp::Gt => Value::Bool(left_val.sort_cmp(&right_val).is_gt()),
-            BinaryOp::Ge => Value::Bool(left_val.sort_cmp(&right_val).is_ge()),
-            BinaryOp::And => Value::Bool(left_val.is_truthy() && right_val.is_truthy()),
-            BinaryOp::Or => Value::Bool(left_val.is_truthy() || right_val.is_truthy()),
-            BinaryOp::Add => add_values(&left_val, &right_val)?,
-            BinaryOp::Sub => sub_values(&left_val, &right_val)?,
-            BinaryOp::Mul => mul_values(&left_val, &right_val)?,
-            BinaryOp::Div => div_values(&left_val, &right_val)?,
-            BinaryOp::Mod => mod_values(&left_val, &right_val)?,
-            BinaryOp::Alt => {
-                if left_val.is_truthy() {
-                    left_val
-                } else {
-                    right_val
+    /// The results of `op` over `lefts`, the values of its left operand,
+    /// and the values of `right`.
+    fn combine(
+        &mut self,
+        op: BinaryOp,
+        lefts: Vec<Value>,
+        right: &Expr,
+        span: Span,
+    ) -> Result<Vec<Value>, QueryError> {
+        let lefts = operand(lefts);
+
+        // One result for each combination of the operands' values, as in
+        // jq. Only the first value of each used to count, so
+        // `.h2.text + "!"` gave one line however many h2s there were, and
+        // `select(.children[].text == "Usage")` tested the first child.
+        //
+        // `and`, `or` and `//` leave their right side alone when the left
+        // settles the answer. Both sides were always evaluated, so
+        // `false and (1 / 0)` failed with a division by zero.
+        let mut results = Vec::new();
+        match op {
+            // jq runs through the left operand's values for these two.
+            BinaryOp::And | BinaryOp::Or => {
+                let settles = op == BinaryOp::Or;
+                let mut rights = None;
+                for left in &lefts {
+                    if left.is_truthy() == settles {
+                        results.push(Value::Bool(settles));
+                        continue;
+                    }
+                    if rights.is_none() {
+                        rights = Some(operand(self.eval_expr(right)?));
+                    }
+                    for right in rights.iter().flatten() {
+                        results.push(Value::Bool(right.is_truthy()));
+                    }
                 }
             }
-        };
+            // The left operand's truthy values, or failing any, the
+            // right operand's.
+            BinaryOp::Alt => {
+                results.extend(lefts.into_iter().filter(Value::is_truthy));
+                if results.is_empty() {
+                    results = operand(self.eval_expr(right)?);
+                }
+            }
+            // And through the right operand's for the rest, so
+            // `(1, 2) + (10, 20)` is 11, 12, 21, 22.
+            _ => {
+                let rights = operand(self.eval_expr(right)?);
+                for right in &rights {
+                    for left in &lefts {
+                        let result = apply_binary(op, left, right);
+                        results.push(result.map_err(|e| self.locate(e, span))?);
+                    }
+                }
+            }
+        }
 
-        Ok(vec![result])
+        Ok(results)
     }
 
     fn eval_unary(
         &mut self,
         op: UnaryOp,
         expr: &Expr,
-        _span: Span,
+        span: Span,
     ) -> Result<Vec<Value>, QueryError> {
-        let vals = self.eval_expr(expr)?;
-        let val = vals.into_iter().next().unwrap_or(Value::Null);
-
-        let result = match op {
-            UnaryOp::Not => Value::Bool(!val.is_truthy()),
-            UnaryOp::Neg => match val {
-                Value::Number(n) => Value::Number(-n),
-                other => {
-                    return Err(QueryError::new(
+        operand(self.eval_expr(expr)?)
+            .into_iter()
+            .map(|val| match op {
+                UnaryOp::Not => Ok(Value::Bool(!val.is_truthy())),
+                UnaryOp::Neg => match val {
+                    Value::Number(n) => Ok(Value::Number(-n)),
+                    other => Err(self.error(
                         QueryErrorKind::InvalidOperation(format!(
                             "{} cannot be negated",
                             other.kind()
                         )),
-                        Span::default(),
-                        String::new(),
-                    ));
-                }
-            },
-        };
-
-        Ok(vec![result])
+                        span,
+                    )),
+                },
+            })
+            .collect()
     }
 
     fn eval_object(
         &mut self,
         pairs: &[(String, Expr)],
-        _span: Span,
+        span: Span,
     ) -> Result<Vec<Value>, QueryError> {
         let mut obj = IndexMap::new();
 
@@ -974,17 +1372,17 @@ impl Engine {
             obj.insert(key.clone(), value);
         }
 
-        Ok(vec![Value::Object(obj)])
+        bounded(vec![Value::Object(obj)]).map_err(|e| self.locate(e, span))
     }
 
-    fn eval_array(&mut self, elements: &[Expr], _span: Span) -> Result<Vec<Value>, QueryError> {
+    fn eval_array(&mut self, elements: &[Expr], span: Span) -> Result<Vec<Value>, QueryError> {
         let mut arr = Vec::new();
 
         for elem in elements {
             arr.extend(self.eval_expr(elem)?);
         }
 
-        Ok(vec![Value::Array(arr)])
+        bounded(vec![Value::Array(arr)]).map_err(|e| self.locate(e, span))
     }
 
     fn eval_conditional(
@@ -993,19 +1391,62 @@ impl Engine {
         then_branch: &Expr,
         else_branch: Option<&Expr>,
     ) -> Result<Vec<Value>, QueryError> {
-        let cond_vals = self.eval_expr(condition)?;
-        let cond = cond_vals.into_iter().next().unwrap_or(Value::Null);
+        // Each value of the condition picks a branch, as in jq.
+        //
+        // An `elif` is a conditional in the `else` of the one before it.
+        // The chain is walked down in a loop, noting at each branch which
+        // way each condition value went, and put together on the way back,
+        // so only the conditions and the branch bodies are levels of
+        // nesting. Each `elif` used to be one.
+        let (mut condition, mut then_branch, mut else_branch) =
+            (condition, then_branch, else_branch);
+        let mut taken: Vec<(Vec<bool>, Vec<Value>)> = Vec::new();
+        let mut results = loop {
+            let held: Vec<bool> = operand(self.eval_expr(condition)?)
+                .iter()
+                .map(Value::is_truthy)
+                .collect();
+            let then_values = if held.contains(&true) {
+                self.eval_expr(then_branch)?
+            } else {
+                Vec::new()
+            };
+            let falls_through = held.contains(&false);
+            taken.push((held, then_values));
+            if !falls_through {
+                break Vec::new();
+            }
+            match else_branch {
+                Some(Expr::Conditional {
+                    condition: next_condition,
+                    then_branch: next_then,
+                    else_branch: next_else,
+                    ..
+                }) => {
+                    condition = next_condition;
+                    then_branch = next_then;
+                    else_branch = next_else.as_deref();
+                }
+                Some(else_expr) => break self.eval_expr(else_expr)?,
+                // No `else` passes the input through, as in jq 1.7, so
+                // `if .level == 1 then upper end` leaves other headings
+                // alone rather than turning them into null.
+                None => break vec![self.context.current.clone()],
+            }
+        };
 
-        if cond.is_truthy() {
-            self.eval_expr(then_branch)
-        } else if let Some(else_expr) = else_branch {
-            self.eval_expr(else_expr)
-        } else {
-            // No `else` passes the input through, as in jq 1.7, so
-            // `if .level == 1 then upper end` leaves other headings alone
-            // rather than turning them into null.
-            Ok(vec![self.context.current.clone()])
+        while let Some((held, then_values)) = taken.pop() {
+            results = match held[..] {
+                [true] => then_values,
+                [false] => results,
+                _ => held
+                    .iter()
+                    .flat_map(|&held| if held { &then_values } else { &results })
+                    .cloned()
+                    .collect(),
+            };
         }
+        Ok(results)
     }
 }
 
@@ -1241,6 +1682,11 @@ fn extract_frontmatter(doc: &Document) -> Option<IndexMap<String, Value>> {
 
     let block = &doc.content[crate::parser::frontmatter_range(&doc.content)?];
     let block = block.strip_prefix('\u{feff}').unwrap_or(block);
+    // TOML, between two `+++` lines as Hugo and Zola write it. It is front
+    // matter to the rest of treemd, and was an empty object here.
+    if block.starts_with("+++") {
+        return toml_frontmatter(block);
+    }
     if yaml_alias_count(block) > MAX_FRONTMATTER_ALIASES {
         return None;
     }
@@ -1257,6 +1703,34 @@ fn extract_frontmatter(doc: &Document) -> Option<IndexMap<String, Value>> {
         map.insert(k, json_to_value(v));
     }
     Some(map)
+}
+
+/// The keys of a TOML front matter block, its `+++` lines included, sorted
+/// as YAML's are. `None` when what is between the lines is not TOML.
+fn toml_frontmatter(block: &str) -> Option<IndexMap<String, Value>> {
+    fn value(v: &toml::Value) -> Value {
+        match v {
+            toml::Value::String(s) => Value::String(s.clone()),
+            toml::Value::Integer(n) => Value::Number(*n as f64),
+            toml::Value::Float(n) => Value::Number(*n),
+            toml::Value::Boolean(b) => Value::Bool(*b),
+            // A date reads as it is written.
+            toml::Value::Datetime(date) => Value::String(date.to_string()),
+            toml::Value::Array(items) => Value::Array(items.iter().map(value).collect()),
+            toml::Value::Table(table) => Value::Object(object(table)),
+        }
+    }
+    fn object(table: &toml::Table) -> IndexMap<String, Value> {
+        let mut keys: Vec<&String> = table.keys().collect();
+        keys.sort();
+        keys.into_iter()
+            .map(|key| (key.clone(), value(&table[key])))
+            .collect()
+    }
+
+    let inner = block.trim_end().strip_prefix("+++")?.strip_suffix("+++")?;
+    let table: toml::Table = inner.parse().ok()?;
+    Some(object(&table))
 }
 
 /// How many YAML aliases `yaml` uses: a `*` that starts a node, after a
@@ -1418,16 +1892,95 @@ fn code_matches_language(code: &CodeValue, language: &str) -> bool {
         .is_some_and(|lang| lang.eq_ignore_ascii_case(language))
 }
 
+/// `values`, unless one of them nests deeper than [`MAX_VALUE_DEPTH`].
+/// Checked wherever a value can gain a level: an array, an object and the
+/// result of a function.
+fn bounded(values: Vec<Value>) -> Result<Vec<Value>, QueryError> {
+    if values
+        .iter()
+        .any(|value| value.nests_deeper_than(MAX_VALUE_DEPTH))
+    {
+        return Err(QueryError::new(
+            QueryErrorKind::InvalidOperation(format!(
+                "value nested more than {MAX_VALUE_DEPTH} levels deep"
+            )),
+            Span::default(),
+            String::new(),
+        ));
+    }
+    Ok(values)
+}
+
+/// The values of an operator's operand or a condition, with `null`
+/// standing in when there are none. That is not jq, where nothing in gives
+/// nothing out, but a selector that matches nothing is common here: it
+/// keeps `.fm.draft != true` true of a document with no front matter and
+/// `.h2[Missing] // "none"` falling back, as they always have.
+fn operand(values: Vec<Value>) -> Vec<Value> {
+    if values.is_empty() {
+        vec![Value::Null]
+    } else {
+        values
+    }
+}
+
+/// `left op right` for one pair of values. For `//` that is the left value
+/// when it is truthy; over whole streams `Engine::eval_binary` chooses
+/// between the operands itself.
+fn apply_binary(op: BinaryOp, left: &Value, right: &Value) -> Result<Value, QueryError> {
+    Ok(match op {
+        BinaryOp::Eq => Value::Bool(values_equal(left, right)),
+        BinaryOp::Ne => Value::Bool(!values_equal(left, right)),
+        // jq's order across types, the one `sort` uses: null, booleans,
+        // numbers, strings, arrays, objects. Values of different types
+        // used to compare as equal, so `<` and `>` were false while `<=`
+        // and `>=` were true for the same pair.
+        BinaryOp::Lt => Value::Bool(left.sort_cmp(right).is_lt()),
+        BinaryOp::Le => Value::Bool(left.sort_cmp(right).is_le()),
+        BinaryOp::Gt => Value::Bool(left.sort_cmp(right).is_gt()),
+        BinaryOp::Ge => Value::Bool(left.sort_cmp(right).is_ge()),
+        BinaryOp::And => Value::Bool(left.is_truthy() && right.is_truthy()),
+        BinaryOp::Or => Value::Bool(left.is_truthy() || right.is_truthy()),
+        BinaryOp::Add => add_values(left, right)?,
+        BinaryOp::Sub => sub_values(left, right)?,
+        BinaryOp::Mul => mul_values(left, right)?,
+        BinaryOp::Div => div_values(left, right)?,
+        BinaryOp::Mod => mod_values(left, right)?,
+        BinaryOp::Alt => {
+            if left.is_truthy() {
+                left.clone()
+            } else {
+                right.clone()
+            }
+        }
+    })
+}
+
 /// `==` as jq has it: values of different types are never equal, so
 /// `1 == "1"` and `null == ""` are false. Comparing text made them true.
-/// Arrays, objects and elements are equal when they hold the same values.
+/// Arrays are equal item by item, and objects key by key, whatever order
+/// the keys were written in. Objects used to be compared as JSON text, so
+/// `{a: 1, b: 2} == {b: 2, a: 1}` was false. Elements are equal when they
+/// are the same element.
 fn values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Null, Value::Null) => true,
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::Number(a), Value::Number(b)) => (a - b).abs() < f64::EPSILON,
         (Value::String(a), Value::String(b)) => a == b,
-        _ => a.identity_key() == b.identity_key(),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| values_equal(a, b))
+        }
+        _ => match (a.as_map(), b.as_map()) {
+            (Some(a), Some(b)) => {
+                a.len() == b.len()
+                    && a.iter().all(|(key, value)| {
+                        b.get(key).is_some_and(|other| values_equal(value, other))
+                    })
+            }
+            (None, None) => a.identity_key() == b.identity_key(),
+            _ => false,
+        },
     }
 }
 
@@ -1492,13 +2045,63 @@ fn add_values(a: &Value, b: &Value) -> Result<Value, QueryError> {
 fn sub_values(a: &Value, b: &Value) -> Result<Value, QueryError> {
     match (a, b) {
         (Value::Number(a), Value::Number(b)) => Ok(Value::Number(a - b)),
-        (Value::Array(a), Value::Array(b)) => Ok(Value::Array(
-            a.iter()
-                .filter(|item| !b.iter().any(|gone| values_equal(item, gone)))
-                .cloned()
-                .collect(),
-        )),
+        (Value::Array(a), Value::Array(b)) => {
+            let removed = Removed::new(b);
+            Ok(Value::Array(
+                a.iter()
+                    .filter(|item| !removed.holds(item))
+                    .cloned()
+                    .collect(),
+            ))
+        }
         _ => Err(cannot(a, b, "subtracted")),
+    }
+}
+
+/// The items an array subtraction takes away, indexed once.
+///
+/// Every item on the left used to be compared with every item on the
+/// right, and comparing two elements wrote both out as JSON each time:
+/// `[.h] - [.h2]` took 7 seconds at 2,500 headings and 25 at 5,000. Items
+/// are now looked up by the key that tells values apart.
+/// Numbers are kept aside in order, because `==` allows two numbers a
+/// rounding error and a key cannot.
+struct Removed {
+    keys: HashSet<String>,
+    numbers: Vec<f64>,
+}
+
+impl Removed {
+    fn new(items: &[Value]) -> Self {
+        let mut keys = HashSet::new();
+        let mut numbers = Vec::new();
+        for item in items {
+            match item {
+                // NaN equals nothing, and would break the ordering.
+                Value::Number(n) if n.is_nan() => {}
+                Value::Number(n) => numbers.push(*n),
+                other => {
+                    keys.insert(other.identity_key());
+                }
+            }
+        }
+        numbers.sort_by(f64::total_cmp);
+        Self { keys, numbers }
+    }
+
+    /// Whether some item taken away equals `item`, as `==` has it.
+    fn holds(&self, item: &Value) -> bool {
+        match item {
+            Value::Number(n) => {
+                let near = self
+                    .numbers
+                    .partition_point(|other| other - n <= -f64::EPSILON);
+                self.numbers
+                    .get(near)
+                    .is_some_and(|other| (other - n).abs() < f64::EPSILON)
+            }
+            other => self.keys.contains(&other.identity_key()),
+        }
     }
 }
 

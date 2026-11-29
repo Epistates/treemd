@@ -73,6 +73,16 @@ impl App {
 
     /// Rebuild outline items from the tree, optionally adding document overview
     pub(super) fn rebuild_outline_items(&mut self) {
+        // A filter stays on through whatever rebuilds the outline. Only
+        // typing in the search bar applied it, so folding a match, the todo
+        // filter or a reload put the whole outline back under a search bar
+        // that still said filtered, where `n` cycled through every heading
+        // and `q` cleared the search instead of quitting.
+        if self.outline_search.is_on() && !self.search_query.is_empty() {
+            self.outline_items = self.headings_matching_search();
+            return;
+        }
+
         let mut items = Self::flatten_tree(
             &self.tree,
             &self.collapsed_headings,
@@ -162,10 +172,9 @@ impl App {
         items
     }
 
-    /// Select an outline item by index, updating both selection and scroll state.
+    /// Select an outline item by index.
     pub(super) fn select_outline_index(&mut self, idx: usize) {
         self.outline_state.select(Some(idx));
-        self.outline_scroll_state = self.outline_scroll_state.position(idx);
     }
 
     /// Select a heading by its text. Returns true if found and selected.
@@ -219,21 +228,6 @@ impl App {
         self.select_outline_index(i);
     }
 
-    /// A click on the outline's `row`-th visible row: select that heading,
-    /// or fold or unfold it when it is already selected.
-    pub(crate) fn click_outline_row(&mut self, row: usize) {
-        let index = self.outline_state.offset() + row;
-        if index >= self.outline_items.len() {
-            return;
-        }
-        self.focus = Focus::Outline;
-        if self.outline_state.selected() == Some(index) {
-            self.toggle_expand();
-        } else {
-            self.select_outline_index(index);
-        }
-    }
-
     pub fn first(&mut self) {
         if self.mode == AppMode::FilePicker {
             let total = self.file_picker_item_count();
@@ -244,7 +238,6 @@ impl App {
             self.select_outline_index(0);
         } else {
             self.content_scroll = 0;
-            self.content_scroll_state = self.content_scroll_state.position(0);
         }
     }
 
@@ -261,7 +254,6 @@ impl App {
             // Scroll to show the last line at the bottom of the viewport
             let max_scroll = self.max_content_scroll();
             self.content_scroll = max_scroll;
-            self.content_scroll_state = self.content_scroll_state.position(max_scroll);
         }
     }
 
@@ -320,8 +312,6 @@ impl App {
             if !restored {
                 let safe_idx = i.min(self.outline_items.len().saturating_sub(1));
                 self.outline_state.select(Some(safe_idx));
-                self.outline_scroll_state =
-                    ScrollbarState::new(self.outline_items.len()).position(safe_idx);
             }
         }
     }
@@ -349,8 +339,6 @@ impl App {
                 // If heading not found (shouldn't happen), clamp to valid index
                 let safe_idx = i.min(self.outline_items.len().saturating_sub(1));
                 self.outline_state.select(Some(safe_idx));
-                self.outline_scroll_state =
-                    ScrollbarState::new(self.outline_items.len()).position(safe_idx);
             }
         }
     }
@@ -378,8 +366,6 @@ impl App {
                 if !restored {
                     let safe_idx = i.min(self.outline_items.len().saturating_sub(1));
                     self.outline_state.select(Some(safe_idx));
-                    self.outline_scroll_state =
-                        ScrollbarState::new(self.outline_items.len()).position(safe_idx);
                 }
             } else {
                 // If no children, find parent and collapse it
@@ -410,8 +396,6 @@ impl App {
                         || self.select_by_text(&parent);
                     if !restored && !self.outline_items.is_empty() {
                         self.outline_state.select(Some(0));
-                        self.outline_scroll_state =
-                            ScrollbarState::new(self.outline_items.len()).position(0);
                     }
                 }
                 // No parent found, do nothing
@@ -445,7 +429,6 @@ impl App {
             || selected_text.is_some_and(|t| self.select_by_text(&t));
         if !restored && !self.outline_items.is_empty() {
             self.outline_state.select(Some(0));
-            self.outline_scroll_state = ScrollbarState::new(self.outline_items.len()).position(0);
         }
 
         let count = self.collapsed_headings.len();
@@ -509,7 +492,6 @@ impl App {
             || selected_text.is_some_and(|t| self.select_by_text(&t));
         if !restored && !self.outline_items.is_empty() {
             self.outline_state.select(Some(0));
-            self.outline_scroll_state = ScrollbarState::new(self.outline_items.len()).position(0);
         }
 
         self.set_status_message(&format!("Collapsed {} h{} headings", count, level));
@@ -635,7 +617,6 @@ impl App {
             || selected_text.is_some_and(|t| self.select_by_text(&t));
         if !restored && !self.outline_items.is_empty() {
             self.outline_state.select(Some(0));
-            self.outline_scroll_state = ScrollbarState::new(self.outline_items.len()).position(0);
         }
 
         // Set status message
@@ -693,7 +674,7 @@ impl App {
         // Decide whether to persist based on user's config type
         if self.config_has_custom_outline_width {
             // Power user: protect their custom config value, offer explicit save
-            self.set_status_message(&format!("Width: {}% | :w to save", self.outline_width));
+            self.set_status_message(&format!("Width: {}% | :sw to save", self.outline_width));
         } else {
             // New user or standard config: safe to persist for better UX
             let _ = self.config.set_outline_width(self.outline_width);
@@ -748,11 +729,19 @@ impl App {
             self.set_status_message("No bookmark yet: m sets one");
             return;
         };
-        match heading_keys(&self.document).iter().position(|k| *k == key) {
-            Some(index) => {
-                self.reveal_heading(index);
-                self.select_by_heading_index(index);
-            }
+        // The bookmarked heading, or failing that the first of its name.
+        let index = heading_keys(&self.document)
+            .iter()
+            .position(|k| *k == key)
+            .or_else(|| {
+                self.document
+                    .headings
+                    .iter()
+                    .position(|heading| heading.text == key.0)
+            });
+        match index {
+            Some(index) => self.go_to_heading(index),
+            // The whole document, by its entry in the outline.
             None => {
                 self.select_by_text(&key.0);
             }

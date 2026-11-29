@@ -62,16 +62,25 @@ impl QueryError {
             output.push_str("  --> query\n");
             output.push_str("  |\n");
 
-            // Show the line containing the error
-            let line = inner.source.lines().next().unwrap_or(&inner.source);
-            output.push_str(&format!("1 | {}\n", line));
+            // Show the line the error starts on. A query can run over
+            // several lines, and the first was shown whichever the error
+            // was on, with the caret pushed to its end.
+            let source = &inner.source;
+            let at = char_floor(source, inner.span.start);
+            let line_start = source[..at].rfind('\n').map_or(0, |i| i + 1);
+            let number = source[..line_start].matches('\n').count() + 1;
+            let line = source[line_start..].lines().next().unwrap_or("");
+            let gutter = format!("{number} | ");
+            output.push_str(&format!("{gutter}{line}\n"));
 
             // Underline the error span. Spans are byte offsets, but the caret
             // has to line up in terminal columns, so a query holding `é` or
             // `日本` is measured by display width rather than by bytes.
-            let start = char_floor(line, inner.span.start);
-            let end = char_floor(line, inner.span.end).max(start);
-            let padding = " ".repeat(line[..start].width() + 4); // "1 | " = 4 chars
+            let start = (at - line_start).min(line.len());
+            let end = char_floor(source, inner.span.end)
+                .saturating_sub(line_start)
+                .clamp(start, line.len());
+            let padding = " ".repeat(line[..start].width() + gutter.len());
             let underline = "^".repeat(line[start..end].width().max(1));
             output.push_str(&format!(
                 "{}{}  {}\n",
@@ -370,6 +379,30 @@ mod tests {
                 .unwrap_or_else(|| panic!("no caret line in {formatted}"));
             assert_eq!(caret.find('^'), Some(column), "{query:?}\n{formatted}");
         }
+    }
+
+    /// An error on a later line of a query was shown against its first
+    /// line, with the caret pushed to that line's end.
+    #[test]
+    fn an_error_on_a_later_line_shows_that_line() {
+        let formatted = crate::query::parse(".h |\n  select(.level == 1) |\n  text !")
+            .unwrap_err()
+            .format();
+        assert!(formatted.contains("3 |   text !\n"), "{formatted}");
+        let caret = formatted
+            .lines()
+            .find(|l| l.trim_start().starts_with('^'))
+            .unwrap_or_else(|| panic!("no caret line in {formatted}"));
+        assert_eq!(caret.find('^'), Some(11), "{formatted}");
+
+        // A span that runs past the end of its line stops there.
+        let spanned = QueryError::new(
+            QueryErrorKind::MissingEnd,
+            Span::new(3, 40),
+            "a\r\nbcd\r\nefg".to_string(),
+        )
+        .format();
+        assert!(spanned.contains("2 | bcd\n    ^^^  "), "{spanned}");
     }
 
     /// A formatted error ended in a newline, and `eprintln!` added another,

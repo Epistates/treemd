@@ -209,8 +209,20 @@ instead of quitting.
 
 ### The mouse
 
-The wheel scrolls the pane under the pointer. Clicking a heading selects it, a
-second click folds or unfolds it, and clicking the content focuses it.
+Anything the keys act on can be clicked. A click selects it, and a second click
+is Enter: a heading folds, a link is followed, an image opens, a code block is
+copied, a table cell is edited, a row of a picker is opened. A stray click
+therefore changes nothing, which matters inside tmux, where the click that
+focuses a pane is passed on to it. `Ctrl`+click, or `Alt`+click, selects and
+opens at once.
+
+Controls act on the first click. A task's box ticks it. The arrow beside a
+heading, or a `<details>` summary, folds it. A key in the footer does what the
+key does, and an answer in a dialog gives it. A click beside a popup closes it.
+
+The wheel scrolls the pane under the pointer. Drag a scrollbar to scroll, and
+the border between the panes to resize them (`:sw` saves the width). Hold the
+pointer over a link and the status bar shows where it goes.
 
 Because treemd captures the mouse for this, your terminal's own click-and-drag
 selection needs a modifier: most terminals (iTerm2, kitty, GNOME Terminal,
@@ -284,7 +296,7 @@ treemd -l --filter usage README.md  # headings containing "usage", any case
 treemd -l -L 2 README.md            # only ## headings
 treemd --tree README.md             # the headings as a tree
 treemd -l -n README.md              # each with its [start-end] line range
-treemd -s "Installation" README.md  # one section, heading included
+treemd -s "Install" README.md       # one section, heading included
 treemd --at-line 120 README.md      # the heading that line 120 is under
 treemd --count README.md            # headings per level
 treemd -l -o json README.md         # the whole document as JSON
@@ -376,9 +388,9 @@ tree_style = "compact"          # "compact" or "spaced", for --tree
 color_mode = "auto"             # "auto", "rgb", "256" or "none"
 
 [content]
-hide_frontmatter = true         # hide YAML frontmatter
+hide_frontmatter = true         # hide YAML (or TOML) frontmatter
 hide_latex = true               # hide $...$, $$...$$ and \begin{...}
-latex_aggressive = false        # also drop every line starting with \
+latex_aggressive = true         # also drop every line starting with \
 code_fences = "full"            # "full", "label" or "none"
 slug_style = "treemd"           # "treemd" or "github"
 
@@ -387,6 +399,8 @@ enabled = true
 
 [editor]
 editor = "nvim"                 # instead of $VISUAL / $EDITOR
+# editor_kind = "VsCode"        # or name the editor's kind, to find it on PATH
+# args = ["--noplugin"]         # extra arguments, after the file and line
 
 [security]
 trust_piped_documents = false
@@ -436,15 +450,16 @@ anchor.
 ### Custom colors
 
 Override any color of the theme you're using. A color is a name (`"Cyan"`,
-`"DarkGray"`), `{ rgb = [255, 128, 0] }`, or `{ indexed = 235 }` from the 256
-palette.
+`"DarkGray"`), a hex color (`"#ff8800"`, or `"#f80"`), `{ rgb = [255, 128, 0] }`,
+or `{ indexed = 235 }` from the 256 palette. A value that is none of these is
+reported when treemd starts, and the theme's own color is used.
 
 ```toml
 [ui]
 theme = "Nord"
 
 [theme]
-background = { rgb = [25, 25, 35] }
+background = "#19192d"
 heading_1 = { rgb = [120, 200, 255] }
 heading_2 = "LightBlue"
 border_focused = "Cyan"

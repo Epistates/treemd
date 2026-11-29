@@ -320,8 +320,55 @@ impl Value {
     /// A string that two values share exactly when they are the same value,
     /// type included: their JSON. Two headings with the same text differ by
     /// line, and `1` differs from `"1"`.
+    ///
+    /// An object's keys go in sorted order, so that two objects holding the
+    /// same pairs share a key however each was written. In the order of
+    /// writing, `[{a: 1, b: 2}, {b: 2, a: 1}] | unique` kept both.
     pub(crate) fn identity_key(&self) -> String {
-        self.to_json().to_string()
+        let mut key = String::new();
+        self.write_identity_key(&mut key);
+        key
+    }
+
+    fn write_identity_key(&self, key: &mut String) {
+        match self {
+            Value::Array(items) => {
+                key.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        key.push(',');
+                    }
+                    item.write_identity_key(key);
+                }
+                key.push(']');
+            }
+            Value::Object(map) | Value::FrontMatter(map) => {
+                let mut pairs: Vec<_> = map.iter().collect();
+                pairs.sort_by(|a, b| a.0.cmp(b.0));
+                key.push('{');
+                for (i, (name, value)) in pairs.into_iter().enumerate() {
+                    if i > 0 {
+                        key.push(',');
+                    }
+                    key.push_str(&serde_json::Value::from(name.as_str()).to_string());
+                    key.push(':');
+                    value.write_identity_key(key);
+                }
+                key.push('}');
+            }
+            other => key.push_str(&other.to_json().to_string()),
+        }
+    }
+
+    /// Whether arrays and objects nest more than `limit` levels deep in
+    /// this value. A scalar or an element has no levels, and `[[1]]` two.
+    pub(crate) fn nests_deeper_than(&self, limit: usize) -> bool {
+        let deeper = |item: &Value| item.nests_deeper_than(limit - 1);
+        match self {
+            Value::Array(items) => limit == 0 || items.iter().any(deeper),
+            Value::Object(map) | Value::FrontMatter(map) => limit == 0 || map.values().any(deeper),
+            _ => false,
+        }
     }
 
     /// Get the length of this value (for arrays, strings, objects).

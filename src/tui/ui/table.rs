@@ -4,6 +4,7 @@
 //! borders, selection highlighting, and cell navigation.
 
 use crate::parser::output::Alignment;
+use crate::tui::content_view::TableGrid;
 use crate::tui::theme::Theme;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -94,6 +95,70 @@ fn cell_width(cell: &str) -> usize {
     }
 }
 
+/// Wrap a cell's text to `width` columns, as it is drawn.
+///
+/// The backticks around inline code are not drawn, so they take no room. A
+/// column is as wide as its widest cell without them, and wrapping measured
+/// them, so the widest code cell of every column wrapped: `--verbose` came
+/// out as `--verbos` and `e`, each line holding one backtick and so neither
+/// styled. A code span that does have to break is closed on one line and
+/// opened again on the next, so each line styles on its own.
+fn wrap_cell(cell: &str, width: usize) -> Vec<String> {
+    if !cell.contains('`') || width == 0 {
+        return wrap_text(cell, width);
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    let mut used = 0;
+    for word in cell.split_whitespace() {
+        let word_width = cell_width(word);
+        let gap = usize::from(!line.is_empty());
+        if word_width <= width && used + gap + word_width <= width {
+            if gap > 0 {
+                line.push(' ');
+            }
+            line.push_str(word);
+            used += gap + word_width;
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+            used = 0;
+        }
+        // A word wider than the column breaks where the column ends.
+        for c in word.chars() {
+            let c_width = if c == '`' {
+                0
+            } else {
+                terminal_width(c.encode_utf8(&mut [0; 4]))
+            };
+            if used + c_width > width && used > 0 {
+                lines.push(std::mem::take(&mut line));
+                used = 0;
+            }
+            line.push(c);
+            used += c_width;
+        }
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+
+    // Close the code span a break falls in, and open it again after.
+    let mut in_code = false;
+    for line in &mut lines {
+        if in_code {
+            line.insert(0, '`');
+        }
+        in_code = line.matches('`').count() % 2 == 1;
+        if in_code {
+            line.push('`');
+        }
+    }
+    lines
+}
+
 /// Each column's natural width: its widest cell, header included.
 ///
 /// A column was sized at 70% of its average cell and 30% of its widest, to
@@ -137,10 +202,37 @@ pub fn render_table(
     selected_cell: Option<(usize, usize)>,
     available_width: Option<u16>,
 ) -> Vec<Line<'static>> {
+    render_table_grid(
+        headers,
+        alignments,
+        rows,
+        theme,
+        is_selected,
+        in_table_mode,
+        selected_cell,
+        available_width,
+    )
+    .0
+}
+
+/// [`render_table`], also returning where each cell was drawn: the lines
+/// of each row, the header first, and the columns of each cell.
+#[allow(clippy::too_many_arguments)]
+pub fn render_table_grid(
+    headers: &[String],
+    alignments: &[Alignment],
+    rows: &[Vec<String>],
+    theme: &Theme,
+    is_selected: bool,
+    in_table_mode: bool,
+    selected_cell: Option<(usize, usize)>,
+    available_width: Option<u16>,
+) -> (Vec<Line<'static>>, TableGrid) {
     let mut lines = Vec::new();
+    let mut grid = TableGrid::default();
 
     if headers.is_empty() {
-        return lines;
+        return (lines, grid);
     }
 
     let col_count = headers.len();
@@ -157,11 +249,18 @@ pub fn render_table(
     }
 
     // Shrink to fit if the table is wider than the space it has.
+    let prefix_width = if in_table_mode || is_selected { 2 } else { 0 };
     if let Some(max_width) = available_width {
-        let prefix_width = if in_table_mode || is_selected { 2 } else { 0 };
         let border_width = col_count + 1; // │ between and around columns
         let budget = usize::from(max_width).saturating_sub(border_width + prefix_width);
         fit_columns_to_budget(&mut col_widths, budget);
+    }
+
+    // Each cell sits between two borders, the first after the prefix.
+    let mut column = prefix_width + 1;
+    for &width in &col_widths {
+        grid.cols.push(column..column + width);
+        column += width + 1;
     }
 
     // Top border (add selection indicator or spacing)
@@ -203,6 +302,8 @@ pub fn render_table(
             selected_cell,
         },
     );
+    grid.rows
+        .push(lines.len()..lines.len() + header_lines.len());
     lines.extend(header_lines);
 
     // Header separator
@@ -240,6 +341,7 @@ pub fn render_table(
                 selected_cell,
             },
         );
+        grid.rows.push(lines.len()..lines.len() + row_lines.len());
         lines.extend(row_lines);
     }
 
@@ -262,7 +364,7 @@ pub fn render_table(
     ));
     lines.push(Line::from(bottom_border_spans));
 
-    lines
+    (lines, grid)
 }
 
 /// Render a single table row with proper alignment and styling
@@ -291,7 +393,7 @@ pub fn render_table_row(
         // Column widths carry `CELL_PADDING`, so the text gets what is left.
         let content_width = width.saturating_sub(CELL_PADDING);
         let wrapped = if content_width > 0 {
-            wrap_text(cell, content_width)
+            wrap_cell(cell, content_width)
         } else {
             vec![String::new()]
         };
@@ -309,12 +411,10 @@ pub fn render_table_row(
         if ctx.in_table_mode {
             let is_selected_row = ctx.selected_cell.map(|(r, _)| r) == Some(ctx.row_num);
             if is_selected_row && line_idx == 0 {
-                spans.push(Span::styled(
-                    "→ ",
-                    Style::default()
-                        .fg(ctx.theme.selection_indicator_fg)
-                        .add_modifier(Modifier::BOLD),
-                ));
+                // The pointer as it is drawn everywhere else. In its text
+                // color alone, which is chosen to read on its own
+                // background, it was all but invisible on the pane's.
+                spans.push(Span::styled("→ ", ctx.theme.marker_style()));
             } else {
                 spans.push(Span::raw("  "));
             }
@@ -380,7 +480,14 @@ pub fn render_table_row(
                     spans.push(Span::styled(" ".repeat(trail), style));
                 }
             } else {
-                let cell_text = align_text(&line_text, width, alignment);
+                // A selected cell is drawn in one style, its code without
+                // the backticks it was measured without.
+                let shown = if is_selected {
+                    line_text.replace('`', "")
+                } else {
+                    line_text
+                };
+                let cell_text = align_text(&shown, width, alignment);
                 spans.push(Span::styled(cell_text, style));
             }
             spans.push(Span::styled(
@@ -398,6 +505,59 @@ pub fn render_table_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The widest code cell of a column is exactly as wide as the column
+    /// once its backticks are not counted, and was wrapped all the same.
+    #[test]
+    fn the_widest_code_cell_of_a_column_is_not_wrapped() {
+        let theme = Theme::from_name(crate::tui::theme::ThemeName::OceanDark);
+        let headers = vec!["Flag".to_string(), "Does".to_string()];
+        let rows = vec![
+            vec!["`--verbose`".to_string(), "says more".to_string()],
+            vec!["`-q`".to_string(), "says less".to_string()],
+        ];
+        let lines = render_table(&headers, &[], &rows, &theme, false, false, None, Some(80));
+        let text: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(text.len(), 6, "a row a line: {text:#?}");
+        assert!(text[3].contains("--verbose"), "{text:#?}");
+        assert!(!text.iter().any(|line| line.contains('`')), "{text:#?}");
+
+        // Selected, it is drawn without its backticks too, and whole.
+        let lines = render_table(
+            &headers,
+            &[],
+            &rows,
+            &theme,
+            true,
+            true,
+            Some((1, 0)),
+            Some(80),
+        );
+        let row: String = lines[3].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(row.contains(" --verbose "), "{row}");
+    }
+
+    /// A code span that has to break is closed and opened again, so each
+    /// line is styled as code on its own.
+    #[test]
+    fn a_code_span_that_breaks_is_code_on_each_line() {
+        assert_eq!(
+            wrap_cell("`cargo build --release`", 12),
+            ["`cargo build`", "`--release`"]
+        );
+        assert_eq!(
+            wrap_cell("run `abcdefghij` now", 4),
+            ["run", "`abcd`", "`efgh`", "`ij`", "now"]
+        );
+        assert_eq!(wrap_cell("`a` and `b`", 20), ["`a` and `b`"]);
+        assert_eq!(
+            wrap_cell("plain words here", 6),
+            wrap_text("plain words here", 6)
+        );
+    }
     use crate::tui::theme::ThemeName;
 
     fn test_theme() -> Theme {

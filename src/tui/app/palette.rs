@@ -522,7 +522,7 @@ impl App {
             CommandAction::Quit => {
                 if self.has_unsaved_changes() {
                     // Show confirmation dialog instead of quitting immediately
-                    self.mode = AppMode::ConfirmSaveBeforeQuit;
+                    self.ask(AppMode::ConfirmSaveBeforeQuit);
                     ActionResult::Continue
                 } else {
                     ActionResult::Quit

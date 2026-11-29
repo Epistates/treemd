@@ -2,11 +2,100 @@
 //!
 //! This module provides all the standard functions available in queries.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
+use regex::Regex;
+
 use super::ast::Span;
 use super::error::{QueryError, QueryErrorKind};
 use super::eval::EvalContext;
-use super::registry::{Function, Registry, StreamMode};
+use super::registry::{Function, FunctionFn, Registry, StreamMode};
 use super::value::Value;
+
+/// A function the engine evaluates itself. For the first five that is
+/// because the argument is an expression to run against the input, or
+/// against each element of it, rather than a value to compute once. The
+/// rest walk the heading outline, and yield a stream of headings from one.
+///
+/// Each is registered like any other function, so that arity errors,
+/// suggestions, aliases and stream collection treat it the same. The engine
+/// used to pick these out by name before it looked in the registry, so a
+/// function registered over `any` was never called, and the alias `group`
+/// reached the registry's placeholder and failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Form {
+    Select,
+    Any,
+    All,
+    SortBy,
+    GroupBy,
+    Parent,
+    Children,
+    Siblings,
+    Next,
+    Prev,
+    Descendants,
+}
+
+impl Form {
+    const ALL: [Form; 11] = [
+        Form::Select,
+        Form::Any,
+        Form::All,
+        Form::SortBy,
+        Form::GroupBy,
+        Form::Parent,
+        Form::Children,
+        Form::Siblings,
+        Form::Next,
+        Form::Prev,
+        Form::Descendants,
+    ];
+
+    /// Whether the form takes an expression as its one argument. The
+    /// others take none.
+    fn takes_expression(self) -> bool {
+        matches!(
+            self,
+            Form::Select | Form::Any | Form::All | Form::SortBy | Form::GroupBy
+        )
+    }
+
+    /// The placeholder registered as this form's body. The engine never
+    /// calls it. It knows the form by this pointer, which a function
+    /// registered over the name does not share.
+    fn body(self) -> FunctionFn {
+        static BODIES: OnceLock<Vec<FunctionFn>> = OnceLock::new();
+        let bodies = BODIES.get_or_init(|| {
+            Form::ALL
+                .iter()
+                .map(|_| Arc::new(fn_form) as FunctionFn)
+                .collect()
+        });
+        bodies[self as usize].clone()
+    }
+
+    /// The form `func` is, when it is the built-in and not a replacement.
+    pub(crate) fn of(func: &Function) -> Option<Form> {
+        Form::ALL
+            .into_iter()
+            .find(|form| Arc::ptr_eq(&func.func, &form.body()))
+    }
+
+    /// This form as a registry entry.
+    fn function(self) -> Function {
+        let arity = if self.takes_expression() { 1 } else { 0 };
+        Function {
+            func: self.body(),
+            arity: arity..=arity,
+            description: String::new(),
+            takes_input: true,
+            stream: StreamMode::PerValue,
+        }
+    }
+}
 
 /// A function that sees a piped stream whole and returns one value.
 fn reduce(func: Function) -> Function {
@@ -47,10 +136,7 @@ pub fn register_all(registry: &mut Registry) {
     registry.register_function("slugify", Function::new(fn_slugify, 0..=0));
 
     // Boolean/filter functions
-    registry.register_function(
-        "select",
-        Function::new(fn_select, 1..=1).with_takes_input(true),
-    );
+    registry.register_function("select", Form::Select.function());
     registry.register_function("contains", Function::new(fn_contains, 1..=1));
     registry.register_function("startswith", Function::new(fn_startswith, 1..=1));
     registry.register_function("endswith", Function::new(fn_endswith, 1..=1));
@@ -74,16 +160,24 @@ pub fn register_all(registry: &mut Registry) {
     registry.register_function("limit", reorder(Function::new(fn_limit, 1..=1)));
     registry.register_function("skip", reorder(Function::new(fn_skip, 1..=1)));
     registry.register_function("nth", reduce(Function::new(fn_nth, 1..=1)));
-    registry.register_function("any", reduce(Function::new(fn_special_form, 1..=1)));
-    registry.register_function("all", reduce(Function::new(fn_special_form, 1..=1)));
+    registry.register_function("any", reduce(Form::Any.function()));
+    registry.register_function("all", reduce(Form::All.function()));
     registry.register_function("min", reduce(Function::new(fn_min, 0..=0)));
     registry.register_function("max", reduce(Function::new(fn_max, 0..=0)));
     registry.register_function("add", reduce(Function::new(fn_add, 0..=0)));
     registry.register_function("not", Function::new(fn_not, 0..=0));
     registry.register_function("null", Function::new(fn_null, 0..=0));
     registry.register_function("debug", Function::new(fn_debug, 0..=0));
-    registry.register_function("group_by", reduce(Function::new(fn_special_form, 1..=1)));
-    registry.register_function("sort_by", reorder(Function::new(fn_special_form, 1..=1)));
+    registry.register_function("group_by", reduce(Form::GroupBy.function()));
+    registry.register_function("sort_by", reorder(Form::SortBy.function()));
+
+    // Outline navigation, from a heading
+    registry.register_function("parent", Form::Parent.function());
+    registry.register_function("children", Form::Children.function());
+    registry.register_function("siblings", Form::Siblings.function());
+    registry.register_function("next", Form::Next.function());
+    registry.register_function("prev", Form::Prev.function());
+    registry.register_function("descendants", Form::Descendants.function());
 
     // Aliases - comprehensive for discoverability
     // Length/count
@@ -341,18 +435,6 @@ fn fn_slugify(args: &[Value], ctx: &EvalContext) -> Result<Vec<Value>, QueryErro
 // Boolean/filter functions
 // ============================================================================
 
-fn fn_select(args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryError> {
-    // args[0] is the input, args[1] is the condition result
-    let input = args.first().unwrap_or(&Value::Null);
-    let condition = args.get(1).unwrap_or(&Value::Bool(false));
-
-    if condition.is_truthy() {
-        Ok(vec![input.clone()])
-    } else {
-        Ok(vec![])
-    }
-}
-
 fn fn_contains(args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryError> {
     let input = args.first().unwrap_or(&Value::Null);
     let pattern = args.get(1).map(|v| v.to_text()).unwrap_or_default();
@@ -383,24 +465,57 @@ fn fn_endswith(args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryEr
     Ok(vec![Value::Bool(result)])
 }
 
+/// How many compiled patterns are kept. A query uses a handful, and one
+/// whose pattern differs for every value gains nothing from keeping more.
+const REGEX_CACHE_SIZE: usize = 32;
+
+thread_local! {
+    static REGEX_CACHE: RefCell<HashMap<String, Regex>> = RefCell::new(HashMap::new());
+}
+
+/// Run `with` on the compiled regex for `pattern`, or give the error for a
+/// pattern that is invalid, rather than silently treating it as a
+/// non-match.
+///
+/// The regex is compiled once and kept. `matches` compiled its pattern for
+/// every value it was given, which with a class such as `\w` or `\d` in it
+/// is a third of a millisecond each time: `select(matches("^\\w+ \\d+$"))`
+/// took 7 seconds over 20,000 headings. It is used where it is kept, too:
+/// a clone starts with empty scratch space, and filling that for each
+/// value cost more than the match.
+fn with_regex<T>(pattern: &str, with: impl FnOnce(&Regex) -> T) -> Result<T, QueryError> {
+    REGEX_CACHE.with_borrow_mut(|cache| {
+        if !cache.contains_key(pattern) {
+            let regex = Regex::new(pattern).map_err(|e| {
+                QueryError::new(
+                    QueryErrorKind::InvalidRegex {
+                        pattern: pattern.to_string(),
+                        error: e.to_string(),
+                    },
+                    Span::default(),
+                    String::new(),
+                )
+            })?;
+            if cache.len() >= REGEX_CACHE_SIZE {
+                cache.clear();
+            }
+            cache.insert(pattern.to_string(), regex);
+        }
+        Ok(with(&cache[pattern]))
+    })
+}
+
+/// The compiled regex for `pattern`, to keep, as a regex filter does.
+pub(crate) fn compiled_regex(pattern: &str) -> Result<Regex, QueryError> {
+    with_regex(pattern, Regex::clone)
+}
+
 fn fn_matches(args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryError> {
     let input = args.first().unwrap_or(&Value::Null);
     let pattern = args.get(1).map(|v| v.to_text()).unwrap_or_default();
+    let matched = with_regex(&pattern, |regex| regex.is_match(&input.to_text()))?;
 
-    // Propagate invalid-regex errors instead of silently treating them as a
-    // non-match.
-    let re = regex::Regex::new(&pattern).map_err(|e| {
-        QueryError::new(
-            QueryErrorKind::InvalidRegex {
-                pattern: pattern.clone(),
-                error: e.to_string(),
-            },
-            Span::default(),
-            String::new(),
-        )
-    })?;
-
-    Ok(vec![Value::Bool(re.is_match(&input.to_text()))])
+    Ok(vec![Value::Bool(matched)])
 }
 
 fn fn_has(args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryError> {
@@ -736,14 +851,47 @@ fn fn_debug(args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryError
     Ok(vec![input.clone()])
 }
 
-/// Body for `any`, `all`, `sort_by` and `group_by`.
-///
-/// `Engine::eval_function` evaluates these itself, because their argument
-/// is an expression to run against each element rather than a value to
-/// compute once. They are registered so that arity errors, suggestions and
-/// stream collection treat them like any other function; with one argument
-/// the engine never calls this, and with any other count the arity check
-/// rejects the call first.
-fn fn_special_form(_args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryError> {
+/// Body for a [`Form`]. The engine evaluates the form itself, so this is
+/// never called: with the right number of arguments the engine takes over,
+/// and with any other the arity check rejects the call first.
+fn fn_form(_args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryError> {
     Ok(Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cached() -> usize {
+        REGEX_CACHE.with_borrow(|cache| cache.len())
+    }
+
+    /// `matches` compiled its pattern each time it was called, once for
+    /// every value piped to it.
+    #[test]
+    fn a_pattern_is_compiled_once_and_kept() {
+        let before = cached();
+        assert!(compiled_regex(r"^\w+ \d+$").unwrap().is_match("Section 12"));
+        assert!(!compiled_regex(r"^\w+ \d+$").unwrap().is_match("Section"));
+        assert_eq!(cached(), before + 1);
+
+        // An invalid pattern is an error each time, and is not kept.
+        assert!(compiled_regex("(").is_err());
+        assert!(compiled_regex("(").is_err());
+        assert_eq!(cached(), before + 1);
+    }
+
+    /// A pattern built from each value is different every time, and must
+    /// not be kept for ever.
+    #[test]
+    fn the_pattern_cache_stays_small() {
+        for i in 0..4 * REGEX_CACHE_SIZE {
+            assert!(
+                compiled_regex(&format!("^{i}$"))
+                    .unwrap()
+                    .is_match(&i.to_string())
+            );
+        }
+        assert!(cached() <= REGEX_CACHE_SIZE);
+    }
 }

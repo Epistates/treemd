@@ -7,6 +7,93 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+The mouse now reaches everything the keys do, the query language gains what its guide listed as not yet there, and an audit of the whole program fixed what it found. The fixes that change what is written to a file are first under Fixed. Some change behavior, queries among them, and are under Changed.
+
+### Added
+
+- **Everything the keys act on can be clicked.** A click selects what is under it, and a second click is Enter: a link is followed, an image opens, a code block is copied, a table cell is edited, a row of the link picker, the file picker, the command palette or the theme picker is opened. A click on a table cell selects that cell, where the keys have to walk to it. `Ctrl`+click, or `Alt`+click, selects and opens at once. Because the first click only selects, a stray one changes nothing, including the click that focuses a tmux pane, which tmux passes on
+- **Controls act on the first click.** A task's box ticks it, from reading mode and without leaving it. The arrow beside a heading folds it, and a `<details>` summary opens it. A key hint in the footer does what its key does, and an answer in a dialog gives it. A click beside a popup closes it; a dialog and the cell editor stay until they are answered
+- **Scrollbars and the border between the panes can be dragged.** The border resizes the outline to any width, for the session; `:sw` saves it
+- **The status bar shows where a link goes** while the pointer is over it, and for a selected link in interactive mode, which showed only its text
+- **Colors can be written as hex** in `[theme]`: `"#ff8800"`, or `"#f80"`. Written so, a color was taken for a name nobody knew and dropped without a word
+- **TOML front matter**, between two `+++` lines as Hugo and Zola write it, is front matter. Each `# comment` in it was listed as a heading of the document, and the block was shown as text where YAML's is hidden
+- **Regex filters in brackets.** `.h[/Chapter \d+/]` and `.code[/^(js|ts)$/]` select by pattern. A regex minds case, as `matches` does, and is tried on a code block's language and on any other element's text. An invalid pattern is a parse error
+- **Outline functions: `parent`, `children`, `siblings`, `next`, `prev` and `descendants`.** Each walks the outline from a heading and yields headings as a stream, so `.h1[0] | children | count` counts them and `.h3 | parent | text` needs no null check. On the document, `children` are the top-level headings. The `.children` and `.parent` properties are unchanged
+- **`{level, text}` is short for `{level: .level, text: .text}`**, as in jq. It failed with `Expected ':', found ','`
+- **A comma inside parentheses yields each side in turn**: `(.h1, .h2) | text`, and `(.h1, .h2) > .code`. It failed with `Expected ')', found ','`
+- **A property can be read by its bare name after a pipe**: `.img | alt`, `.h | level`, `.fm | title`. A function of the same name still comes first, and a name that is neither is still `Unknown function`
+- **Queries read TOML front matter.** `.fm.title` on a Hugo or Zola post was nothing; dates read as they are written
+- **`-l -o json` has what comes before the first heading**, under `document.preamble`, and names the file it read in `metadata.source`, which was always null. The output is called the whole document and was built from the headings alone, so an introduction appeared nowhere in it and a document of no headings came out empty. Nothing else in the output changes, and `preamble` is left out when there is nothing before the first heading
+
+### Changed
+
+- **`treemd -` is a piped document.** It reads stdin, but was known by the path `-`, a file like any other, so `curl ... | treemd -` could load an image by absolute path and follow links across the git repository, neither of which a piped document may do. `security.trust_piped_documents = true` allows both, as it does for `curl ... | treemd`
+- **A link with any scheme is external.** Only lower-case `http://` and `https://` were. `HTTP://example.com`, `ftp:`, `mailto:` and `//host/file` were relative files, so `.link[external]` missed them and following one looked for a file of that name. Only web links are opened, as before; the rest are copied
+- **`treemd` with no file opens the picker on a directory of folders.** It looked only for files named `.md` or `.markdown`, in that case, so a project whose documents are all under `docs/` was "no markdown files", as was a directory holding `README.MD`, though `treemd .` opened the picker on both
+- **`--query-output` needs `-q`.** Without one it printed the document and exited 0
+- **Operators, `if` and `not` use every value of an operand**, as in jq: one result for each combination of values. `.h2.text + "!"` printed one line however many h2s there were, and `select(.children[].text == "Usage")` tested only the first child. A script that relied on the first value should ask for it: `.h2[0].text`. `a // b` over several values is every truthy value of `a`, or failing any, the values of `b`
+- **A bare filter that starts and ends with a slash is a regex.** `.h[/api/]` matched headings containing the text `/api/`, and now matches the regex `api`. Use `.h | select(contains("/api/"))` for the old meaning
+- **Bare filters that failed to parse now run as text filters.** `.h[Tips, Tricks]`, `.h[What's New]`, `.h[FAQ (new)]` and `.h[Array[T]]` were parse errors, exit 3, and so was anything else with `,`, `(`, `'`, `|` or `"` in it
+- **Runtime errors are several lines on stderr.** They show the query with the failing part underlined, as parse errors do, on the right line of a multi-line query. The first line and the exit code are unchanged
+- **Queries have two limits.** A chain of more than about 4000 operators or `elif` branches is refused with `Expression nesting too deep`, and a value nested more than 256 arrays or objects deep is an error
+- **Arrays compare item by item**, so numbers inside them get the rounding tolerance `==` gives two numbers: `[0.1 + 0.2] == [0.3]` is `true`. On an object, a key named `fm`, `frontmatter`, `meta` or `yaml` that holds an array gives `null` for an index past its end, as every other key does
+- **An unknown `tree_style` draws the compact tree, the default.** It drew the spaced one. `outline_width` is held between 10 and 80; past 100 it took more than the screen
+- **The wheel scrolls the text in interactive mode.** It moved the selection from element to element, as the arrow keys do there, so there was no way to read on with the mouse
+- **Going back to a file reads it again.** The history held each document as it was when it was left, so edits made since were missing and a save from there was refused as a change made on disk. A piped or fetched document, which cannot be read again, is kept. Folds, the bookmark and the place links may lead belong to the document, and no longer follow to the next one, where they folded and marked any heading of the same name
+- **A cancelled dialog goes back to the mode it was opened over.** Every dialog closed to reading mode, so cancelling the quit prompt from a table left the table's cursor set under a mode that could not move it, and cancelling over the link picker threw the picker away
+- **The command palette no longer binds `j` and `k`.** Letters are typed into its query before any binding is looked up, so they never moved the selection
+
+### Fixed
+
+- **Ticking a task ticks that task.** It was found in the file by its text, among every line that looked like a task, so one with the same words in a nested item or a `<details>` block was ticked in its place, and the status said saved. A task whose text the match could not reproduce (a wikilink, inline HTML, bare asterisks) was "not found". A task is found by its place, as the parser reads the section, and nothing is written unless both readings of the section agree
+- **A cell edit goes to the table that was selected.** A table inside a `<details>` block was counted as a table of the section, so an edit to the table after it was written into the one inside
+- **A cell that changed while it was being edited is not overwritten.** A reload under the cell editor moved the edit to whatever cell had taken its row and column. A change on disk now waits for the editor to close
+- **Undo always undoes.** It found a cell again by its table, row and column, which failed once the edit itself had changed what the parser made of the table. The edit was dropped from the list with its text still in the document, where the next save wrote it
+- **A heading keeps a trailing `{...}` that is text.** `## GET /users/{id}` was listed as `GET /users/` and `-s 'GET /users/{id}'` found nothing; `## JSON {"a": 1}` was `JSON`. The parser reads any such block as heading attributes. It is attributes only when it is `#id`, `.class` and `key=value`
+- **`select` no longer keeps everything whose condition yields two or more values.** `.h | select(.code | .lang == "python")` kept every heading with two code blocks under it, whatever their languages. The input is kept when any value of the condition is truthy, and `any` and `all` read a condition the same way
+- **`>` before a property is a comparison wherever it stands.** `select(3 > .level and .level > 1)` matched every heading, and `select(.level > 1 and 3 > .level)` and `select(not 2 > .level)` matched none, because `>` before a `.` bound looser than `and`, `or`, `==` and `not`
+- **A second index applies to the result of the first.** `.h2[1:][0]` was `.h2[0]`
+- **A stage that starts with a collection function takes the whole stream, whatever follows the function.** `.h | first.text` and `.h | sort_by(.level)[0]` printed every heading, and `.h | if count > 3 then "big" else "small" end` answered once per heading
+- **A very long query ends in an error, not a crash.** 60,000 `elif` branches, or a pipeline that nested a value 50,000 levels deep, overflowed the stack and aborted. A sum of 300 terms failed with `Expression nesting too deep`; chains of about 4000 operators now work
+- **A section finds an image written by reference.** `.h2[Tips] | .img` found nothing where `.img` found `![logo][logo-ref]`, when the definition of `logo-ref` sat under another heading
+- **Objects are equal whatever order their keys were written in.** `{a: 1, b: 2} == {b: 2, a: 1}` was `false`, and `unique` kept both
+- **`and`, `or` and `//` skip a right side that cannot matter.** `false and (1 / 0)` failed with `Division by zero`
+- **`[]` runs through the values of an object.** `{a: 1, b: 2} | .[]` and `.fm[]` handed the object back whole
+- **Array subtraction and `matches` are fast.** `[.h] - [.h2]` took 7 seconds at 2,500 headings and 25 at 5,000, and `select(matches(...))` over 20,000 headings took 7; each takes a tenth of a second or less
+- **A function registered over `any`, `all`, `sort_by` or `group_by` is called**, and the alias `group` works. It failed with `Property 'level' not found on array`
+- **One bad value in the config costs that value.** The file was read all at once, so `slug_style = "GitHub"`, or a number where a name belongs, lost every setting in it and every keybinding to the defaults. A theme, a tree style, a color mode or a color that names nothing is reported, where it was silently taken for a default. Values that are one of a few words are read in any case
+- **Code keeps its lines in a document with LaTeX.** With `latex_aggressive`, which is on by default, every line of a fenced block that started with a backslash and a letter was deleted: a Windows path, a regex, LaTeX shown as code. The README and the option's own comment said its default was off; they now say on
+- **The link picker no longer panics on going up to a parent section.** It kept the child's list of links over the parent's: a parent with fewer links indexed past the end, and one with more listed only the first few
+- **With the outline as a popup, the text on screen is the whole document's.** A heading left selected once the popup closed, by the todo filter, a link or a bookmark, put tasks outside it "not found", counted tables from the wrong line and brought front matter out of hiding
+- **A link to a heading and a bookmark work with the outline as a popup.** They selected the heading, which with the popup closed moved nothing. Filtering the outline opens the popup, where it filtered a list nobody could see
+- **The outline popup goes to the right heading past one in a quote.** The headings drawn were counted off against the document's, but a heading in a quote is not drawn as one, so every later heading was taken for the one before. In the raw view every jump went to the top
+- **An applied outline filter stays applied.** Folding a match, the todo filter or a reload put the whole outline back under a search bar that still said filtered, where `n` cycled every heading and `q` cleared the search instead of quitting
+- **A reload keeps the view where it was.** The scroll was restored against the number of lines in the source, so in a section of long paragraphs the view jumped up, to the top when the paragraphs were few. The same after an edit and on going back to a file
+- **A search follows the section on screen.** The matches were found once, as the query was typed. After the selection moved to another heading, a reload, or a new width that wrapped a table differently, `n` went to where a match had been before and the count was the old one
+- **A terminal too narrow for the outline gives the keys to the text.** Under 60 columns they still moved through the outline, unseen, changing section where the text should scroll
+- **Creating a file a link named, with edits unsaved, still asks about them.** The question was closed unanswered and the status said the file was opened
+- **A search no longer ends in an interactive mode left long before.** One opened from interactive mode goes back to it on `Esc`, and that was remembered after the search had moved on to the outline's filter
+- **`-s` says when several headings share the name**, with their lines; it reaches only the first. A heading in a quote came out with every line quoted but the first
+- **A picture that is not drawn takes no room.** Rows were reserved for every image and every mermaid block, drawn or not. A badge fetched from the web, or any image with `--no-images` or in a terminal without graphics, left thirteen blank rows under its paragraph and nothing to say what it was; a mermaid block left its header and up to a hundred and twenty, with its source nowhere to be read. An image that is not drawn is named by its alt text on the line it is written in, and a mermaid block that is not drawn, or could not be, is shown as its source. A diagram that fails says why in the status bar
+- **An image is drawn under its paragraph, not over it.** It was placed from the first row of the paragraph's text, so under a paragraph that wrapped it covered every row but the first
+- **A mermaid block in a list item or a `<details>` block is no longer painted over the text after it.** It is drawn as code there, but was measured as a diagram, twenty-five rows and more where four were drawn
+- **A quote inside a list item, a `<details>` block or another quote is drawn once.** Its text showed twice, and what followed sat a row low
+- **A table's widest code cell is not wrapped.** The backticks around inline code are not drawn, and wrapping counted them, so in every column the widest code cell broke: `--verbose` came out as `--verbos` and `e`, neither styled as code
+- **The view follows the cursor down a table.** In a table taller than the screen the cursor walked off the bottom, the view having followed the table as a whole
+- **A 256-color terminal is sent only its 256 colors.** The text on a chip, on the pointer beside a selection and on the current search match was chosen in 24-bit color whatever the terminal
+- **Half-width katakana wraps where the pane ends.** Its sound marks take a cell each on screen and were counted as none, so its rows ran to twice the pane's width and lost their right half
+- **The mermaid status lines and the pointer beside a table's row follow the theme.** The first were a fixed yellow and gray, with `NO_COLOR` too, and the pointer was all but invisible on a dark theme
+- **Dialogs show their last answer.** Every confirmation was one row too short, so the save and create dialogs never showed `Cancel`
+- **Moving the mouse no longer redraws the screen.** Every cell the pointer crossed drew a full frame
+- **Quitting with the mouse moving leaves nothing on the command line.** The terminal goes on reporting the pointer until it has read the request to stop, and what it sent meanwhile was left for the shell, which printed it: `35;104;23M` after `q`. An editor opened with `e` and the shell after Ctrl+Z were given the same. It is read and thrown away before the terminal is handed back
+- **Scrolling a large document costs less.** The section shown was copied out of the document and hashed three times for every frame
+- **A status message that has run out goes while an image is decoding.** It stayed, and the loop polled every millisecond until the image was done
+- **A followed web link stays on the clipboard on X11.** It was copied through a clipboard made for the copy and dropped at once
+- **The hint after resizing the outline names the right command.** It said `:w`, which saves edits to the file; the width is saved by `:sw`. The hint before opening the editor named `u` for undo, which is `:u`
+- **A long cell is edited where its end is.** The cell editor, and the search boxes of the pickers, showed a text longer than the box from its start, so what was typed went off its edge
+- **The cell editor's title counts columns from 1**, as the status bar does. It read `column 1` for the second column
+- **The README's own `-s` example works**, and `[editor]`'s `editor_kind` and `args` are in it
+
 ## [0.11.0] - 2026-11-16
 
 Two opt-in additions and a Mermaid fix. `theme = "auto"` follows the terminal's light or dark background, and `ui.outline_popup = true` swaps the sidebar for a popup over the full-width document. Neither is on by default, so nothing changes until you turn it on. Mermaid diagrams now scroll with the text and stay visible in tmux.

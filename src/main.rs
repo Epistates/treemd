@@ -157,21 +157,15 @@ fn main() -> Result<()> {
                 process::exit(2);
             }
             None => {
+                // The picker lists the directory's markdown files and its
+                // folders. Only files named `.md` or `.markdown`, in that
+                // case, were looked for here, so a project whose documents
+                // are all under `docs/` was "no markdown files", as was a
+                // directory holding `README.MD`, though `treemd .` opened
+                // the picker on both.
                 let cwd = std::env::current_dir().unwrap_or_default();
-                let has_markdown = std::fs::read_dir(&cwd)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|entry| entry.ok())
-                    .any(|entry| {
-                        let path = entry.path();
-                        path.is_file()
-                            && path
-                                .extension()
-                                .and_then(|ext| ext.to_str())
-                                .is_some_and(|ext| ext == "md" || ext == "markdown")
-                    });
-                if !has_markdown {
-                    eprintln!("No markdown files found in current directory.");
+                if !treemd::input::has_markdown_or_folders(&cwd) {
+                    eprintln!("No markdown files or folders in the current directory.");
                     print_usage_hint();
                     process::exit(2);
                 }
@@ -353,31 +347,10 @@ fn main() -> Result<()> {
             treemd::tui::tty::restore();
         })?;
 
-        // Get filename and path (use placeholders for stdin)
-        let (filename, file_path) = if !args.file.is_empty() && !args.file[0].is_dir() {
-            let file = &args.file[0];
-            let name = file
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("stdin")
-                .to_string();
-            // A URL or `github:` spec is kept as given: canonicalized, it
-            // resolved against a directory named `http:` in the working
-            // directory, if there was one, and the fetched page was then
-            // treated as a local file, its links and images included.
-            let path = if remote_spec.is_some() {
-                file.clone()
-            } else {
-                file.canonicalize().unwrap_or_else(|_| file.clone())
-            };
-            (name, path)
-        } else {
-            // Stdin input or directory
-            (
-                "stdin".to_string(),
-                std::path::PathBuf::from(treemd::input::STDIN_PATH),
-            )
-        };
+        let (filename, file_path) = document_identity(
+            args.file.first().map(|file| file.as_path()),
+            remote_spec.is_some(),
+        );
 
         // Determine if images are enabled
         // Priority: CLI flags > config file > default (true)
@@ -422,6 +395,38 @@ fn print_usage_hint() {
     eprintln!("Tip: Navigate to a directory with .md files, or specify a file path.");
     eprintln!("\nFor shell completion setup, use:");
     eprintln!("  treemd --setup-completions");
+}
+
+/// The name the document is shown under, and the path it is known by.
+///
+/// A document read from stdin is known by a placeholder, and that is what
+/// marks it as piped in: its links stay in the working directory and it
+/// cannot name an image by an absolute path. `treemd -` reads stdin too, but
+/// was known by the path `-`, a file like any other, so `curl ... | treemd -`
+/// had none of those limits.
+fn document_identity(file: Option<&std::path::Path>, remote: bool) -> (String, std::path::PathBuf) {
+    let named = |file: &std::path::Path| {
+        file.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("stdin")
+            .to_string()
+    };
+    match file {
+        // A URL or `github:` spec is kept as given: canonicalized, it
+        // resolved against a directory named `http:` in the working
+        // directory, if there was one, and the fetched page was then
+        // treated as a local file, its links and images included.
+        Some(file) if remote => (named(file), file.to_path_buf()),
+        Some(file) if file != std::path::Path::new("-") && !file.is_dir() => (
+            named(file),
+            file.canonicalize().unwrap_or_else(|_| file.to_path_buf()),
+        ),
+        // Stdin, or a directory to pick a file from.
+        _ => (
+            "stdin".to_string(),
+            std::path::PathBuf::from(treemd::input::STDIN_PATH),
+        ),
+    }
 }
 
 /// Whether these arguments open the TUI rather than printing and exiting.
@@ -534,7 +539,19 @@ fn handle_cli_mode(args: &Cli, doc: &Document) {
                  for filtered JSON use -q, e.g. -q '.h2' --query-output json"
             );
         }
-        print_headings(&headings, &args.output, doc, args.line_numbers);
+        // The document is named as it was on the command line. One piped
+        // in has no name to give.
+        let source = args
+            .file
+            .first()
+            .filter(|file| file.as_path() != std::path::Path::new("-"));
+        print_headings(
+            &headings,
+            &args.output,
+            doc,
+            args.line_numbers,
+            source.map(|file| file.as_path()),
+        );
     }
 }
 
@@ -581,6 +598,7 @@ fn print_headings(
     format: &OutputFormat,
     doc: &Document,
     line_numbers: bool,
+    source: Option<&std::path::Path>,
 ) {
     match format {
         OutputFormat::Plain => {
@@ -604,7 +622,8 @@ fn print_headings(
         OutputFormat::Json => {
             // Use new nested JSON output with markdown intelligence
             let slug_style = treemd::Config::load().content.slug_style;
-            let json_output = parser::build_json_output_with(doc, None, slug_style);
+            // `metadata.source` was always null, whatever was read.
+            let json_output = parser::build_json_output_with(doc, source, slug_style);
             let json = serde_json::to_string_pretty(&json_output)
                 .expect("JSON serialization of document output should not fail");
             println!("{}", json);
@@ -686,13 +705,36 @@ fn extract_section(doc: &Document, section_name: &str) {
     // Use stored byte offsets instead of string-searching the rendered heading.
     // String search is wrong when the heading source has inline markdown
     // (e.g. `## **Bold** Section`) since heading.text is the stripped form.
-    let start = heading.offset;
     let index = doc
         .headings
         .iter()
-        .position(|h| h.offset == start)
+        .position(|h| h.offset == heading.offset)
         .expect("a found heading is one of the document's");
     let end = doc.section_end(index);
+    // From the start of the heading's line: a heading in a quote starts
+    // after its `>`, so the section came out with every line quoted but
+    // the first.
+    let start = doc.line_start_at(heading.offset);
+
+    // Several headings may share the name, and only the first is reachable
+    // by it. Say so, rather than print one of them as if it were the only.
+    let wanted = section_name.to_lowercase();
+    let lines = doc.heading_lines();
+    let namesakes: Vec<String> = doc
+        .headings
+        .iter()
+        .zip(&lines)
+        .filter(|(h, _)| h.text.to_lowercase() == wanted)
+        .map(|(_, line)| line.to_string())
+        .collect();
+    if namesakes.len() > 1 {
+        eprintln!(
+            "note: {} headings are named '{}', on lines {}; this is the first",
+            namesakes.len(),
+            section_name,
+            namesakes.join(", ")
+        );
+    }
 
     println!("{}", cli::terminal::display(doc.content[start..end].trim()));
 }
@@ -780,8 +822,10 @@ FILTERS & INDEXING
     .h2[Features]       h2s whose text contains "Features" (case-insensitive)
     .h2[Getting Started] A bare filter runs to the ], spaces included
     .h2["Install"]      h2s whose whole text is "Install" (case-insensitive)
+    .h2[/^API \d+$/]    h2s whose text matches a regex (minds case)
     .code[rust]         Code blocks by language (whole name, case-insensitive)
     .code[c++]          Also .code[c#], .code[objective-c]
+    .code[/^(js|ts)$/]  Code blocks whose language matches a regex
     .link[external]     Links by type: external, anchor, relative, wikilink
     .h2[0]              First h2
     .h2[-1]             Last h2
@@ -816,6 +860,7 @@ PIPES
     .h2 | count         Number of h2s
     .code | lang        Code block languages
     .link | url         Link URLs
+    .img | alt          A property by its bare name, where no function has it
 
     A collection function after a selector (or anything else that yields
     several values) runs once on all of them: count, length, first, last,
@@ -851,8 +896,17 @@ STRING FUNCTIONS
     slugify             URL-friendly slug
     lines, words, chars Count lines/words/characters
 
+OUTLINE FUNCTIONS
+    parent              The heading a heading is under
+    children            The headings directly under it
+    descendants         Every heading under it, at any depth
+    siblings            The other children of its parent
+    next, prev          The sibling after it, and the one before it
+    Each yields headings, or nothing: `.h1[0] | children | count`.
+
 TESTS
-    select(cond)        Keep the input when cond is true (alias: where, filter)
+    select(cond)        Keep the input when any value of cond is true
+                        (alias: where, filter)
     contains(s)         Text contains s, case-insensitive (alias: includes)
     startswith(s)       Text starts with s, case-insensitive
     endswith(s)         Text ends with s, case-insensitive
@@ -893,10 +947,12 @@ OPERATORS
 
 CONSTRUCTION & CONDITIONALS
     {title: .text, n: (.h | count)}     Object
+    {level, text}                       Short for {level: .level, text: .text}
     [.h2 | .text]                       Array
     if .level == 1 then "top" elif .level == 2 then "sub" else "deep" end
     With no else, a false condition passes the input through unchanged.
-    `,` separates whole queries (`.h1, .h2`); it is not allowed inside ( ).
+    `,` separates whole queries (`.h1, .h2`); inside ( ) it yields each
+    side in turn: `(.h1, .h2) | text`.
 
 EXAMPLES
     # List all h2 headings
@@ -937,4 +993,32 @@ OUTPUT FORMATS (--query-output)
 For more details, see: https://github.com/epistates/treemd
 "#;
     println!("{}", help.trim());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    /// `treemd -` reads stdin, so the document is a piped one, with a piped
+    /// document's limits. It was known by the path `-`, a file like any
+    /// other.
+    #[test]
+    fn a_dash_is_stdin_and_not_a_file_named_dash() {
+        let stdin = PathBuf::from(treemd::input::STDIN_PATH);
+        assert_eq!(document_identity(Some(Path::new("-")), false).1, stdin);
+        assert_eq!(document_identity(None, false).1, stdin);
+
+        // A file is known by where it is, and a URL as it was given.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("doc.md");
+        std::fs::write(&file, "# x").unwrap();
+        let (name, path) = document_identity(Some(&file), false);
+        assert_eq!(name, "doc.md");
+        assert_eq!(path, file.canonicalize().unwrap());
+        assert_eq!(document_identity(Some(dir.path()), false).1, stdin);
+
+        let url = Path::new("https://example.com/a.md");
+        assert_eq!(document_identity(Some(url), true).1, url);
+    }
 }

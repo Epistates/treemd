@@ -22,10 +22,11 @@ pub use utils::{parse_inline_html, strip_markdown_inline};
 
 use std::path::Path;
 
-/// The byte range of the YAML frontmatter block at the start of `content`:
+/// The byte range of the frontmatter block at the start of `content`: YAML,
 /// from its opening `---` line through the closing line, which has to be
-/// exactly `---` or `...`. A byte order mark may come first. `None` when
-/// the document does not open with one.
+/// exactly `---` or `...`, or TOML, between two `+++` lines as Hugo and Zola
+/// write it. A byte order mark may come first. `None` when the document
+/// does not open with one.
 ///
 /// Only the start of a document holds frontmatter. A `---` line later on is
 /// a rule, and a block of `key: value` lines between two rules is content.
@@ -36,18 +37,23 @@ pub fn frontmatter_range(content: &str) -> Option<std::ops::Range<usize>> {
         0
     };
     let mut lines = content[start..].split_inclusive('\n');
-    if lines.next()?.trim_end() != "---" {
-        return None;
-    }
+    let closes: fn(&str) -> bool = match lines.next()?.trim_end() {
+        "---" => |line| matches!(line, "---" | "..."),
+        TOML_FRONTMATTER => |line| line == TOML_FRONTMATTER,
+        _ => return None,
+    };
     let mut end = start + content[start..].find('\n')? + 1;
     for line in lines {
         end += line.len();
-        if matches!(line.trim_end(), "---" | "...") {
+        if closes(line.trim_end()) {
             return Some(start..end);
         }
     }
     None
 }
+
+/// The line that opens and closes TOML frontmatter.
+const TOML_FRONTMATTER: &str = "+++";
 
 /// Parse a markdown file and extract its structure.
 ///
@@ -96,17 +102,120 @@ pub fn parse_markdown(content: &str) -> Document {
     let body = content.strip_prefix('\u{feff}').unwrap_or(content);
     let bom_len = content.len() - body.len();
 
-    let headings = turbovault_parser::parse_headings(body)
+    let mut headings: Vec<Heading> = turbovault_parser::parse_headings(body)
         .into_iter()
         .map(|h| Heading {
             level: h.level as usize,
             text: h.text,
-            offset: h.position.offset + bom_len,
+            offset: h.position.offset,
             source_len: h.position.length,
         })
         .collect();
 
+    // The parser reads any `{...}` that ends a heading as an attribute
+    // block and drops it, so `## GET /users/{id}` came back as `GET /users/`
+    // and `## JSON {"a": 1}` as `JSON`. Where the block is text, the
+    // headings are read again with its closing brace escaped, which is how
+    // CommonMark writes a brace that is only a brace. Only the text is taken
+    // from that second reading: the offsets stay those of the document.
+    if let Some(literal) = with_literal_heading_braces(body, &headings) {
+        let reread = turbovault_parser::parse_headings(&literal);
+        if reread.len() == headings.len() {
+            for (heading, reread) in headings.iter_mut().zip(reread) {
+                heading.text = reread.text;
+            }
+        }
+    }
+
+    for heading in &mut headings {
+        heading.offset += bom_len;
+    }
+
+    // The parser knows YAML frontmatter but not TOML's `+++`, so every
+    // `# comment` in a Hugo post's frontmatter was a heading of the document.
+    if let Some(frontmatter) = frontmatter_range(content)
+        .filter(|range| content[range.start..].starts_with(TOML_FRONTMATTER))
+    {
+        headings.retain(|heading| !frontmatter.contains(&heading.offset));
+    }
+
     Document::new(content.to_string(), headings)
+}
+
+/// `body` with a backslash before the `}` that ends each heading whose
+/// trailing `{...}` block is text, or `None` when no heading has one.
+fn with_literal_heading_braces(body: &str, headings: &[Heading]) -> Option<String> {
+    let mut closers = headings
+        .iter()
+        .filter_map(|heading| literal_block_close(body, heading))
+        .peekable();
+    closers.peek()?;
+
+    let mut literal = String::with_capacity(body.len() + headings.len());
+    let mut copied = 0;
+    for close in closers {
+        literal.push_str(&body[copied..close]);
+        literal.push('\\');
+        copied = close;
+    }
+    literal.push_str(&body[copied..]);
+    Some(literal)
+}
+
+/// Where in `body` the `}` is that closes a trailing `{...}` block the
+/// parser takes for attributes though it is text, if `heading` ends in one.
+///
+/// The block is found the way pulldown-cmark finds it: the heading's text
+/// ends in `}` (before any trailing whitespace), and the nearest `{`, `}`,
+/// `<`, `>`, backslash or line break before that is a `{`. So `{{name}}`,
+/// `{:>8}` and a block followed by more text were never attribute blocks.
+fn literal_block_close(body: &str, heading: &Heading) -> Option<usize> {
+    let source = &body[heading.offset..heading.offset + heading.source_len];
+    // An ATX heading is one line. A setext heading ends with its underline,
+    // and its text is the lines before that.
+    let source = source.trim_end_matches(['\n', '\r']);
+    let text = source.rsplit_once('\n').map_or(source, |(text, _)| text);
+    let text = text.trim_end_matches([' ', '\t', '\r']);
+
+    let close = text.strip_suffix('}')?.len();
+    let open = text[..close].rfind(['{', '}', '<', '>', '\\', '\n', '\r'])?;
+    if !text[open..].starts_with('{') {
+        return None;
+    }
+    // `\{#id}` is the author saying the brace is text. The parser took the
+    // block anyway and left the backslash behind as the heading's last
+    // character.
+    let escaped = text[..open]
+        .bytes()
+        .rev()
+        .take_while(|&b| b == b'\\')
+        .count()
+        % 2
+        == 1;
+    (escaped || !is_attribute_block(&text[open + 1..close])).then_some(heading.offset + close)
+}
+
+/// Whether the inside of a `{...}` block is heading attributes and nothing
+/// else, as Pandoc reads them: `#id`, `.class`, `key=value`, and `-` for an
+/// unnumbered heading. pulldown-cmark also takes a bare word for an
+/// attribute, which is what made `{id}` and `{"a": 1}` disappear.
+fn is_attribute_block(inside: &str) -> bool {
+    fn is_name(name: &str) -> bool {
+        name.chars().any(char::is_alphanumeric)
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+    }
+
+    let mut tokens = inside.split_ascii_whitespace().peekable();
+    tokens.peek().is_some()
+        && tokens.all(|token| {
+            token == "-"
+                || token.strip_prefix(['#', '.']).is_some_and(is_name)
+                || token
+                    .split_once('=')
+                    .is_some_and(|(key, value)| is_name(key) && !value.is_empty())
+        })
 }
 
 /// `content` with each `\r` that is not part of a `\r\n` made a `\n`.
@@ -148,6 +257,41 @@ mod tests {
         assert_eq!(doc.heading_lines(), [1, 4, 6]);
         assert!(!has_lone_cr(b"a\r\nb\n"));
         assert!(has_lone_cr(b"a\rb"));
+    }
+
+    /// TOML front matter, as Hugo and Zola write it, was not front matter
+    /// here, so each `# comment` in it was a heading of the document.
+    #[test]
+    fn toml_front_matter_holds_no_headings() {
+        let md = "+++\n# a comment\ntitle = \"Post\"\n# another\n+++\n\n# Real\n\n## Also real\n";
+        let doc = parse_markdown(md);
+        let texts: Vec<&str> = doc.headings.iter().map(|h| h.text.as_str()).collect();
+        assert_eq!(texts, ["Real", "Also real"]);
+        assert_eq!(frontmatter_range(md), Some(0..md.find("\n# Real").unwrap()));
+
+        // Behind a byte order mark too, as for YAML.
+        let with_bom = format!("\u{feff}{md}");
+        let doc = parse_markdown(&with_bom);
+        assert_eq!(doc.headings.len(), 2);
+        assert!(doc.content[doc.headings[0].offset..].starts_with("# Real"));
+    }
+
+    /// Each kind of front matter closes with its own marker, and only a
+    /// block that is closed counts.
+    #[test]
+    fn front_matter_closes_with_its_own_marker() {
+        assert_eq!(frontmatter_range("+++\na = 1\n+++\nbody"), Some(0..14));
+        assert_eq!(frontmatter_range("---\na: 1\n---\nbody"), Some(0..13));
+        assert_eq!(frontmatter_range("---\na: 1\n...\nbody"), Some(0..13));
+        assert_eq!(frontmatter_range("+++\na = 1\n---\nbody"), None);
+        assert_eq!(frontmatter_range("+++\na = 1\n...\nbody"), None);
+        assert_eq!(frontmatter_range("---\na: 1\n+++\nbody"), None);
+        assert_eq!(frontmatter_range("+++\na = 1\n"), None);
+        assert_eq!(frontmatter_range("++++\na = 1\n++++\n"), None);
+
+        // Unclosed, the `#` lines are headings, as they are for the parser.
+        let doc = parse_markdown("+++\n# not closed\n\n# Real\n");
+        assert_eq!(doc.headings.len(), 2);
     }
 
     #[test]

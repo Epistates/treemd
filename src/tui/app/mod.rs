@@ -12,7 +12,7 @@ use crate::tui::theme::{Theme, ThemeName};
 use crossterm::event::{KeyCode, KeyModifiers};
 use indexmap::IndexMap;
 use ratatui::layout::Rect;
-use ratatui::widgets::{ListState, ScrollbarState};
+use ratatui::widgets::ListState;
 #[cfg(all(feature = "mermaid", unix))]
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -25,6 +25,7 @@ mod editing;
 mod elements;
 mod file_picker;
 mod images;
+mod mouse;
 mod navigation;
 mod outline;
 mod outline_popup;
@@ -36,6 +37,7 @@ pub use file_picker::FilePickerState;
 pub use images::ImageModalState;
 pub(crate) use images::ItermAnimationSurface;
 use images::{ItermAnimationPlacement, ItermAnimationTarget};
+pub(crate) use mouse::{Target, Targets, handle_mouse};
 pub use navigation::{FileState, LinkPickerState};
 use navigation::{is_openable_url, link_root_for};
 pub use palette::{CommandPaletteState, PALETTE_COMMANDS};
@@ -82,7 +84,7 @@ pub enum ActionResult {
     Suspend,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Outline,
     Content,
@@ -122,13 +124,6 @@ impl OutlineSearch {
     pub fn is_on(self) -> bool {
         self != OutlineSearch::Off
     }
-}
-
-/// Where the last frame drew the two panes, for the mouse to find them.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PaneAreas {
-    pub outline: Option<Rect>,
-    pub content: Option<Rect>,
 }
 
 /// A popup shown in front of the current mode. It takes the keys until it
@@ -198,20 +193,27 @@ pub enum TextInputEdit {
 
 pub struct App {
     pub document: Document,
+    /// Counts each replacement of `document`, so what was built from its
+    /// text knows when to be built again without comparing the text.
+    pub(crate) document_revision: u64,
     pub filename: String,
     pub tree: Vec<HeadingNode>,
     pub outline_state: ListState,
-    pub outline_scroll_state: ScrollbarState,
     pub focus: Focus,
     pub outline_items: Vec<OutlineItem>,
     pub content_scroll: usize,
-    pub content_scroll_state: ScrollbarState,
     pub content_height: usize,
     pub content_viewport_height: u16, // Actual viewport height for scroll calculations
     /// The popup in front of the current mode, if any.
     pub overlay: Option<Overlay>,
-    /// Where the panes were drawn, for mouse clicks and the wheel.
-    pub pane_areas: PaneAreas,
+    /// What the last frame drew that the mouse can act on.
+    pub(crate) targets: Targets,
+    /// What the held mouse button is dragging, and where that was drawn.
+    drag: Option<(Target, Rect)>,
+    /// The click that selected the element now selected, if a click did.
+    selecting: Option<mouse::Selecting>,
+    /// The element the pointer is over.
+    hover: Option<crate::tui::interactive::ElementId>,
     pub help_scroll: u16,
     /// The help popup's last scroll position and page height, in rows, as
     /// laid out by the frame that drew it.
@@ -261,6 +263,8 @@ pub struct App {
 
     // Link following state
     pub mode: AppMode,
+    /// The mode a dialog was opened over, to go back to if it is cancelled.
+    mode_before_dialog: AppMode,
     /// Vim-style count prefix for motion commands (e.g., 5j moves down 5)
     pub count_prefix: Option<usize>,
     pub current_file_path: PathBuf, // Path to current file for resolving relative links
@@ -275,6 +279,9 @@ pub struct App {
     /// Set when the selected element should be scrolled into view once the
     /// frame being drawn has laid the section out.
     pending_element_scroll: bool,
+    /// The row to put the view back on once the section is laid out, after
+    /// a reload or a return to a file.
+    pending_scroll_restore: Option<usize>,
     /// Hash of the file as treemd last read or wrote it. A save checks the
     /// disk against this first, so an edit made elsewhere since then is not
     /// silently overwritten by the in-memory copy.
@@ -403,9 +410,12 @@ pub struct App {
     /// Terminal row count for each rendered mermaid image, derived from pixel height / font height.
     #[cfg(all(feature = "mermaid", unix))]
     pub mermaid_placeholder_rows: HashMap<u64, usize>,
-    /// Set when new mermaid dims are stored; triggers a re-index on the next frame.
-    #[cfg(all(feature = "mermaid", unix))]
-    pub mermaid_needs_reindex: bool,
+    /// What of the section on screen is drawn as pictures, which decides
+    /// the rows its images and diagrams are given.
+    pub(crate) pictures: crate::tui::interactive::Pictures,
+    /// Set when that has changed since the section was laid out: a diagram's
+    /// size arrived, or an image or a diagram could not be drawn.
+    pub(crate) pictures_stale: bool,
 
     // LaTeX detection state
     pub latex_detected: bool,
@@ -511,10 +521,10 @@ impl App {
 
         Self {
             document,
+            document_revision: 0,
             filename,
             tree,
             outline_state,
-            outline_scroll_state: ScrollbarState::new(outline_items.len()),
             focus: if config.ui.outline_popup {
                 Focus::Content
             } else {
@@ -522,11 +532,13 @@ impl App {
             },
             outline_items,
             content_scroll: 0,
-            content_scroll_state: ScrollbarState::new(content_lines),
             content_height: content_lines,
             content_viewport_height: 20, // Default, will be updated by UI on first render
             overlay: None,
-            pane_areas: PaneAreas::default(),
+            targets: Targets::default(),
+            drag: None,
+            selecting: None,
+            hover: None,
             help_scroll: 0,
             help_max_scroll: u16::MAX,
             help_page: 1,
@@ -560,6 +572,7 @@ impl App {
 
             // Link following state
             mode: AppMode::Normal,
+            mode_before_dialog: AppMode::Normal,
             count_prefix: None,
             current_file_path: file_path,
             file_path_changed: false,
@@ -567,6 +580,7 @@ impl App {
             content_cache: Default::default(),
             content_view: Default::default(),
             pending_element_scroll: false,
+            pending_scroll_restore: None,
             disk_hash,
             link_root,
             links_in_view: Vec::new(),
@@ -665,8 +679,8 @@ impl App {
             mermaid_last_dark: false,
             #[cfg(all(feature = "mermaid", unix))]
             mermaid_placeholder_rows: HashMap::new(),
-            #[cfg(all(feature = "mermaid", unix))]
-            mermaid_needs_reindex: false,
+            pictures: Default::default(),
+            pictures_stale: false,
 
             // LaTeX detection
             latex_detected,
@@ -685,13 +699,31 @@ impl App {
             .saturating_sub(self.content_viewport_height as usize)
     }
 
+    /// Put the view back on `row` once the section is laid out again.
+    ///
+    /// The scroll is in rows of the wrapped text, which exist only once a
+    /// frame has laid the section out. Restored at once, after a reload or
+    /// on going back to a file, it was held to the number of lines in the
+    /// source, so in a section of long paragraphs the view jumped up, to
+    /// the top when the paragraphs were few.
+    pub(crate) fn restore_scroll(&mut self, row: usize) {
+        self.pending_scroll_restore = Some(row);
+    }
+
+    /// Apply a scroll asked for by [`Self::restore_scroll`], against the
+    /// layout of the frame being drawn.
+    pub(crate) fn apply_scroll_restore(&mut self) {
+        if let Some(row) = self.pending_scroll_restore.take() {
+            self.content_scroll = row.min(self.max_content_scroll());
+        }
+    }
+
     /// Scroll content down by one line
     fn scroll_content_down(&mut self) {
         let max_scroll = self.max_content_scroll();
         let new_scroll = self.content_scroll.saturating_add(1);
         if new_scroll <= max_scroll {
             self.content_scroll = new_scroll;
-            self.content_scroll_state = self.content_scroll_state.position(new_scroll);
         }
     }
 
@@ -699,7 +731,6 @@ impl App {
     fn scroll_content_up(&mut self) {
         let new_scroll = self.content_scroll.saturating_sub(1);
         self.content_scroll = new_scroll;
-        self.content_scroll_state = self.content_scroll_state.position(new_scroll);
     }
 
     /// Toggle between raw source view and rendered markdown view
@@ -948,12 +979,7 @@ impl App {
             let content_text = self.current_section_content();
             let content_lines = content_text.lines().count();
             self.content_height = content_lines;
-            self.content_scroll_state =
-                ScrollbarState::new(content_lines).position(self.content_scroll);
             self.metrics_dirty = false;
-        } else {
-            // Cheap path: just keep the scrollbar position in sync with scroll.
-            self.content_scroll_state = self.content_scroll_state.position(self.content_scroll);
         }
     }
 
@@ -996,7 +1022,6 @@ impl App {
         if self.focus == Focus::Content {
             let new_scroll = self.content_scroll.saturating_add(page);
             self.content_scroll = new_scroll.min(self.max_content_scroll());
-            self.content_scroll_state = self.content_scroll_state.position(self.content_scroll);
         } else {
             self.page_outline(page as isize);
         }
@@ -1006,7 +1031,6 @@ impl App {
         let page = usize::from(self.content_viewport_height.saturating_sub(2).max(1));
         if self.focus == Focus::Content {
             self.content_scroll = self.content_scroll.saturating_sub(page);
-            self.content_scroll_state = self.content_scroll_state.position(self.content_scroll);
         } else {
             self.page_outline(-(page as isize));
         }
@@ -1086,12 +1110,25 @@ impl App {
     /// section while the renderer drew the filtered one, so with frontmatter
     /// hidden the pointer marked one link while Enter followed another.
     pub(crate) fn displayed_section_content(&mut self) -> std::sync::Arc<String> {
+        self.displayed_section().1
+    }
+
+    /// [`Self::displayed_section_content`], with a key that changes when
+    /// the text may have.
+    ///
+    /// The key is the document's revision and the section's place in it,
+    /// not the text. Keyed on the text, every frame copied the section out
+    /// of the document and hashed it, and the renderer hashed it again for
+    /// its own key: three passes over a whole large document for each row
+    /// scrolled.
+    pub(crate) fn displayed_section(&mut self) -> (u64, std::sync::Arc<String>) {
         use std::hash::{Hash, Hasher};
 
-        let raw = self.current_section_content();
+        let section = self.current_section_range();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         (
-            &raw,
+            self.document_revision,
+            &section,
             self.show_raw_source,
             self.frontmatter_filter_active(),
             self.latex_filter_active(),
@@ -1102,11 +1139,12 @@ impl App {
         if let Some((cached, text)) = &self.content_cache.displayed
             && *cached == key
         {
-            return std::sync::Arc::clone(text);
+            return (key, std::sync::Arc::clone(text));
         }
+        let raw = self.document.content[section].to_string();
         let text = std::sync::Arc::new(self.filter_for_display(raw));
         self.content_cache.displayed = Some((key, std::sync::Arc::clone(&text)));
-        text
+        (key, text)
     }
 
     /// [`Self::displayed_section_content`] without the cache, for callers
@@ -1128,22 +1166,44 @@ impl App {
         }
     }
 
-    /// Get the content for the currently selected section, or the full document if no heading is selected.
+    /// Get the content for the currently selected section, or the full
+    /// document if no heading is selected. In popup mode the content is
+    /// always the whole document: moving in the popup scrolls it instead of
+    /// switching sections.
     fn current_section_content(&self) -> String {
-        // In popup mode the content is always the whole document: moving
-        // in the popup scrolls it instead of switching sections.
+        self.document.content[self.current_section_range()].to_string()
+    }
+
+    /// The heading whose section the content pane shows, by its index in
+    /// the document: the selected one, or none when the pane shows the whole
+    /// document, which with the outline a popup it always does, whatever is
+    /// selected in the popup.
+    ///
+    /// Everything that reads or edits the text on screen asks here. Asking
+    /// for the selection instead, with a heading left selected under the
+    /// whole document, a task outside that heading was "not found", a table
+    /// was counted from the wrong line, and frontmatter came out of hiding.
+    pub(crate) fn shown_heading_index(&self) -> Option<usize> {
         if self.outline_popup {
-            return self.document.content.clone();
+            return None;
         }
         self.selected_heading_index()
-            .and_then(|idx| self.document.extract_section_at_index(idx))
-            .unwrap_or_else(|| self.document.content.clone())
+            .filter(|&index| index < self.document.headings.len())
     }
 
     /// Get the source line number (1-indexed) for the currently selected heading.
     ///
     /// Returns None if no heading is selected or if the selection is the document overview.
     pub fn selected_heading_source_line(&self) -> Option<u32> {
+        // Over the whole document, the heading the top of the screen is in.
+        if self.outline_popup && !self.show_outline {
+            let line = self
+                .heading_at_row(self.content_scroll)
+                .and_then(|index| self.document.headings.get(index))
+                .map_or(1, |heading| self.line_of_offset(heading.offset) + 1);
+            return u32::try_from(line).ok();
+        }
+
         let selected_text = self.selected_heading_text()?;
 
         // Document overview doesn't have a source line
@@ -1166,7 +1226,7 @@ impl App {
     /// line or more above the element.
     fn displayed_text_first_line(&self) -> usize {
         let content = &self.document.content;
-        let start = match self.selected_heading_index() {
+        let start = match self.shown_heading_index() {
             Some(index) => {
                 let end = self.document.section_end(index);
                 let body = self.document.body_start(index).min(end);
@@ -1275,7 +1335,7 @@ impl App {
     /// with frontmatter. Applied to a section, it took a section opening
     /// with a `---` rule for frontmatter and hid it up to the next rule.
     fn frontmatter_filter_active(&self) -> bool {
-        self.should_hide_frontmatter() && self.selected_heading_index().is_none()
+        self.should_hide_frontmatter() && self.shown_heading_index().is_none()
     }
 
     /// Whether LaTeX is filtered from this document: `hide_latex` is on and

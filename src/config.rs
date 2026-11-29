@@ -146,8 +146,10 @@ pub struct ContentConfig {
     #[serde(default = "default_hide_latex")]
     pub hide_latex: bool,
 
-    /// Aggressive LaTeX filtering: strip ALL lines starting with backslash (default: false)
-    /// Enable this if standard filtering misses some LaTeX commands
+    /// Aggressive LaTeX filtering: strip ALL lines starting with backslash
+    /// (default: true, as it has been since the option was added; this
+    /// comment and the README said false). Turn it off if lines that are
+    /// not LaTeX go missing
     #[serde(default = "default_latex_aggressive")]
     pub latex_aggressive: bool,
 
@@ -300,7 +302,8 @@ pub struct CustomThemeConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ColorValue {
-    /// Named color (e.g., "Red", "Cyan", "White")
+    /// Named color (e.g., "Red", "Cyan", "White"), or a hex color as CSS
+    /// writes one: "#ff8800", or "#f80" for the same
     Named(String),
     /// RGB color { rgb = [r, g, b] }
     Rgb { rgb: [u8; 3] },
@@ -309,9 +312,30 @@ pub enum ColorValue {
 }
 
 impl ColorValue {
+    /// `#RRGGBB` or `#RGB` as a color. Written so, a color was taken for a
+    /// name nobody knew and dropped without a word.
+    fn hex(text: &str) -> Option<Color> {
+        let digits = text.strip_prefix('#')?;
+        if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let channel = |at: std::ops::Range<usize>| u8::from_str_radix(&digits[at], 16).ok();
+        match digits.len() {
+            6 => Some(Color::Rgb(channel(0..2)?, channel(2..4)?, channel(4..6)?)),
+            // Each digit stands for itself twice: `#f80` is `#ff8800`.
+            3 => Some(Color::Rgb(
+                channel(0..1)? * 17,
+                channel(1..2)? * 17,
+                channel(2..3)? * 17,
+            )),
+            _ => None,
+        }
+    }
+
     /// Convert to ratatui Color
     pub fn to_color(&self) -> Option<Color> {
         match self {
+            ColorValue::Named(name) if name.starts_with('#') => Self::hex(name),
             ColorValue::Named(name) => match name.to_lowercase().as_str() {
                 "black" => Some(Color::Black),
                 "red" => Some(Color::Red),
@@ -351,6 +375,11 @@ impl Default for UiConfig {
         }
     }
 }
+
+/// The narrowest and the widest the outline may be, as a share of the
+/// screen in percent, which leave both panes something to show.
+const MIN_OUTLINE_PERCENT: u16 = 10;
+const MAX_OUTLINE_PERCENT: u16 = 80;
 
 fn default_tree_style() -> String {
     "compact".to_string()
@@ -478,12 +507,14 @@ impl Config {
             Err(e) => return unusable(&e),
         };
         let keybindings = table.remove("keybindings");
-        let mut config = match toml::Value::Table(table).try_into::<Self>() {
+        let mut warnings = Vec::new();
+        Self::drop_unreadable(&mut table, &mut warnings);
+        let mut config = match toml::Value::Table(table.clone()).try_into::<Self>() {
             Ok(config) => config,
             Err(e) => return unusable(&e),
         };
+        config.check_values(&table, &mut warnings);
 
-        let mut warnings = Vec::new();
         if let Some(keybindings) = keybindings {
             config.keybindings = KeybindingsConfig::from_toml_lenient(keybindings, &mut warnings);
         }
@@ -494,6 +525,126 @@ impl Config {
         config.baseline = config.settings_table().ok();
         config.path = Some(path.to_path_buf());
         config
+    }
+
+    /// Take out of `table` every setting that cannot be read, with a
+    /// warning for each, so that one bad value costs that value.
+    ///
+    /// The file was read all at once, so `slug_style = "GitHub"`, or a
+    /// number where a name belongs, lost every setting in it and every
+    /// keybinding to the defaults. A setting is tried on its own, and one
+    /// that does not read is left at its default.
+    fn drop_unreadable(table: &mut toml::Table, warnings: &mut Vec<String>) {
+        // The settings whose values are one of a few words, in any case.
+        for (section, key) in [("content", "slug_style"), ("content", "code_fences")] {
+            if let Some(toml::Value::String(word)) = table
+                .get_mut(section)
+                .and_then(|settings| settings.get_mut(key))
+            {
+                *word = word.to_lowercase();
+            }
+        }
+
+        for (section, settings) in table.iter_mut() {
+            let toml::Value::Table(settings) = settings else {
+                continue;
+            };
+            settings.retain(|key, value| {
+                let alone = toml::Table::from_iter([(
+                    section.clone(),
+                    toml::Value::Table(toml::Table::from_iter([(key.to_string(), value.clone())])),
+                )]);
+                match toml::Value::Table(alone).try_into::<Self>() {
+                    Ok(_) => true,
+                    Err(error) => {
+                        let reason = error.to_string();
+                        let reason = reason.lines().next().unwrap_or_default();
+                        warnings.push(format!("{section}.{key}: {reason} (using the default)"));
+                        false
+                    }
+                }
+            });
+        }
+    }
+
+    /// Check the values that read but may still name nothing, put right
+    /// the ones that cannot be used, and say so for each. `table` is the
+    /// file as written.
+    ///
+    /// A theme, a tree style, a color mode or a color that was not one was
+    /// taken silently for a default, or for the other choice: an unknown
+    /// `tree_style` drew the spaced tree. An outline width past 100 took
+    /// more than the screen.
+    fn check_values(&mut self, table: &toml::Table, warnings: &mut Vec<String>) {
+        for (key, name, fallback) in [
+            ("theme", &self.ui.theme, ThemeName::OceanDark),
+            ("theme_light", &self.ui.theme_light, ThemeName::GitHubLight),
+            ("theme_dark", &self.ui.theme_dark, ThemeName::OceanDark),
+        ] {
+            let auto = key == "theme" && name.eq_ignore_ascii_case(AUTO_THEME);
+            if !auto && name.parse::<ThemeName>().is_err() {
+                warnings.push(format!(
+                    "ui.{key}: there is no theme \"{name}\" (using {})",
+                    fallback.config_name()
+                ));
+            }
+        }
+
+        let one_of = |value: &mut String, key: &str, known: &[&str], warnings: &mut Vec<String>| {
+            let lower = value.to_lowercase();
+            if known.contains(&lower.as_str()) {
+                *value = lower;
+            } else {
+                warnings.push(format!(
+                    "{key}: \"{value}\" is not one of {} (using {})",
+                    known.join(", "),
+                    known[0]
+                ));
+                *value = known[0].to_string();
+            }
+        };
+        one_of(
+            &mut self.ui.tree_style,
+            "ui.tree_style",
+            &["compact", "spaced"],
+            warnings,
+        );
+        one_of(
+            &mut self.terminal.color_mode,
+            "terminal.color_mode",
+            &["auto", "rgb", "256", "none"],
+            warnings,
+        );
+
+        let width = self
+            .ui
+            .outline_width
+            .clamp(MIN_OUTLINE_PERCENT, MAX_OUTLINE_PERCENT);
+        if width != self.ui.outline_width {
+            warnings.push(format!(
+                "ui.outline_width: {} is not between {MIN_OUTLINE_PERCENT} and \
+                 {MAX_OUTLINE_PERCENT} (using {width})",
+                self.ui.outline_width
+            ));
+            self.ui.outline_width = width;
+        }
+
+        // A color is a name, a hex color or a table, and `none` for the
+        // code block background, which turns it off.
+        if let Some(toml::Value::Table(colors)) = table.get("theme") {
+            for (key, value) in colors {
+                let toml::Value::String(name) = value else {
+                    continue;
+                };
+                let off = key == "code_block_bg" && name.eq_ignore_ascii_case("none");
+                if !off && ColorValue::Named(name.clone()).to_color().is_none() {
+                    warnings.push(format!(
+                        "theme.{key}: \"{name}\" is not a color name or a hex color such as \
+                         #ff8800 (using the theme's own)"
+                    ));
+                }
+            }
+        }
     }
 
     /// The settings as a TOML table, without the keybindings, which a save
@@ -1153,5 +1304,106 @@ something_new = "kept"
             c.code_theme_dir_path(),
             Some(PathBuf::from("/etc/treemd/code-themes"))
         );
+    }
+
+    /// A color written as CSS writes one was taken for a name nobody knew
+    /// and dropped without a word.
+    #[test]
+    fn a_hex_color_is_a_color() {
+        let color = |text: &str| ColorValue::Named(text.to_string()).to_color();
+        assert_eq!(color("#ff8800"), Some(Color::Rgb(255, 136, 0)));
+        assert_eq!(color("#FF8800"), Some(Color::Rgb(255, 136, 0)));
+        assert_eq!(color("#f80"), Some(Color::Rgb(255, 136, 0)));
+        assert_eq!(color("#ff88"), None);
+        assert_eq!(color("#gg8800"), None);
+        assert_eq!(color("#é00"), None);
+        assert_eq!(color("ff8800"), None);
+    }
+
+    fn load(toml: &str) -> Config {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, toml).unwrap();
+        Config::load_from_path(&path)
+    }
+
+    /// One value that could not be read lost every setting in the file, and
+    /// every keybinding, to the defaults. It costs that value.
+    #[test]
+    fn one_unreadable_setting_costs_only_itself() {
+        let c = load(
+            "[ui]\ntheme = \"Nord\"\noutline_width = \"wide\"\n\n\
+             [content]\nslug_style = \"sluggish\"\nhide_latex = false\n\n\
+             [keybindings.Normal]\n\"x\" = \"Quit\"\n",
+        );
+        assert_eq!(c.ui.theme, "Nord");
+        assert_eq!(c.ui.outline_width, 30);
+        assert!(!c.content.hide_latex);
+        assert_eq!(c.content.slug_style, crate::parser::SlugStyle::Treemd);
+        assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
+        for key in ["ui.outline_width: ", "content.slug_style: "] {
+            assert!(
+                c.warnings.iter().any(|w| w.starts_with(key)),
+                "{:?}",
+                c.warnings
+            );
+        }
+        assert!(
+            !c.keybindings()
+                .keys_for_action(
+                    crate::keybindings::KeybindingMode::Normal,
+                    crate::keybindings::Action::Quit
+                )
+                .is_empty()
+        );
+    }
+
+    /// A value that names one of a few choices is read in any case, and
+    /// one that names nothing is reported and replaced. An unknown
+    /// `tree_style` drew the spaced tree, and a width past 100 took more
+    /// than the screen.
+    #[test]
+    fn values_that_name_nothing_are_reported_and_replaced() {
+        let c = load(
+            "[ui]\ntree_style = \"Spaced\"\noutline_width = 120\n\n\
+             [content]\nslug_style = \"GitHub\"\ncode_fences = \"Label\"\n\n\
+             [terminal]\ncolor_mode = \"RGB\"\n",
+        );
+        assert!(
+            c.warnings.iter().all(|w| w.starts_with("ui.outline_width")),
+            "{:?}",
+            c.warnings
+        );
+        assert_eq!(c.warnings.len(), 1);
+        assert_eq!(c.ui.outline_width, MAX_OUTLINE_PERCENT);
+        assert!(!c.is_compact_tree());
+        assert_eq!(c.content.slug_style, crate::parser::SlugStyle::Github);
+        assert_eq!(c.content.code_fences, CodeFences::Label);
+        assert_eq!(c.terminal.color_mode, "rgb");
+
+        let c = load(
+            "[ui]\ntheme = \"Nrod\"\ntree_style = \"dense\"\n\n\
+             [terminal]\ncolor_mode = \"truecolor\"\n\n\
+             [theme]\nheading_1 = \"#12345\"\nheading_2 = \"#123456\"\n\
+             code_block_bg = \"none\"\nbackground = \"Blak\"\n",
+        );
+        let about = |key: &str| c.warnings.iter().filter(|w| w.starts_with(key)).count();
+        assert_eq!(about("ui.theme: "), 1, "{:?}", c.warnings);
+        assert_eq!(about("ui.tree_style: "), 1, "{:?}", c.warnings);
+        assert_eq!(about("terminal.color_mode: "), 1, "{:?}", c.warnings);
+        assert_eq!(about("theme.heading_1: "), 1, "{:?}", c.warnings);
+        assert_eq!(about("theme.background: "), 1, "{:?}", c.warnings);
+        assert_eq!(c.warnings.len(), 5, "{:?}", c.warnings);
+        assert!(c.is_compact_tree(), "an unknown style is the default one");
+        assert_eq!(c.terminal.color_mode, "auto");
+    }
+
+    /// Every setting, written out as the defaults, reads without a word:
+    /// trying each on its own must not trip over one that needs another.
+    #[test]
+    fn the_defaults_written_out_read_without_a_warning() {
+        let text = toml::to_string(&Config::default().settings_table().unwrap()).unwrap();
+        let c = load(&text);
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
     }
 }

@@ -52,6 +52,8 @@ pub enum TokenKind {
     // Literals
     String(String),
     Number(f64),
+    /// The pattern of a regex filter, `[/pattern/]`
+    Regex(String),
 
     // Identifiers
     Ident(String),
@@ -100,6 +102,7 @@ impl TokenKind {
             TokenKind::Null => "'null'",
             TokenKind::String(_) => "string",
             TokenKind::Number(_) => "number",
+            TokenKind::Regex(_) => "regex",
             TokenKind::Ident(_) => "identifier",
             TokenKind::Eof => "end of input",
         }
@@ -158,23 +161,86 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// The word between a filter's brackets, when it is written bare and is
-    /// more than one identifier, as in `.code[c++]`, `.code[objective-c]` or
-    /// `.h[Getting Started]`.
+    /// What stands between a filter's brackets, when it is a regex or a
+    /// bare word, as one token, and the byte its `]` is at.
     ///
     /// `open` is the byte just past the `[`. Only a `[` right after a name or
-    /// another filter's `]` opens a filter; an index (`[0]`, `[-1]`, `[1:]`),
-    /// a quoted string or a single identifier is left to the ordinary
-    /// tokens. Lexed one character at a time, `c++` was `c` and two `+`
-    /// operators, `c#` an unexpected `#`, and `-d` lost its `-`.
-    fn bare_filter_word(&self, open: usize, prev: Option<&Token>) -> Option<(String, usize)> {
+    /// another filter's `]` opens a filter.
+    fn filter_token(&self, open: usize, prev: Option<&Token>) -> Option<(TokenKind, usize)> {
         let prev = prev?;
         if !matches!(prev.kind, TokenKind::Ident(_) | TokenKind::RBracket)
             || prev.span.end + 1 != open
         {
             return None;
         }
-        let close = open + self.input[open..].find(']')?;
+        if let Some((pattern, close)) = self.regex_filter(open) {
+            return Some((TokenKind::Regex(pattern), close));
+        }
+        let (word, close) = self.bare_filter_word(open)?;
+        Some((TokenKind::Ident(word), close))
+    }
+
+    /// The pattern of a regex filter, `/pattern/`, and where the filter's
+    /// `]` is.
+    ///
+    /// The pattern ends at the `/` that the `]` follows. It can hold a `/`
+    /// of its own, and inside a character class a `]`: the first `]` after
+    /// the `[` is not where `.h[/[0-9]+/]` ends. Text that only starts with
+    /// a `/`, such as `.h[/usr/bin]`, is not a regex.
+    fn regex_filter(&self, open: usize) -> Option<(String, usize)> {
+        let rest = &self.input[open..];
+        let body = rest.trim_start().strip_prefix('/')?;
+        let body_at = open + rest.len() - body.len();
+
+        let mut escaped = false;
+        // How many character classes are open, and whether one has just
+        // been opened, where a `]` is an ordinary character.
+        let mut classes = 0usize;
+        let mut class_opened = false;
+        for (at, c) in body.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match c {
+                '\\' => escaped = true,
+                '[' => {
+                    classes += 1;
+                    class_opened = true;
+                    continue;
+                }
+                '^' if class_opened => continue,
+                ']' if classes > 0 && !class_opened => classes -= 1,
+                '/' if classes == 0 && at > 0 => {
+                    let after = &body[at + 1..];
+                    let closing = after.trim_start();
+                    if closing.starts_with(']') {
+                        let close = body_at + at + 1 + (after.len() - closing.len());
+                        return Some((body[..at].to_string(), close));
+                    }
+                }
+                _ => {}
+            }
+            class_opened = false;
+        }
+        None
+    }
+
+    /// The word between a filter's brackets, when it is written bare and is
+    /// more than one identifier, as in `.code[c++]`, `.code[objective-c]` or
+    /// `.h[Getting Started]`.
+    ///
+    /// An index (`[0]`, `[-1]`, `[1:]`), a quoted string or a single
+    /// identifier is left to the ordinary tokens. Lexed one character at a
+    /// time, `c++` was `c` and two `+` operators, `c#` an unexpected `#`,
+    /// and `-d` lost its `-`.
+    ///
+    /// The word is whatever stands between the brackets. One holding `,`,
+    /// `|`, a quote or any kind of bracket used to be left to the ordinary
+    /// tokens as well, which no filter is made of, so `.h[Tips, Tricks]`
+    /// and `.h[What's New]` were parse errors.
+    fn bare_filter_word(&self, open: usize) -> Option<(String, usize)> {
+        let close = open + closing_bracket(&self.input[open..])?;
         let word = self.input[open..close].trim();
         let is_index = {
             let (start, end) = word.split_once(':').unwrap_or((word, ""));
@@ -186,11 +252,9 @@ impl<'a> Lexer<'a> {
             integer(start) && integer(end)
         };
         let single_identifier = word.chars().all(|c| c.is_alphanumeric() || c == '_');
-        if word.is_empty()
-            || is_index
-            || single_identifier
-            || word.contains(['[', '(', '{', '"', '\'', '|', ','])
-        {
+        // A string has its own token, with its own escapes.
+        let quoted = word.starts_with(['"', '\'']);
+        if word.is_empty() || is_index || single_identifier || quoted {
             return None;
         }
         Some((word.to_string(), close))
@@ -357,13 +421,10 @@ impl<'a> Lexer<'a> {
             ',' => Token::new(TokenKind::Comma, Span::new(start, self.pos)),
             ':' => Token::new(TokenKind::Colon, Span::new(start, self.pos)),
             '[' => {
-                if let Some((word, close)) = self.bare_filter_word(self.pos, prev_token) {
+                if let Some((kind, close)) = self.filter_token(self.pos, prev_token) {
                     let word_start = self.pos;
                     self.skip_to(close);
-                    self.pending = Some(Token::new(
-                        TokenKind::Ident(word),
-                        Span::new(word_start, close),
-                    ));
+                    self.pending = Some(Token::new(kind, Span::new(word_start, close)));
                 }
                 Token::new(TokenKind::LBracket, Span::new(start, start + 1))
             }
@@ -470,6 +531,22 @@ impl<'a> Lexer<'a> {
 
         Ok(token)
     }
+}
+
+/// Where in `rest`, the text after a `[`, the `]` that closes it is. Brackets
+/// opened on the way are closed first, so a filter can hold them:
+/// `.h[Array[T]]` filters on `Array[T]`.
+fn closing_bracket(rest: &str) -> Option<usize> {
+    let mut open = 0usize;
+    for (at, c) in rest.char_indices() {
+        match c {
+            '[' => open += 1,
+            ']' if open == 0 => return Some(at),
+            ']' => open -= 1,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Whether a `-` following the token `prev` should be lexed as the sign of a
@@ -755,6 +832,85 @@ mod tests {
         assert_eq!(tokenize_kinds("[a-b]")[1], TokenKind::Ident("a".into()));
         // Only a `[` right against the selector opens a filter.
         assert_eq!(tokenize_kinds(".h [c++]")[4], TokenKind::Plus);
+    }
+
+    /// Punctuation that also means something to a query is text in a bare
+    /// filter. Each of these was handed to the ordinary tokens and failed
+    /// to parse.
+    #[test]
+    fn test_bare_filter_word_holds_any_punctuation() {
+        let word = |q: &str| tokenize_kinds(q)[3].clone();
+        for text in [
+            "Tips, Tricks",
+            "FAQ (new)",
+            "What's New",
+            "a|b",
+            r#"Say "hi""#,
+            "{braces}",
+            "Array[T]",
+            "a[0][1]",
+        ] {
+            assert_eq!(
+                word(&format!(".h[{text}]")),
+                TokenKind::Ident(text.into()),
+                "{text}"
+            );
+        }
+        // The filter ends at its own bracket, and the query goes on.
+        assert_eq!(
+            tokenize_kinds(".h[Array[T]] | text")[4..],
+            [
+                TokenKind::RBracket,
+                TokenKind::Pipe,
+                TokenKind::Ident("text".into()),
+                TokenKind::Eof
+            ]
+        );
+        // A quoted filter is still a string, whatever it holds.
+        assert_eq!(word(r#".h["a]b"]"#), TokenKind::String("a]b".into()));
+        assert_eq!(word(".h['a, b']"), TokenKind::String("a, b".into()));
+        // And an array after a selector's own brackets is still an array.
+        assert_eq!(
+            tokenize_kinds(".h[a] | [1, 2]")[6..9],
+            [
+                TokenKind::LBracket,
+                TokenKind::Number(1.0),
+                TokenKind::Comma
+            ]
+        );
+    }
+
+    /// A regex filter is one token, and ends at the `/` its `]` follows.
+    /// Scanning to the first `]` cut `[0-9]` in two.
+    #[test]
+    fn test_regex_filter() {
+        let word = |q: &str| tokenize_kinds(q)[3].clone();
+        let regex = |pattern: &str| TokenKind::Regex(pattern.into());
+        assert_eq!(word(r".h[/Chapter \d+/]"), regex(r"Chapter \d+"));
+        assert_eq!(word(".code[/^(js|ts)$/]"), regex("^(js|ts)$"));
+        assert_eq!(word(".h[/[0-9]+/]"), regex("[0-9]+"));
+        assert_eq!(word(".h[/[]x]/]"), regex("[]x]"));
+        assert_eq!(word(".h[/[^]x]/]"), regex("[^]x]"));
+        assert_eq!(word(".h[/[[:digit:]]]+/]"), regex("[[:digit:]]]+"));
+        assert_eq!(word(r".h[/a\/]b/]"), regex(r"a\/]b"));
+        assert_eq!(word(r".h[/\[x/]"), regex(r"\[x"));
+        assert_eq!(word(".h[/a/b/]"), regex("a/b"));
+        assert_eq!(word(".h[ /a b/ ]"), regex("a b"));
+        assert_eq!(
+            tokenize_kinds(".h[/[0-9]/] | text")[4..],
+            [
+                TokenKind::RBracket,
+                TokenKind::Pipe,
+                TokenKind::Ident("text".into()),
+                TokenKind::Eof
+            ]
+        );
+        // Text that only starts with a slash, or is nothing but slashes,
+        // is a bare word still.
+        assert_eq!(word(".h[/usr/bin]"), TokenKind::Ident("/usr/bin".into()));
+        assert_eq!(word(".h[//]"), TokenKind::Ident("//".into()));
+        // Away from a selector a slash is division.
+        assert_eq!(tokenize_kinds("[1 / 2]")[2], TokenKind::Slash);
     }
 
     #[test]

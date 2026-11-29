@@ -214,6 +214,31 @@ fn a_document_without_headings_reports_none() {
     assert_eq!(stdout, "just text more text\n");
 }
 
+/// A heading ending in `{...}` lost that text to the parser's attribute
+/// syntax, so an API reference listed `## GET /users/` and `-s` could not
+/// find the heading by the name it has.
+#[test]
+fn a_heading_ending_in_braces_is_listed_and_found() {
+    let input = "## GET /users/{id}\nbody\n\n## Install {#install .wide}\n";
+    let (stdout, _, code) = run_with_stdin(&["-l", "-"], input);
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "## GET /users/{id}\n## Install\n");
+
+    let (stdout, stderr, code) = run_with_stdin(&["-s", "GET /users/{id}", "-"], input);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, "## GET /users/{id}\nbody\n");
+}
+
+/// `+++` TOML front matter was read as the document's text, so its
+/// comments were listed as headings.
+#[test]
+fn toml_front_matter_comments_are_not_headings() {
+    let input = "+++\n# a comment\ntitle = \"Post\"\n+++\n\n# Real\n";
+    let (stdout, _, code) = run_with_stdin(&["-l", "-n", "-"], input);
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "# Real [6-6]\n");
+}
+
 /// A byte order mark in front of the first `#` hid that heading.
 #[test]
 fn a_byte_order_mark_does_not_hide_the_first_heading() {
@@ -711,4 +736,62 @@ fn list_with_tree_output_prints_the_tree() {
     assert_eq!(code, 0);
     let (tree, _, _) = run(&["--tree", f.to_str().unwrap()]);
     assert_eq!(stdout, tree);
+}
+
+/// `-s` reaches only the first heading of a name, and said nothing of the
+/// others.
+#[test]
+fn a_section_named_more_than_once_says_so() {
+    let input = "# A\n\n## Setup\n\none\n\n# B\n\n## Setup\n\ntwo\n";
+    let (stdout, stderr, code) = run_with_stdin(&["-s", "Setup", "-"], input);
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "## Setup\n\none\n");
+    assert!(
+        stderr.contains("2 headings are named 'Setup', on lines 3, 9"),
+        "{stderr}"
+    );
+
+    let (_, stderr, _) = run_with_stdin(&["-s", "A", "-"], input);
+    assert_eq!(stderr, "");
+}
+
+/// A heading in a quote starts after its `>`, so its section came out with
+/// every line quoted but the first.
+#[test]
+fn a_quoted_section_keeps_its_first_quote_mark() {
+    let (stdout, _, code) = run_with_stdin(&["-s", "Q", "-"], "> ## Q\n> text\n");
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "> ## Q\n> text\n");
+}
+
+/// The JSON output is the whole document: what comes before the first
+/// heading was not in it.
+#[test]
+fn json_output_has_the_text_before_the_first_heading() {
+    let (stdout, _, code) = run_with_stdin(&["-l", "-o", "json", "-"], "intro text\n\n# A\nbody\n");
+    assert_eq!(code, 0);
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(json["document"]["preamble"]["content"]["raw"], "intro text");
+    assert_eq!(json["document"]["sections"][0]["title"], "A");
+    assert!(
+        json["document"]["metadata"]["source"].is_null(),
+        "piped: no name"
+    );
+}
+
+/// `--query-output` with no query printed the document and exited 0.
+#[test]
+fn query_output_needs_a_query() {
+    let (_, stderr, code) = run_with_stdin(&["--query-output", "json", "-"], "# A\n");
+    assert_eq!(code, 2);
+    assert!(stderr.contains("--query"), "{stderr}");
+}
+
+/// A link with any scheme is external, not a file to look for.
+#[test]
+fn links_with_other_schemes_are_external() {
+    let input = "[x](HTTP://example.com) [y](ftp://h/f) [z](//cdn.example/a.md) [f](a.md)\n";
+    let (stdout, _, code) = run_with_stdin(&["-q", ".link[external] | count", "-"], input);
+    assert_eq!(code, 0);
+    assert_eq!(stdout.trim(), "3");
 }

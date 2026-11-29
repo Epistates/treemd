@@ -1,17 +1,52 @@
 //! Interactive mode: selecting, activating and copying elements.
 
 use super::*;
+use crate::tui::interactive::Pictures;
 
 impl App {
-    /// Index interactive elements, passing the mermaid placeholder-rows cache when available.
-    ///
-    /// Centralises the cfg-gated map extraction so callers don't repeat the pattern.
-    pub(crate) fn index_interactive_elements(&mut self, blocks: &[crate::parser::output::Block]) {
+    /// What of `blocks` is drawn as pictures here: the images that can be
+    /// read from this machine and have not failed to decode, and mermaid
+    /// diagrams, when the terminal is drawn pictures at all.
+    fn pictures_for(&self, blocks: &[crate::parser::output::Block]) -> Pictures {
+        let drawing = self.images_enabled && self.picker.is_some();
+        let images = crate::tui::interactive::image_sources(blocks)
+            .filter(|src| {
+                drawing
+                    && self.resolve_image_path(src).is_ok_and(|path| {
+                        path.is_file() && !self.image_failures.contains_key(&path)
+                    })
+            })
+            .map(str::to_string)
+            .collect();
         #[cfg(all(feature = "mermaid", unix))]
-        let rows = self.mermaid_placeholder_rows.clone();
+        return Pictures {
+            images,
+            diagrams: drawing,
+            diagram_rows: self.mermaid_placeholder_rows.clone(),
+            failed_diagrams: self.mermaid_render_errors.keys().copied().collect(),
+        };
         #[cfg(not(all(feature = "mermaid", unix)))]
-        let rows: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
-        self.interactive_state.index_elements(blocks, &rows);
+        Pictures {
+            images,
+            ..Pictures::default()
+        }
+    }
+
+    /// Index the interactive elements of `blocks`, the section on screen,
+    /// with the rows its pictures are given.
+    pub(crate) fn index_interactive_elements(&mut self, blocks: &[crate::parser::output::Block]) {
+        self.pictures = self.pictures_for(blocks);
+        self.pictures_stale = false;
+        self.interactive_state
+            .index_elements(blocks, &self.pictures);
+    }
+
+    /// Index the section again if what is drawn as pictures has changed
+    /// since it was laid out.
+    pub(crate) fn reindex_if_pictures_changed(&mut self) {
+        if std::mem::take(&mut self.pictures_stale) {
+            self.reindex_interactive_elements();
+        }
     }
 
     /// Select the first or the last interactive element, and show it.
@@ -55,14 +90,12 @@ impl App {
         let page = usize::from(self.content_viewport_height.saturating_sub(2).max(1));
         let new_scroll = self.content_scroll.saturating_add(page);
         self.content_scroll = new_scroll.min(self.max_content_scroll());
-        self.content_scroll_state = self.content_scroll_state.position(self.content_scroll);
     }
 
     /// Scroll page up in interactive mode (bypasses focus check)
     pub fn scroll_page_up_interactive(&mut self) {
         let page = usize::from(self.content_viewport_height.saturating_sub(2).max(1));
         self.content_scroll = self.content_scroll.saturating_sub(page);
-        self.content_scroll_state = self.content_scroll_state.position(self.content_scroll);
     }
 
     /// Auto-scroll to keep the selected interactive element in view.
@@ -82,7 +115,15 @@ impl App {
         if !std::mem::take(&mut self.pending_element_scroll) {
             return;
         }
-        let Some((start, end)) = self.current_element_rows() else {
+        // In a table it is the row the cursor is on that has to show. The
+        // table was scrolled to as a whole, which is its top, so the cursor
+        // walked off the bottom of the screen in any table taller than it.
+        let cursor_row = self
+            .interactive_state
+            .current_element()
+            .zip(self.interactive_state.selected_cell())
+            .and_then(|(element, (row, _))| self.content_view.table_row(element.id, row));
+        let Some((start, end)) = cursor_row.or_else(|| self.current_element_rows()) else {
             return;
         };
         let viewport = usize::from(self.content_viewport_height.max(1));

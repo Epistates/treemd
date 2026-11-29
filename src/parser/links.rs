@@ -67,6 +67,57 @@ impl LinkTarget {
     }
 }
 
+/// Whether `target` names something by a URL scheme (`https:`, `mailto:`,
+/// `ftp:`) or as a network path (`//host/file`), and so is not a path on
+/// this machine. A drive letter is not a scheme: `C:\notes.md` is a path.
+///
+/// Only `http://` and `https://`, in lower case, were taken for external.
+/// Everything else, `HTTP://example.com` and `mailto:` included, was a
+/// relative file, to be looked for on disk.
+pub fn is_external(target: &str) -> bool {
+    if target.starts_with("//") {
+        return true;
+    }
+    let Some((scheme, _)) = target.split_once(':') else {
+        return false;
+    };
+    scheme.len() > 1
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+impl LinkTarget {
+    /// The target a link's destination names, as the block parser hands it
+    /// over: a wikilink (which it rewrites to `wikilink:target`), an anchor
+    /// in this document, somewhere external, or a file, with or without an
+    /// anchor in it. `text` is the link's text, which a wikilink's alias is
+    /// when it differs from its target.
+    pub fn from_url(url: &str, text: &str) -> Self {
+        if let Some(target) = url.strip_prefix("wikilink:") {
+            LinkTarget::WikiLink {
+                target: target.to_string(),
+                alias: (text != target).then(|| text.to_string()),
+            }
+        } else if let Some(anchor) = url.strip_prefix('#') {
+            LinkTarget::Anchor(anchor.to_string())
+        } else if is_external(url) {
+            LinkTarget::External(url.to_string())
+        } else if let Some((path, anchor)) = url.split_once('#') {
+            LinkTarget::RelativeFile {
+                path: path.into(),
+                anchor: Some(anchor.to_string()),
+            }
+        } else {
+            LinkTarget::RelativeFile {
+                path: url.into(),
+                anchor: None,
+            }
+        }
+    }
+}
+
 impl Link {
     /// Create a new link.
     pub fn new(text: String, target: LinkTarget, offset: usize) -> Self {
@@ -132,6 +183,11 @@ pub fn extract_links(content: &str) -> Vec<Link> {
 
 /// Convert turbovault LinkType to treemd LinkTarget.
 fn convert_link_type(link_type: &LinkType, target: &str) -> LinkTarget {
+    // The parser takes only lower-case `http://` and `https://` for
+    // external, and anything else with a scheme for a file.
+    if matches!(link_type, LinkType::HeadingRef | LinkType::MarkdownLink) && is_external(target) {
+        return LinkTarget::External(target.to_string());
+    }
     match link_type {
         LinkType::Anchor => {
             // Pure anchor: #section
@@ -428,6 +484,82 @@ let x = "[[Fake Inside Code]]";
         assert!(
             matches!(&links[4].target, LinkTarget::WikiLink { target, .. } if target == "wikilink"),
             "Expected WikiLink"
+        );
+    }
+
+    /// Only lower-case `http://` and `https://` were external. Any other
+    /// scheme, and those two in capitals, was a file to look for on disk.
+    #[test]
+    fn a_link_with_a_scheme_is_external_whatever_the_scheme() {
+        for url in [
+            "HTTP://example.com",
+            "https://example.com/a.md#top",
+            "ftp://host/file",
+            "mailto:someone@example.com",
+            "tel:+15551234",
+            "//cdn.example/a.md",
+            "x-scheme+v1.0:thing",
+        ] {
+            assert!(is_external(url), "{url}");
+            assert_eq!(
+                LinkTarget::from_url(url, "text"),
+                LinkTarget::External(url.to_string())
+            );
+        }
+        for path in [
+            "docs/a.md",
+            "./notes.md#part",
+            "C:\\notes\\a.md",
+            "C:/notes/a.md",
+            "#anchor",
+            "a.md",
+            "1:2.md",
+        ] {
+            assert!(!is_external(path), "{path}");
+        }
+
+        let external = |md: &str| {
+            extract_links(md)
+                .iter()
+                .filter(|link| matches!(link.target, LinkTarget::External(_)))
+                .count()
+        };
+        assert_eq!(
+            external(
+                "[x](HTTP://example.com) [y](ftp://h/f) [z](//cdn.example/a.md) [m](mailto:a@b.c) [f](a.md)"
+            ),
+            4
+        );
+    }
+
+    /// The block parser hands a wikilink over as `wikilink:target`, which
+    /// is not a scheme to take for external.
+    #[test]
+    fn a_destination_is_read_as_what_it_names() {
+        assert_eq!(
+            LinkTarget::from_url("wikilink:Note", "Note"),
+            LinkTarget::WikiLink {
+                target: "Note".to_string(),
+                alias: None
+            }
+        );
+        assert_eq!(
+            LinkTarget::from_url("wikilink:Note", "the note"),
+            LinkTarget::WikiLink {
+                target: "Note".to_string(),
+                alias: Some("the note".to_string())
+            }
+        );
+        assert_eq!(
+            LinkTarget::from_url("#part", "x"),
+            LinkTarget::Anchor("part".to_string())
+        );
+        assert_eq!(
+            LinkTarget::from_url("a.md#part", "x"),
+            LinkTarget::RelativeFile {
+                path: "a.md".into(),
+                anchor: Some("part".to_string())
+            }
         );
     }
 }
