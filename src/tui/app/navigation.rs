@@ -333,11 +333,10 @@ impl App {
                     Err(std::io::Error::other("not a web link"))
                 };
 
-                // Also copy to clipboard as backup
-                let mut clipboard_success = false;
-                if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                    clipboard_success = clipboard.set_text(url.clone()).is_ok();
-                }
+                // Also copy to clipboard as backup, through the clipboard
+                // the session keeps: one made for the copy and dropped is
+                // gone from X11 before anything can paste from it.
+                let clipboard_success = self.copy_to_clipboard(&url).is_ok();
 
                 // Set status message
                 self.status_message = match (open_result, clipboard_success) {
@@ -425,7 +424,7 @@ impl App {
                 relative_path.to_path_buf(),
                 anchor.map(|s| s.to_string()),
             ));
-            self.mode = AppMode::ConfirmSaveBeforeNav;
+            self.ask(AppMode::ConfirmSaveBeforeNav);
             return Ok(()); // Not an error - we're asking user to confirm
         }
 
@@ -525,7 +524,7 @@ impl App {
                 "File '{}' does not exist. Create it?",
                 relative_path.display()
             ));
-            self.mode = AppMode::ConfirmFileCreate;
+            self.ask(AppMode::ConfirmFileCreate);
             return Ok(()); // Not an error - we're asking user to confirm
         }
 
@@ -639,7 +638,7 @@ impl App {
             "Wikilink '[[{}]]' not found. Create '{}'?",
             target, default_filename
         ));
-        self.mode = AppMode::ConfirmFileCreate;
+        self.ask(AppMode::ConfirmFileCreate);
         Ok(()) // Not an error - we're asking user to confirm
     }
 
@@ -687,6 +686,7 @@ impl App {
 
         self.disk_hash = content_hash(document.content.as_bytes());
         self.document = document;
+        self.document_revision += 1;
         self.filename = filename;
         self.current_file_path = path;
 
@@ -870,6 +870,13 @@ impl App {
                 .unwrap_or_else(|_| path.clone());
 
             self.load_file(&relative_path, None)?;
+            // With edits unsaved, opening it has just asked about them.
+            // Going on from here closed that question unanswered, and said
+            // the file was opened when it had not been.
+            if self.mode == AppMode::ConfirmSaveBeforeNav {
+                self.status_message = Some(format!("✓ Created {}", relative_path.display()));
+                return Ok(());
+            }
             self.status_message = Some(format!("✓ Created and opened {}", relative_path.display()));
             self.exit_link_follow_mode();
         }
@@ -880,7 +887,7 @@ impl App {
     pub fn cancel_file_create(&mut self) {
         self.pending_file_create = None;
         self.pending_file_create_message = None;
-        self.mode = AppMode::Normal;
+        self.leave_dialog();
         self.status_message = Some("File creation cancelled".to_string());
     }
 

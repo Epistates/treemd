@@ -445,6 +445,7 @@ impl App {
                 .zip(&self.document.headings)
                 .all(|(new, old)| new.level == old.level && new.text == old.text);
         self.document = document;
+        self.document_revision += 1;
         self.tree = self.document.build_tree();
         if !same_headings {
             let selected = self.outline_state.selected();
@@ -843,5 +844,43 @@ mod save_tests {
         app.update_content_metrics();
         draw(&mut app);
         assert_eq!(app.content_scroll, 40);
+    }
+
+    /// Every dialog closed to Normal mode. Cancelled over a table being
+    /// edited, that left the table's cursor set under a mode that could
+    /// not move it.
+    #[test]
+    fn a_cancelled_dialog_goes_back_to_the_mode_it_was_opened_over() {
+        let (_dir, _path, mut app) = file_app("# A\n\n| a | b |\n|---|---|\n| one | 2 |\n");
+        app.select_outline_index(0);
+        edit_first_body_cell(&mut app, "x");
+        // As Enter leaves it once the cell is saved.
+        app.mode = AppMode::Interactive;
+        assert!(app.interactive_state.is_in_table_mode());
+
+        app.execute_action(crate::keybindings::Action::Quit);
+        assert_eq!(app.mode, AppMode::ConfirmSaveBeforeQuit);
+        app.execute_action(crate::keybindings::Action::CancelAction);
+        assert_eq!(app.mode, AppMode::Interactive);
+        assert!(app.interactive_state.is_in_table_mode());
+    }
+
+    /// Creating a file a link named, with edits unsaved: opening it asks
+    /// about the edits. That question was closed unanswered, and the status
+    /// said the file was opened.
+    #[test]
+    fn creating_a_linked_file_still_asks_about_unsaved_edits() {
+        let (_dir, path, mut app) = file_app("# A\n\n| a | b |\n|---|---|\n| one | 2 |\n");
+        app.select_outline_index(0);
+        edit_first_body_cell(&mut app, "x");
+
+        let new = path.with_file_name("new.md");
+        app.pending_file_create = Some(new.clone());
+        app.ask(AppMode::ConfirmFileCreate);
+        app.confirm_file_create().unwrap();
+        assert!(new.is_file());
+        assert_eq!(app.mode, AppMode::ConfirmSaveBeforeNav);
+        assert!(app.pending_navigation.is_some());
+        assert_eq!(app.current_file_path, path, "not opened yet");
     }
 }

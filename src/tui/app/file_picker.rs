@@ -199,7 +199,7 @@ impl App {
             self.file_picker.query.clear();
             self.file_picker.active = false;
             self.pending_navigation = Some(PendingNavigation::OpenPicked(file_path));
-            self.mode = AppMode::ConfirmSaveBeforeNav;
+            self.ask(AppMode::ConfirmSaveBeforeNav);
             return Ok(());
         }
 

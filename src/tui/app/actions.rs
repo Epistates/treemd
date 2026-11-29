@@ -92,7 +92,7 @@ impl App {
                     self.clear_outline_search();
                 } else if self.has_unsaved_changes() {
                     // Prompt to save before quitting
-                    self.mode = AppMode::ConfirmSaveBeforeQuit;
+                    self.ask(AppMode::ConfirmSaveBeforeQuit);
                 } else {
                     return ActionResult::Quit;
                 }
@@ -362,7 +362,7 @@ impl App {
                 // Check for unsaved changes
                 if self.has_unsaved_changes() {
                     self.pending_navigation = Some(PendingNavigation::Back);
-                    self.mode = AppMode::ConfirmSaveBeforeNav;
+                    self.ask(AppMode::ConfirmSaveBeforeNav);
                 } else {
                     self.go_in_history(false);
                 }
@@ -376,7 +376,7 @@ impl App {
                 // Check for unsaved changes
                 if self.has_unsaved_changes() {
                     self.pending_navigation = Some(PendingNavigation::Forward);
-                    self.mode = AppMode::ConfirmSaveBeforeNav;
+                    self.ask(AppMode::ConfirmSaveBeforeNav);
                 } else {
                     self.go_in_history(true);
                 }
@@ -626,7 +626,7 @@ impl App {
                 // Save pending changes and quit
                 if let Err(e) = self.save_pending_edits_to_file() {
                     self.status_message = Some(format!("✗ Save failed: {}", e));
-                    self.mode = AppMode::Normal;
+                    self.leave_dialog();
                 } else {
                     return Some(ActionResult::Quit);
                 }
@@ -635,7 +635,7 @@ impl App {
                 // Save pending changes and then navigate
                 if let Err(e) = self.save_pending_edits_to_file() {
                     self.status_message = Some(format!("✗ Save failed: {}", e));
-                    self.mode = AppMode::Normal;
+                    self.leave_dialog();
                     self.pending_navigation = None;
                 } else {
                     // Execute the pending navigation
@@ -669,18 +669,35 @@ impl App {
             AppMode::ConfirmFileCreate => self.cancel_file_create(),
             AppMode::ConfirmSaveWidth => self.cancel_save_width_confirmation(),
             AppMode::ConfirmSaveBeforeQuit => {
-                // Cancel quit - go back to normal mode
-                self.mode = AppMode::Normal;
+                self.leave_dialog();
                 self.status_message = Some("Quit cancelled".to_string());
             }
             AppMode::ConfirmSaveBeforeNav => {
-                // Cancel navigation - go back to normal mode
-                self.mode = AppMode::Normal;
+                self.leave_dialog();
                 self.pending_navigation = None;
                 self.status_message = Some("Navigation cancelled".to_string());
             }
             _ => self.exit_current_mode(),
         }
+    }
+
+    /// Open a dialog over the current mode.
+    pub(super) fn ask(&mut self, dialog: AppMode) {
+        self.mode_before_dialog = self.mode;
+        self.mode = dialog;
+    }
+
+    /// Close a dialog without doing what it asked about, and go back to
+    /// the mode it was opened over.
+    ///
+    /// Every dialog closed to Normal mode. Opened over a table being
+    /// edited, that left the table's cursor set under a mode that could not
+    /// move it, and over the link picker it threw the picker away.
+    pub(super) fn leave_dialog(&mut self) {
+        self.mode = match self.mode_before_dialog {
+            mode @ (AppMode::Interactive | AppMode::LinkFollow | AppMode::FilePicker) => mode,
+            _ => AppMode::Normal,
+        };
     }
 
     /// Handle discard and quit action (quit without saving)

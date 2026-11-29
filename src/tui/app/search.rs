@@ -100,8 +100,10 @@ impl App {
             self.search_query.clear();
             self.filter_outline(); // Reset outline filter
 
-            // Enter doc search with the same query
+            // Enter doc search with the same query. It was reached from the
+            // outline's filter, whatever an earlier search was reached from.
             self.mode = AppMode::DocSearch;
+            self.doc_search.from_interactive = false;
             self.doc_search.active = was_active; // Preserve active state
             self.doc_search.query = query;
             self.doc_search.matches.clear();
@@ -109,9 +111,15 @@ impl App {
             self.update_doc_search_matches();
         } else if self.mode == AppMode::DocSearch {
             if self.doc_search.active {
-                // Still typing -> switch to outline search
+                // Still typing -> switch to outline search. That leaves
+                // interactive mode for good: kept as where the search came
+                // from, a later search went back to it on Esc, with nothing
+                // selected.
                 let query = self.doc_search.query.clone();
                 self.mode = AppMode::Normal;
+                if std::mem::take(&mut self.doc_search.from_interactive) {
+                    self.interactive_state.exit();
+                }
                 self.doc_search.active = false;
                 self.doc_search.query.clear();
                 self.doc_search.matches.clear();
@@ -493,5 +501,25 @@ mod tests {
         );
         assert_eq!(app.outline_search, OutlineSearch::Off);
         assert_eq!(outline(&app), ["Other"]);
+    }
+
+    /// A search opened from interactive mode goes back to it on Esc. That
+    /// was remembered after the search had moved on to the outline's
+    /// filter, so a later search, from reading mode, ended in interactive
+    /// mode with nothing selected.
+    #[test]
+    fn a_later_search_does_not_return_to_an_interactive_mode_long_left() {
+        let mut app = app();
+        app.execute_action(Action::EnterInteractiveMode);
+        app.execute_action(Action::EnterDocSearch);
+        app.execute_action(Action::ToggleSearchMode);
+        app.execute_action(Action::ExitMode);
+        assert_eq!(app.mode, AppMode::Normal);
+
+        app.execute_action(Action::EnterSearchMode);
+        app.execute_action(Action::ToggleSearchMode);
+        assert_eq!(app.mode, AppMode::DocSearch);
+        app.execute_action(Action::ExitMode);
+        assert_eq!(app.mode, AppMode::Normal);
     }
 }

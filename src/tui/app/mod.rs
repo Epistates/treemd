@@ -193,6 +193,9 @@ pub enum TextInputEdit {
 
 pub struct App {
     pub document: Document,
+    /// Counts each replacement of `document`, so what was built from its
+    /// text knows when to be built again without comparing the text.
+    pub(crate) document_revision: u64,
     pub filename: String,
     pub tree: Vec<HeadingNode>,
     pub outline_state: ListState,
@@ -262,6 +265,8 @@ pub struct App {
 
     // Link following state
     pub mode: AppMode,
+    /// The mode a dialog was opened over, to go back to if it is cancelled.
+    mode_before_dialog: AppMode,
     /// Vim-style count prefix for motion commands (e.g., 5j moves down 5)
     pub count_prefix: Option<usize>,
     pub current_file_path: PathBuf, // Path to current file for resolving relative links
@@ -515,6 +520,7 @@ impl App {
 
         Self {
             document,
+            document_revision: 0,
             filename,
             tree,
             outline_state,
@@ -567,6 +573,7 @@ impl App {
 
             // Link following state
             mode: AppMode::Normal,
+            mode_before_dialog: AppMode::Normal,
             count_prefix: None,
             current_file_path: file_path,
             file_path_changed: false,
@@ -1113,12 +1120,25 @@ impl App {
     /// section while the renderer drew the filtered one, so with frontmatter
     /// hidden the pointer marked one link while Enter followed another.
     pub(crate) fn displayed_section_content(&mut self) -> std::sync::Arc<String> {
+        self.displayed_section().1
+    }
+
+    /// [`Self::displayed_section_content`], with a key that changes when
+    /// the text may have.
+    ///
+    /// The key is the document's revision and the section's place in it,
+    /// not the text. Keyed on the text, every frame copied the section out
+    /// of the document and hashed it, and the renderer hashed it again for
+    /// its own key: three passes over a whole large document for each row
+    /// scrolled.
+    pub(crate) fn displayed_section(&mut self) -> (u64, std::sync::Arc<String>) {
         use std::hash::{Hash, Hasher};
 
-        let raw = self.current_section_content();
+        let section = self.current_section_range();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         (
-            &raw,
+            self.document_revision,
+            &section,
             self.show_raw_source,
             self.frontmatter_filter_active(),
             self.latex_filter_active(),
@@ -1129,11 +1149,12 @@ impl App {
         if let Some((cached, text)) = &self.content_cache.displayed
             && *cached == key
         {
-            return std::sync::Arc::clone(text);
+            return (key, std::sync::Arc::clone(text));
         }
+        let raw = self.document.content[section].to_string();
         let text = std::sync::Arc::new(self.filter_for_display(raw));
         self.content_cache.displayed = Some((key, std::sync::Arc::clone(&text)));
-        text
+        (key, text)
     }
 
     /// [`Self::displayed_section_content`] without the cache, for callers

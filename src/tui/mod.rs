@@ -325,6 +325,15 @@ pub fn run(terminal: &mut DefaultTerminal, app: App) -> Result<()> {
         }
 
         if !event_ready {
+            // A message or a highlight that has run out goes with the next
+            // frame. Checked after the image work below, it never went
+            // while an image was decoding, and the loop, woken for it,
+            // polled every millisecond until the image was done.
+            if app.status_message_expires_in() == Some(Duration::ZERO)
+                || app.section_highlight_expires_in() == Some(Duration::ZERO)
+            {
+                needs_redraw = true;
+            }
             if app.has_pending_image_work() {
                 // The next loop drains completed work. If the worker is still
                 // busy, the short dynamic timeout remains in effect.
@@ -332,11 +341,6 @@ pub fn run(terminal: &mut DefaultTerminal, app: App) -> Result<()> {
             }
             // GIF animation needs redraw on timeout
             if app.is_image_modal_open() && app.image_modal_frame_count() > 1 {
-                needs_redraw = true;
-            }
-            if app.status_message_expires_in() == Some(Duration::ZERO)
-                || app.section_highlight_expires_in() == Some(Duration::ZERO)
-            {
                 needs_redraw = true;
             }
             continue;

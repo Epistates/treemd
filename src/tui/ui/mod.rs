@@ -89,6 +89,12 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let effective_show_outline = app.show_outline
         && !app.outline_popup
         && content_area.width >= MIN_OUTLINE_WIDTH + MIN_CONTENT_WIDTH;
+    // With no outline on screen the keys go to what is. In a terminal too
+    // narrow for it they still moved through the outline, unseen, and the
+    // section changed where the text should have scrolled.
+    if !effective_show_outline && !app.is_outline_popup_open() {
+        app.focus = Focus::Content;
+    }
 
     let content_chunks = if effective_show_outline {
         let content_width = 100 - app.outline_width;
@@ -595,7 +601,7 @@ fn content_view(app: &mut App, theme: &Theme, width: u16) -> std::sync::Arc<Cont
     use crate::tui::app::AppMode;
     use std::sync::Arc;
 
-    let displayed = app.displayed_section_content();
+    let (displayed_key, displayed) = app.displayed_section();
 
     let selected_element_id = if app.mode == AppMode::Interactive {
         app.interactive_state.current_element().map(|elem| elem.id)
@@ -610,7 +616,7 @@ fn content_view(app: &mut App, theme: &Theme, width: u16) -> std::sync::Arc<Cont
     mermaid_key.sort_unstable();
 
     let render_key = key_of((
-        displayed.as_str(),
+        displayed_key,
         width,
         format!("{theme:?}"),
         app.show_raw_source,
@@ -4148,6 +4154,20 @@ mod screen_tests {
                 .any(|row| row.contains('▶') && row.contains("last one")),
             "{screen:#?}"
         );
+    }
+
+    /// In a terminal too narrow for the outline, the keys still moved
+    /// through it, unseen, changing section where the text should scroll.
+    #[test]
+    fn a_terminal_too_narrow_for_the_outline_gives_the_keys_to_the_text() {
+        let body: String = (0..40).map(|i| format!("line {i}\n\n")).collect();
+        let mut app = app_with(&format!("# A\n\n{body}# B\n"));
+        assert_eq!(app.focus, Focus::Outline);
+        draw(&mut app, 50, 20);
+        assert_eq!(app.focus, Focus::Content);
+        let _ = app.execute_action(Action::Next);
+        assert_eq!(app.selected_heading_text(), Some("A"));
+        assert_eq!(app.content_scroll, 1);
     }
 
     /// Help scrolled by unwrapped lines and paged by the content pane's
