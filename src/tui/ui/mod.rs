@@ -4247,6 +4247,25 @@ mod screen_tests {
         assert_eq!(app.content_scroll, 1);
     }
 
+    /// A cell longer than the editor's box was shown from its start, so
+    /// what was typed at its end was off the edge of the box.
+    #[test]
+    fn a_long_cell_is_edited_where_its_end_is() {
+        let mut app = app_with("# T\n\n| a |\n|---|\n| x |\n");
+        app.mode = AppMode::CellEdit;
+        app.cell_edit_value = format!("{} the end", "start of a long cell ".repeat(6));
+        let screen = draw(&mut app, 80, 24);
+        let row = screen
+            .iter()
+            .find(|row| row.contains("the end"))
+            .unwrap_or_else(|| panic!("the end of the cell is not shown:\n{}", screen.join("\n")));
+        assert!(row.contains('…'), "{row}");
+
+        assert_eq!(util::tail_with_ellipsis("short", 10), "short");
+        assert_eq!(util::tail_with_ellipsis("0123456789", 5), "…6789");
+        assert_eq!(util::tail_with_ellipsis("日本語日本語", 5), "…本語");
+    }
+
     /// In a table taller than the screen the cursor walked off the bottom:
     /// the view followed the table as a whole, which is its top.
     #[test]

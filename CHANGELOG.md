@@ -89,6 +89,7 @@ The mouse now reaches everything the keys do, the query language gains what its 
 - **A status message that has run out goes while an image is decoding.** It stayed, and the loop polled every millisecond until the image was done
 - **A followed web link stays on the clipboard on X11.** It was copied through a clipboard made for the copy and dropped at once
 - **The hint after resizing the outline names the right command.** It said `:w`, which saves edits to the file; the width is saved by `:sw`. The hint before opening the editor named `u` for undo, which is `:u`
+- **A long cell is edited where its end is.** The cell editor, and the search boxes of the pickers, showed a text longer than the box from its start, so what was typed went off its edge
 - **The cell editor's title counts columns from 1**, as the status bar does. It read `column 1` for the second column
 - **The README's own `-s` example works**, and `[editor]`'s `editor_kind` and `args` are in it
 

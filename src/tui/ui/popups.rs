@@ -107,6 +107,12 @@ fn popup_input(
     } else {
         Style::default().fg(theme.modal_description())
     };
+    // The end of the text is what is shown when it does not all fit, with a
+    // column left for the cursor: that is where typing goes. Its start was
+    // shown, so a long table cell was edited off the edge of its box.
+    let room = usize::from(area.width).saturating_sub(prompt.width() + 1);
+    let text = super::util::tail_with_ellipsis(text, room);
+    let text = text.as_str();
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(

@@ -42,6 +42,27 @@ fn terminal_char_width(c: char) -> usize {
     }
 }
 
+/// The end of `text` that fits in `max_width` terminal columns, behind a
+/// `…` when its start had to go. For a field being typed in, where the end
+/// is where the cursor is.
+pub fn tail_with_ellipsis(text: &str, max_width: usize) -> String {
+    if terminal_width(text) <= max_width {
+        return text.to_string();
+    }
+    let room = max_width.saturating_sub(1);
+    let mut width = 0;
+    let mut start = text.len();
+    for (at, c) in text.char_indices().rev() {
+        let c_width = terminal_char_width(c);
+        if width + c_width > room {
+            break;
+        }
+        width += c_width;
+        start = at;
+    }
+    format!("…{}", &text[start..])
+}
+
 /// Truncate text to at most `max_width` terminal columns, appending `…` when
 /// truncation occurs. Width-aware (CJK, emoji) and never slices inside a
 /// multi-byte character.
