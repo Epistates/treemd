@@ -172,10 +172,9 @@ impl App {
         items
     }
 
-    /// Select an outline item by index, updating both selection and scroll state.
+    /// Select an outline item by index.
     pub(super) fn select_outline_index(&mut self, idx: usize) {
         self.outline_state.select(Some(idx));
-        self.outline_scroll_state = self.outline_scroll_state.position(idx);
     }
 
     /// Select a heading by its text. Returns true if found and selected.
@@ -239,7 +238,6 @@ impl App {
             self.select_outline_index(0);
         } else {
             self.content_scroll = 0;
-            self.content_scroll_state = self.content_scroll_state.position(0);
         }
     }
 
@@ -256,7 +254,6 @@ impl App {
             // Scroll to show the last line at the bottom of the viewport
             let max_scroll = self.max_content_scroll();
             self.content_scroll = max_scroll;
-            self.content_scroll_state = self.content_scroll_state.position(max_scroll);
         }
     }
 
@@ -315,8 +312,6 @@ impl App {
             if !restored {
                 let safe_idx = i.min(self.outline_items.len().saturating_sub(1));
                 self.outline_state.select(Some(safe_idx));
-                self.outline_scroll_state =
-                    ScrollbarState::new(self.outline_items.len()).position(safe_idx);
             }
         }
     }
@@ -344,8 +339,6 @@ impl App {
                 // If heading not found (shouldn't happen), clamp to valid index
                 let safe_idx = i.min(self.outline_items.len().saturating_sub(1));
                 self.outline_state.select(Some(safe_idx));
-                self.outline_scroll_state =
-                    ScrollbarState::new(self.outline_items.len()).position(safe_idx);
             }
         }
     }
@@ -373,8 +366,6 @@ impl App {
                 if !restored {
                     let safe_idx = i.min(self.outline_items.len().saturating_sub(1));
                     self.outline_state.select(Some(safe_idx));
-                    self.outline_scroll_state =
-                        ScrollbarState::new(self.outline_items.len()).position(safe_idx);
                 }
             } else {
                 // If no children, find parent and collapse it
@@ -405,8 +396,6 @@ impl App {
                         || self.select_by_text(&parent);
                     if !restored && !self.outline_items.is_empty() {
                         self.outline_state.select(Some(0));
-                        self.outline_scroll_state =
-                            ScrollbarState::new(self.outline_items.len()).position(0);
                     }
                 }
                 // No parent found, do nothing
@@ -440,7 +429,6 @@ impl App {
             || selected_text.is_some_and(|t| self.select_by_text(&t));
         if !restored && !self.outline_items.is_empty() {
             self.outline_state.select(Some(0));
-            self.outline_scroll_state = ScrollbarState::new(self.outline_items.len()).position(0);
         }
 
         let count = self.collapsed_headings.len();
@@ -504,7 +492,6 @@ impl App {
             || selected_text.is_some_and(|t| self.select_by_text(&t));
         if !restored && !self.outline_items.is_empty() {
             self.outline_state.select(Some(0));
-            self.outline_scroll_state = ScrollbarState::new(self.outline_items.len()).position(0);
         }
 
         self.set_status_message(&format!("Collapsed {} h{} headings", count, level));
@@ -630,7 +617,6 @@ impl App {
             || selected_text.is_some_and(|t| self.select_by_text(&t));
         if !restored && !self.outline_items.is_empty() {
             self.outline_state.select(Some(0));
-            self.outline_scroll_state = ScrollbarState::new(self.outline_items.len()).position(0);
         }
 
         // Set status message

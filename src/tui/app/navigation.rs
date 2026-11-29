@@ -700,13 +700,11 @@ impl App {
             outline_state.select(Some(0));
         }
         self.outline_state = outline_state;
-        self.outline_scroll_state = ScrollbarState::new(self.outline_items.len());
 
         // Reset content scroll
         self.content_scroll = 0;
         let content_lines = self.document.content.lines().count();
         self.content_height = content_lines;
-        self.content_scroll_state = ScrollbarState::new(content_lines);
 
         // Clear previous selection tracking
         self.previous_selection = None;

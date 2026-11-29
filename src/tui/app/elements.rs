@@ -55,14 +55,12 @@ impl App {
         let page = usize::from(self.content_viewport_height.saturating_sub(2).max(1));
         let new_scroll = self.content_scroll.saturating_add(page);
         self.content_scroll = new_scroll.min(self.max_content_scroll());
-        self.content_scroll_state = self.content_scroll_state.position(self.content_scroll);
     }
 
     /// Scroll page up in interactive mode (bypasses focus check)
     pub fn scroll_page_up_interactive(&mut self) {
         let page = usize::from(self.content_viewport_height.saturating_sub(2).max(1));
         self.content_scroll = self.content_scroll.saturating_sub(page);
-        self.content_scroll_state = self.content_scroll_state.position(self.content_scroll);
     }
 
     /// Auto-scroll to keep the selected interactive element in view.

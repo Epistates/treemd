@@ -514,7 +514,6 @@ impl App {
         match pane {
             Focus::Content => {
                 self.content_scroll = along(self.max_content_scroll());
-                self.content_scroll_state = self.content_scroll_state.position(self.content_scroll);
             }
             Focus::Outline => {
                 if let Some(end) = self.outline_items.len().checked_sub(1) {

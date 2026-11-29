@@ -13,11 +13,11 @@
 //! drawn over text.
 
 use crate::tui::interactive::ElementId;
+use ratatui::buffer::CellWidth;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 /// A section as the renderer emits it.
 #[derive(Debug, Default, Clone)]
@@ -396,7 +396,17 @@ fn wrap_line(line: Line<'static>, width: u16, marks: &[Range<usize>]) -> Wrapped
                 offset += grapheme.len();
                 continue;
             }
-            let width = grapheme.width();
+            // As the buffer will count it when the row is drawn: nothing
+            // for a control character, which it drops, and a cell for each
+            // half-width katakana sound mark, which `unicode-width` counts
+            // as none. Measured otherwise, rows of half-width katakana
+            // were wrapped at twice the pane's width and lost their right
+            // half.
+            let width = if grapheme.contains(char::is_control) {
+                0
+            } else {
+                usize::from(grapheme.cell_width())
+            };
             cells.push(Cell {
                 text: grapheme,
                 width,
@@ -537,6 +547,15 @@ mod tests {
         let view = ContentView::new(vec![Line::from("日本語日本語")], 4);
         let rows: Vec<String> = view.rows.iter().map(text).collect();
         assert_eq!(rows, ["日本", "語日", "本語"]);
+    }
+
+    /// A half-width katakana sound mark takes a cell of its own on screen,
+    /// though `unicode-width` counts it as none.
+    #[test]
+    fn half_width_katakana_marks_are_counted_as_the_terminal_draws_them() {
+        let view = ContentView::new(vec![Line::from("ｶﾞｷﾞｸﾞｹﾞｺﾞ")], 6);
+        let rows: Vec<String> = view.rows.iter().map(text).collect();
+        assert_eq!(rows, ["ｶﾞｷﾞｸﾞ", "ｹﾞｺﾞ"]);
     }
 
     proptest::proptest! {

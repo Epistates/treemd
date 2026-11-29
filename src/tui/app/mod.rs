@@ -12,7 +12,7 @@ use crate::tui::theme::{Theme, ThemeName};
 use crossterm::event::{KeyCode, KeyModifiers};
 use indexmap::IndexMap;
 use ratatui::layout::Rect;
-use ratatui::widgets::{ListState, ScrollbarState};
+use ratatui::widgets::ListState;
 #[cfg(all(feature = "mermaid", unix))]
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -199,11 +199,9 @@ pub struct App {
     pub filename: String,
     pub tree: Vec<HeadingNode>,
     pub outline_state: ListState,
-    pub outline_scroll_state: ScrollbarState,
     pub focus: Focus,
     pub outline_items: Vec<OutlineItem>,
     pub content_scroll: usize,
-    pub content_scroll_state: ScrollbarState,
     pub content_height: usize,
     pub content_viewport_height: u16, // Actual viewport height for scroll calculations
     /// The popup in front of the current mode, if any.
@@ -524,7 +522,6 @@ impl App {
             filename,
             tree,
             outline_state,
-            outline_scroll_state: ScrollbarState::new(outline_items.len()),
             focus: if config.ui.outline_popup {
                 Focus::Content
             } else {
@@ -532,7 +529,6 @@ impl App {
             },
             outline_items,
             content_scroll: 0,
-            content_scroll_state: ScrollbarState::new(content_lines),
             content_height: content_lines,
             content_viewport_height: 20, // Default, will be updated by UI on first render
             overlay: None,
@@ -725,7 +721,6 @@ impl App {
         let new_scroll = self.content_scroll.saturating_add(1);
         if new_scroll <= max_scroll {
             self.content_scroll = new_scroll;
-            self.content_scroll_state = self.content_scroll_state.position(new_scroll);
         }
     }
 
@@ -733,7 +728,6 @@ impl App {
     fn scroll_content_up(&mut self) {
         let new_scroll = self.content_scroll.saturating_sub(1);
         self.content_scroll = new_scroll;
-        self.content_scroll_state = self.content_scroll_state.position(new_scroll);
     }
 
     /// Toggle between raw source view and rendered markdown view
@@ -982,12 +976,7 @@ impl App {
             let content_text = self.current_section_content();
             let content_lines = content_text.lines().count();
             self.content_height = content_lines;
-            self.content_scroll_state =
-                ScrollbarState::new(content_lines).position(self.content_scroll);
             self.metrics_dirty = false;
-        } else {
-            // Cheap path: just keep the scrollbar position in sync with scroll.
-            self.content_scroll_state = self.content_scroll_state.position(self.content_scroll);
         }
     }
 
@@ -1030,7 +1019,6 @@ impl App {
         if self.focus == Focus::Content {
             let new_scroll = self.content_scroll.saturating_add(page);
             self.content_scroll = new_scroll.min(self.max_content_scroll());
-            self.content_scroll_state = self.content_scroll_state.position(self.content_scroll);
         } else {
             self.page_outline(page as isize);
         }
@@ -1040,7 +1028,6 @@ impl App {
         let page = usize::from(self.content_viewport_height.saturating_sub(2).max(1));
         if self.focus == Focus::Content {
             self.content_scroll = self.content_scroll.saturating_sub(page);
-            self.content_scroll_state = self.content_scroll_state.position(self.content_scroll);
         } else {
             self.page_outline(-(page as isize));
         }

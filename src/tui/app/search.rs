@@ -183,8 +183,6 @@ impl App {
 
             if !restored {
                 self.outline_state.select(Some(0));
-                self.outline_scroll_state =
-                    ScrollbarState::new(self.outline_items.len()).position(0);
             }
         }
     }
@@ -269,7 +267,6 @@ impl App {
             let half_viewport = usize::from(self.content_viewport_height / 2);
             self.content_scroll = match_line.saturating_sub(half_viewport);
             self.content_scroll = self.content_scroll.min(self.max_content_scroll());
-            self.content_scroll_state = self.content_scroll_state.position(self.content_scroll);
 
             // Check if this match is inside a link
             self.detect_link_at_search_match(m.line, m.col_start, m.len);

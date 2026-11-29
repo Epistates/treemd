@@ -453,7 +453,6 @@ impl App {
             let last = self.outline_items.len().checked_sub(1);
             self.outline_state
                 .select(selected.zip(last).map(|(i, last)| i.min(last)));
-            self.outline_scroll_state = ScrollbarState::new(self.outline_items.len());
             self.previous_selection = None;
         }
         self.metrics_dirty = true;

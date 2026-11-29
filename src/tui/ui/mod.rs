@@ -1,11 +1,8 @@
-mod layout;
 mod popups;
 #[cfg(test)]
 mod screenshots;
 mod table;
 pub mod util;
-
-use layout::{DynamicLayout, Section};
 
 use crate::config::CodeFences;
 use crate::keybindings::{Action, KeybindingMode};
@@ -52,35 +49,32 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     // dark title bar. The terminal theme's colors are the terminal's.
     frame.render_widget(Block::new().style(app.theme.content_style()), area);
 
-    // Create dynamic main layout
-    // Show search bar if: outline search is active OR in document search mode (typing or viewing results)
+    // The rows of the screen, top to bottom. The search bar takes one only
+    // while a search is on: the outline's filter, or the document's (typing
+    // or reading its results).
     let show_search_bar = app.outline_search.is_on() || app.mode == AppMode::DocSearch;
-    let main_layout = DynamicLayout::vertical(area)
-        .section(Section::Title, Constraint::Length(1))
-        .section_if(show_search_bar, Section::Search, Constraint::Length(1))
-        .section(Section::Content, Constraint::Min(0))
-        .section(Section::Status, Constraint::Length(1))
-        .section(Section::Footer, Constraint::Length(1))
-        .build();
+    let [title, search, content_area, status, footer] = area.layout(&Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(u16::from(show_search_bar)),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ]));
 
     // What this frame draws that the mouse can act on, front-most last. A
     // popup covers everything but the footer, whose hints are its keys.
-    let footer = main_layout.require(Section::Footer);
     let mut targets = Targets::new(Rect {
         height: area.height.saturating_sub(footer.height),
         ..area
     });
 
     // Render title bar
-    render_title_bar(frame, app, main_layout.require(Section::Title));
+    render_title_bar(frame, app, title);
 
     // Render search bar if visible
-    if let Some(search_area) = main_layout.get(Section::Search) {
-        render_search_bar(frame, app, search_area);
+    if show_search_bar {
+        render_search_bar(frame, app, search);
     }
-
-    // Create horizontal layout for outline and content (conditional based on outline visibility)
-    let content_area = main_layout.require(Section::Content);
 
     // Update viewport height for scroll calculations (subtract 2 for block borders)
     app.set_viewport_height(content_area.height.saturating_sub(2));
@@ -96,21 +90,15 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         app.focus = Focus::Content;
     }
 
-    let content_chunks = if effective_show_outline {
-        let content_width = 100 - app.outline_width;
-        Layout::horizontal([
-            Constraint::Percentage(app.outline_width),
-            Constraint::Percentage(content_width),
-        ])
-        .split(content_area)
-    } else {
-        // Full-width content when outline is hidden
-        Layout::horizontal([Constraint::Percentage(100)]).split(content_area)
-    };
-
     // Render outline (left pane) only if effectively visible (user toggle AND enough width)
     if effective_show_outline {
-        let (outline, content) = (content_chunks[0], content_chunks[1]);
+        // The outline takes its share and the content the rest. As two
+        // shares, the second was 100 less the first, which a width past
+        // 100 in the config took below zero.
+        let [outline, content] = content_area.layout(&Layout::horizontal([
+            Constraint::Percentage(app.outline_width),
+            Constraint::Fill(1),
+        ]));
         targets.add(outline, Target::Pane(Focus::Outline));
         targets.add(content, Target::Pane(Focus::Content));
         render_outline(frame, app, outline, &mut targets);
@@ -127,8 +115,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         );
     } else {
         // Full-width content
-        targets.add(content_chunks[0], Target::Pane(Focus::Content));
-        render_content(frame, app, content_chunks[0], &mut targets);
+        targets.add(content_area, Target::Pane(Focus::Content));
+        render_content(frame, app, content_area, &mut targets);
     }
 
     if app.is_outline_popup_open() {
@@ -136,7 +124,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
 
     // Render status bar at bottom
-    render_status_bar(frame, app, main_layout.require(Section::Status));
+    render_status_bar(frame, app, status);
 
     // Render keybinding hints footer
     render_footer(frame, app, footer, &mut targets);
@@ -244,18 +232,25 @@ fn pane_block(theme: &Theme, title: String, focused: bool) -> Block<'static> {
         .title(title)
 }
 
-/// A pane's scrollbar on its right border: a thumb and no track or arrows,
-/// and nothing at all when everything fits.
+/// A pane's scrollbar on its right border: a thumb and no track or arrows.
+/// `positions` is how many places the thumb can be, and `position` the one
+/// it is at.
+///
+/// The state is made here, from what the frame is drawing. It was kept on
+/// the app, written in thirty places to follow the scroll, and read in two.
+///
+/// ratatui 0.31 moves the thumb by the content's length less the viewport's,
+/// where 0.30 moves it by the length given. When moving to it, the content
+/// pane should give its rows as the length and the pane's height through
+/// `viewport_content_length`, or its thumb will reach the end a screen early.
 fn render_pane_scrollbar(
     frame: &mut Frame,
     theme: &Theme,
     area: Rect,
-    state: &mut ScrollbarState,
-    overflows: bool,
+    positions: usize,
+    position: usize,
 ) {
-    if !overflows {
-        return;
-    }
+    let mut state = ScrollbarState::new(positions).position(position);
     let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
         .begin_symbol(None)
         .end_symbol(None)
@@ -268,7 +263,7 @@ fn render_pane_scrollbar(
             vertical: 1,
             horizontal: 0,
         }),
-        state,
+        &mut state,
     );
 }
 
@@ -447,13 +442,16 @@ fn render_outline(frame: &mut Frame, app: &mut App, area: Rect, targets: &mut Ta
     let overflows = app.outline_items.len() > usize::from(area.height.saturating_sub(2));
     let theme = theme.clone();
     frame.render_stateful_widget(list, area, &mut app.outline_state);
-    render_pane_scrollbar(
-        frame,
-        &theme,
-        area,
-        &mut app.outline_scroll_state,
-        overflows,
-    );
+    // The outline scrolls by its selection, which is where its thumb is.
+    if overflows {
+        render_pane_scrollbar(
+            frame,
+            &theme,
+            area,
+            app.outline_items.len(),
+            app.outline_state.selected().unwrap_or(0),
+        );
+    }
 
     // Each visible row, and on it the arrow that folds the heading. The
     // list has scrolled itself to keep the selection in view.
@@ -534,7 +532,6 @@ fn render_content(frame: &mut Frame, app: &mut App, area: Rect, targets: &mut Ta
     if app.content_scroll > max_scroll {
         app.content_scroll = max_scroll;
     }
-    app.content_scroll_state = ScrollbarState::new(max_scroll).position(app.content_scroll);
 
     // Only the visible rows are drawn. They are already wrapped to the pane,
     // so the paragraph does no wrapping of its own.
@@ -567,13 +564,9 @@ fn render_content(frame: &mut Frame, app: &mut App, area: Rect, targets: &mut Ta
     #[cfg(all(feature = "mermaid", unix))]
     render_mermaid_images(frame, app, text_area);
 
-    render_pane_scrollbar(
-        frame,
-        &theme,
-        area,
-        &mut app.content_scroll_state.clone(),
-        max_scroll > 0,
-    );
+    if max_scroll > 0 {
+        render_pane_scrollbar(frame, &theme, area, max_scroll, app.content_scroll);
+    }
 
     targets.add(text_area, Target::Text);
     if max_scroll > 0 {
