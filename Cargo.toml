@@ -52,9 +52,11 @@ turbovault-parser = "4.0.1"
 # do not carry. Same version line, so it is one copy in the build.
 pulldown-cmark = { version = "0.13", default-features = false }
 
-# Serialization for JSON output
+# Serialization for JSON output. `preserve_order` keeps an object's keys in
+# the order a query wrote them, `{b: 2, a: 1}` printing as written. It used
+# to arrive only by way of turbovault-parser, which may stop asking for it.
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["preserve_order"] }
 
 # Query language support
 indexmap = { version = "2.14", features = ["serde"] }

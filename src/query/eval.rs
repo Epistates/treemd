@@ -1738,14 +1738,29 @@ fn apply_binary(op: BinaryOp, left: &Value, right: &Value) -> Result<Value, Quer
 
 /// `==` as jq has it: values of different types are never equal, so
 /// `1 == "1"` and `null == ""` are false. Comparing text made them true.
-/// Arrays, objects and elements are equal when they hold the same values.
+/// Arrays are equal item by item, and objects key by key, whatever order
+/// the keys were written in. Objects used to be compared as JSON text, so
+/// `{a: 1, b: 2} == {b: 2, a: 1}` was false. Elements are equal when they
+/// are the same element.
 fn values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Null, Value::Null) => true,
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::Number(a), Value::Number(b)) => (a - b).abs() < f64::EPSILON,
         (Value::String(a), Value::String(b)) => a == b,
-        _ => a.identity_key() == b.identity_key(),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| values_equal(a, b))
+        }
+        _ => match (a.as_map(), b.as_map()) {
+            (Some(a), Some(b)) => {
+                a.len() == b.len()
+                    && a.iter().all(|(key, value)| {
+                        b.get(key).is_some_and(|other| values_equal(value, other))
+                    })
+            }
+            (None, None) => a.identity_key() == b.identity_key(),
+            _ => false,
+        },
     }
 }
 

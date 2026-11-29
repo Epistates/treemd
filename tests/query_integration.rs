@@ -524,6 +524,44 @@ fn equality_is_type_strict() {
     assert_eq!(run(md, ".h1[0].level == 1"), vec!["true"]);
 }
 
+/// Objects were compared as JSON text, in the order their keys were
+/// written, so `{a: 1, b: 2} == {b: 2, a: 1}` was false and `unique` kept
+/// both.
+#[test]
+fn objects_are_equal_whatever_order_their_keys_were_written_in() {
+    assert_eq!(run("", "{a: 1, b: 2} == {b: 2, a: 1}"), ["true"]);
+    assert_eq!(run("", "{a: 1, b: 2} != {b: 2, a: 1}"), ["false"]);
+    assert_eq!(run("", "{a: 1, b: 2} == {a: 1, b: 3}"), ["false"]);
+    assert_eq!(run("", "{a: 1} == {a: 1, b: null}"), ["false"]);
+    assert_eq!(run("", "{a: 1, b: null} == {a: 1}"), ["false"]);
+    // At any depth.
+    assert_eq!(
+        run(
+            "",
+            "{x: {a: 1, b: [1, {c: 2, d: 3}]}} == {x: {b: [1, {d: 3, c: 2}], a: 1}}"
+        ),
+        ["true"]
+    );
+    assert_eq!(run("", "[{a: 1, b: 2}] == [{b: 2, a: 1}]"), ["true"]);
+    // Front matter is an object like any other.
+    assert_eq!(
+        run(
+            GUIDE,
+            r#".fm == {title: "Demo", draft: false, tags: ["rust", "cli"]}"#
+        ),
+        ["true"]
+    );
+    // `unique` and array subtraction agree with `==`.
+    assert_eq!(
+        json("", "[{a: 1, b: 2}, {b: 2, a: 1}, {a: 1}] | unique"),
+        [r#"[{"a":1,"b":2},{"a":1}]"#]
+    );
+    assert_eq!(run("", "[{a: 1, b: 2}] - [{b: 2, a: 1}] | count"), ["0"]);
+    // Printing keeps the order the keys were written in.
+    assert_eq!(json("", "{b: 2, a: 1}"), [r#"{"b":2,"a":1}"#]);
+    assert_eq!(run("", "{b: 2, a: 1} | text"), [r#"{"b":2,"a":1}"#]);
+}
+
 /// An `if` with no `else` returned null when the condition failed. jq
 /// returns the input unchanged.
 #[test]
