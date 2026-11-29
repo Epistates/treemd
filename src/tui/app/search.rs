@@ -26,6 +26,10 @@ pub struct DocSearchState {
     /// If the current match falls inside a link, this is the index into
     /// `links_in_view`.
     pub selected_link_idx: Option<usize>,
+    /// The rendering of the section the matches were found in, by its key.
+    /// Another section, a reload or a new width makes other lines, and the
+    /// matches are found again in those.
+    pub(crate) rendered_key: Option<u64>,
 }
 
 impl App {
@@ -228,18 +232,8 @@ impl App {
         // plain-text conversion of the source instead numbered lines that
         // were never drawn, so `n` scrolled to the wrong place.
         let view = std::sync::Arc::clone(&self.content_view);
-        // Find all exact substring matches (case-insensitive), as offsets
-        // into the line itself, the same matcher the highlighter uses
-        for (line_num, line) in view.line_text.iter().enumerate() {
-            for (start, end) in crate::tui::ui::util::find_ignore_case(line, &self.doc_search.query)
-            {
-                self.doc_search.matches.push(SearchMatch {
-                    line: line_num,
-                    col_start: start,
-                    len: end - start,
-                });
-            }
-        }
+        self.find_doc_search_matches(view.line_text.iter().map(String::as_str));
+        self.doc_search.rendered_key = self.content_cache.rendered.as_ref().map(|(key, _)| *key);
 
         // Select first match if any exist
         self.doc_search.current_idx = if self.doc_search.matches.is_empty() {
@@ -253,6 +247,54 @@ impl App {
     }
 
     /// Scroll to the current search match and detect if it's inside a link
+    /// Every match of the query in `lines`, as offsets into each line: an
+    /// exact substring, in any case, the same matcher the highlighter uses.
+    fn find_doc_search_matches<'a>(&mut self, lines: impl Iterator<Item = &'a str>) {
+        self.doc_search.matches.clear();
+        for (line_num, line) in lines.enumerate() {
+            for (start, end) in crate::tui::ui::util::find_ignore_case(line, &self.doc_search.query)
+            {
+                self.doc_search.matches.push(SearchMatch {
+                    line: line_num,
+                    col_start: start,
+                    len: end - start,
+                });
+            }
+        }
+    }
+
+    /// Find the matches again in `lines`, the section as it is now drawn,
+    /// when they were found in another rendering of it: the selection moved
+    /// to another heading, the file was reloaded, the pane's width changed
+    /// how a table wraps. `key` is that rendering's.
+    ///
+    /// The matches were found once, as the query was typed. After any of
+    /// those, `n` went to where a match had been in the lines of before.
+    pub(crate) fn refresh_doc_search_matches(&mut self, lines: &[ratatui::text::Line], key: u64) {
+        if self.doc_search.rendered_key == Some(key) {
+            return;
+        }
+        self.doc_search.rendered_key = Some(key);
+        let text: Vec<String> = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect();
+        self.find_doc_search_matches(text.iter().map(String::as_str));
+        // The same match, as near as the new lines have one.
+        let last = self.doc_search.matches.len().checked_sub(1);
+        self.doc_search.current_idx = self
+            .doc_search
+            .current_idx
+            .or(Some(0))
+            .zip(last)
+            .map(|(current, last)| current.min(last));
+    }
+
     pub(super) fn scroll_to_doc_search_match(&mut self) {
         // Reset link selection
         self.doc_search.selected_link_idx = None;

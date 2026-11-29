@@ -71,11 +71,6 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     // Render title bar
     render_title_bar(frame, app, title);
 
-    // Render search bar if visible
-    if show_search_bar {
-        render_search_bar(frame, app, search);
-    }
-
     // Update viewport height for scroll calculations (subtract 2 for block borders)
     app.set_viewport_height(content_area.height.saturating_sub(2));
 
@@ -121,6 +116,12 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     if app.is_outline_popup_open() {
         render_outline_popup(frame, app, content_area, &mut targets);
+    }
+
+    // The search bar, once the content is laid out: its count is of the
+    // matches in what is now on screen.
+    if show_search_bar {
+        render_search_bar(frame, app, search);
     }
 
     // Render status bar at bottom
@@ -644,6 +645,9 @@ fn content_view(app: &mut App, theme: &Theme, width: u16) -> std::sync::Arc<Cont
     // Search highlighting only for document/content search mode; outline
     // search (s) only filters headings.
     let searching = app.mode == AppMode::DocSearch && !app.doc_search.query.is_empty();
+    if searching {
+        app.refresh_doc_search_matches(&rendered.lines, render_key);
+    }
     let view_key = key_of((
         render_key,
         searching.then_some((&app.doc_search.query, app.doc_search.current_idx)),
@@ -4201,6 +4205,32 @@ mod screen_tests {
         assert_eq!(row("inline"), row("after the badge") + 2);
         assert_eq!(row("```mermaid"), row("inline") + 2);
         assert_eq!(row("graph TD"), row("```mermaid") + 1);
+    }
+
+    /// The matches were found once, as the query was typed. After the
+    /// selection moved to another heading, `n` went to where a match had
+    /// been in the section before, and the count was that section's.
+    #[test]
+    fn a_search_follows_the_section_on_screen() {
+        let mut app =
+            app_with("# A\n\nneedle one\n\nneedle two\n\n# B\n\nplain\n\nplain\n\nneedle\n");
+        draw(&mut app, 80, 24);
+        let _ = app.execute_action(Action::EnterDocSearch);
+        app.doc_search.query = "needle".to_string();
+        app.update_doc_search_matches();
+        let _ = app.execute_action(Action::ConfirmAction);
+        assert_eq!(app.doc_search.matches.len(), 2);
+
+        // Another heading, as a click on the outline or the wheel over it
+        // selects one.
+        app.outline_step(true);
+        assert_eq!(app.selected_heading_text(), Some("B"));
+        let screen = draw(&mut app, 80, 24);
+        assert_eq!(app.doc_search.matches.len(), 1);
+        assert_eq!(app.doc_search.current_idx, Some(0));
+        assert!(screen.iter().any(|row| row.contains("1/1")), "{screen:#?}");
+        // The one match is on the fifth line of B's text, not where A's were.
+        assert_eq!(app.doc_search.matches[0].line, 4);
     }
 
     /// In a terminal too narrow for the outline, the keys still moved
