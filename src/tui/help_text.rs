@@ -21,6 +21,8 @@ pub enum HelpLine {
         actions: &'static [Action],
         desc: &'static str,
     },
+    /// Something done with the mouse, and what it does.
+    Gesture(&'static str, &'static str),
     Note(&'static str),
     Blank,
 }
@@ -86,6 +88,13 @@ impl HelpLine {
                     Span::raw(desc.to_string()),
                 ])
             }
+            HelpLine::Gesture(gesture, desc) => Line::from(vec![
+                Span::styled(
+                    format!("  {gesture:<KEY_COLUMN_WIDTH$}"),
+                    Style::default().fg(theme.modal_key_fg()),
+                ),
+                Span::raw(desc.to_string()),
+            ]),
             HelpLine::Note(text) => Line::from(vec![
                 Span::styled(
                     "Note: ".to_string(),
@@ -232,6 +241,14 @@ pub const HELP_LINES: &[HelpLine] = &[
     keybinding(Interactive, &[InteractiveActivate], "View full screen"),
     keybinding(ImageViewer, &[TogglePlayback], "Play or pause a GIF"),
     keybinding(ImageViewer, &[PreviousFrame, NextFrame], "Step frames"),
+    blank(),
+    section("Mouse"),
+    HelpLine::Gesture("Click", "Select, and again for what Enter does"),
+    HelpLine::Gesture("Ctrl+click", "Both at once"),
+    HelpLine::Gesture("Click ☐ ▶", "Tick a task, fold a heading or details"),
+    HelpLine::Gesture("Click a key", "In the footer or a dialog, press it"),
+    HelpLine::Gesture("Drag", "A scrollbar, or the border to resize"),
+    HelpLine::Gesture("Wheel", "Scroll what is under it"),
     blank(),
     section("View"),
     keybinding(Normal, &[ToggleThemePicker], "Choose a theme"),

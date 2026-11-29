@@ -209,8 +209,20 @@ instead of quitting.
 
 ### The mouse
 
-The wheel scrolls the pane under the pointer. Clicking a heading selects it, a
-second click folds or unfolds it, and clicking the content focuses it.
+Anything the keys act on can be clicked. A click selects it, and a second click
+is Enter: a heading folds, a link is followed, an image opens, a code block is
+copied, a table cell is edited, a row of a picker is opened. A stray click
+therefore changes nothing, which matters inside tmux, where the click that
+focuses a pane is passed on to it. `Ctrl`+click, or `Alt`+click, selects and
+opens at once.
+
+Controls act on the first click. A task's box ticks it. The arrow beside a
+heading, or a `<details>` summary, folds it. A key in the footer does what the
+key does, and an answer in a dialog gives it. A click beside a popup closes it.
+
+The wheel scrolls the pane under the pointer. Drag a scrollbar to scroll, and
+the border between the panes to resize them (`:sw` saves the width). Hold the
+pointer over a link and the status bar shows where it goes.
 
 Because treemd captures the mouse for this, your terminal's own click-and-drag
 selection needs a modifier: most terminals (iTerm2, kitty, GNOME Terminal,

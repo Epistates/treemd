@@ -5,7 +5,7 @@
 //! [`popup_list`]. Key hints are in the footer, which shows the ones for
 //! the popup that is open, so popups do not repeat them.
 
-use crate::tui::app::App;
+use crate::tui::app::{App, Target, Targets};
 use crate::tui::help_text;
 use crate::tui::theme::Theme;
 use ratatui::Frame;
@@ -167,9 +167,10 @@ fn popup_scrollbar(
 }
 
 /// Render the help popup with keyboard shortcuts
-pub fn render_help_popup(frame: &mut Frame, app: &mut App, area: Rect) {
+pub fn render_help_popup(frame: &mut Frame, app: &mut App, area: Rect, targets: &mut Targets) {
     // Min 40 cols for readability, min 10 rows for usable scroll area
     let popup_area = popup_area(area, 70, 80, 40, 10);
+    targets.popup(popup_area);
     let theme = app.theme.clone();
     let inner = popup_frame(frame, &theme, popup_area, popup_title(&theme, "Help", None));
 
@@ -179,7 +180,7 @@ pub fn render_help_popup(frame: &mut Frame, app: &mut App, area: Rect) {
     // ran past it, depending on the terminal and the keybindings.
     let help_lines = help_text::build_help_text(&app.keybindings, &theme);
     let visible = usize::from(inner.height);
-    let rows = crate::tui::content_view::ContentView::new(help_lines, inner.width, Vec::new()).rows;
+    let rows = crate::tui::content_view::ContentView::new(help_lines, inner.width).rows;
     let max_scroll = rows.len().saturating_sub(visible);
     app.help_max_scroll = u16::try_from(max_scroll).unwrap_or(u16::MAX);
     app.help_page = u16::try_from(visible.max(1)).unwrap_or(u16::MAX);
@@ -208,7 +209,7 @@ fn link_target(link: &crate::parser::Link) -> String {
 ///
 /// The section's links, each numbered for its jump key, with where it goes.
 /// A search filters them.
-pub fn render_link_picker(frame: &mut Frame, app: &App, area: Rect) {
+pub fn render_link_picker(frame: &mut Frame, app: &App, area: Rect, targets: &mut Targets) {
     let theme = &app.theme;
     let picker = &app.link_picker;
     let searching = picker.active || !picker.query.is_empty();
@@ -230,6 +231,7 @@ pub fn render_link_picker(frame: &mut Frame, app: &App, area: Rect) {
         .unwrap_or(20);
     let rows = picker.filtered_indices.len().max(1) + if searching { 2 } else { 0 };
     let popup_area = fitted_area(area, rows, widest, 80, (40, 5));
+    targets.popup(popup_area);
     let inner = popup_frame(
         frame,
         theme,
@@ -265,7 +267,9 @@ pub fn render_link_picker(frame: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
     let mut state = ListState::default().with_selected(picker.selected);
+    let count = items.len();
     frame.render_stateful_widget(popup_list(theme, items), list_area, &mut state);
+    targets.rows(list_area, state.offset(), count);
 }
 
 /// Render the theme picker popup
@@ -273,7 +277,7 @@ pub fn render_link_picker(frame: &mut Frame, app: &App, area: Rect) {
 /// Every theme, each with a strip of its own heading and accent colors, the
 /// saved one ticked. Moving the selection previews the theme on the whole
 /// screen; Enter keeps it and Esc goes back.
-pub fn render_theme_picker(frame: &mut Frame, app: &App, area: Rect) {
+pub fn render_theme_picker(frame: &mut Frame, app: &App, area: Rect, targets: &mut Targets) {
     use crate::tui::theme::ThemeName;
 
     let theme = &app.theme;
@@ -321,6 +325,7 @@ pub fn render_theme_picker(frame: &mut Frame, app: &App, area: Rect) {
         width,
         height,
     );
+    targets.popup(popup_area);
     let inner = popup_frame(frame, theme, popup_area, popup_title(theme, "Theme", None));
 
     // The list, then a blank row and the selected theme's description.
@@ -333,6 +338,7 @@ pub fn render_theme_picker(frame: &mut Frame, app: &App, area: Rect) {
 
     let mut state = ListState::default().with_selected(Some(app.theme_picker_selected));
     frame.render_stateful_widget(popup_list(theme, items), list_area, &mut state);
+    targets.rows(list_area, state.offset(), names.len());
 
     let about = if selected.is_light() {
         format!("{} · light", selected.description())
@@ -343,7 +349,7 @@ pub fn render_theme_picker(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 /// Render the cell edit overlay for table editing
-pub fn render_cell_edit_overlay(frame: &mut Frame, app: &App, area: Rect) {
+pub fn render_cell_edit_overlay(frame: &mut Frame, app: &App, area: Rect, targets: &mut Targets) {
     let theme = &app.theme;
     let width = (area.width / 2).max(24).min(area.width);
     let height = 3.min(area.height);
@@ -353,7 +359,14 @@ pub fn render_cell_edit_overlay(frame: &mut Frame, app: &App, area: Rect) {
         width,
         height,
     );
-    let detail = format!("row {}, column {}", app.cell_edit_row, app.cell_edit_col);
+    // What is typed is lost if the editor closes, so a click beside it
+    // does not close it.
+    targets.dialog(edit_area);
+    // As the status bar names the cell: the header, or a row from 1.
+    let detail = match app.cell_edit_row {
+        0 => format!("header {}", app.cell_edit_col + 1),
+        row => format!("row {row}, column {}", app.cell_edit_col + 1),
+    };
     let inner = popup_frame(
         frame,
         theme,
@@ -363,15 +376,33 @@ pub fn render_cell_edit_overlay(frame: &mut Frame, app: &App, area: Rect) {
     popup_input(frame, theme, inner, "", &app.cell_edit_value, true);
 }
 
-/// A confirmation: a title, what is being asked, and each answer's key.
+/// The key an answer's label names: `y`, or the first of `n/Esc`.
+fn answer_key(label: &str) -> Option<crossterm::event::KeyCode> {
+    use crossterm::event::KeyCode;
+    let first = label.split('/').next()?;
+    let mut chars = first.chars();
+    match (chars.next(), chars.next()) {
+        (Some(key), None) => Some(KeyCode::Char(key)),
+        _ if first.eq_ignore_ascii_case("esc") => Some(KeyCode::Esc),
+        _ if first.eq_ignore_ascii_case("enter") => Some(KeyCode::Enter),
+        _ => None,
+    }
+}
+
+/// A confirmation: a title, what is being asked, and each answer's key. An
+/// answer is given by its key, or by a click on its row.
 fn render_confirm(
     frame: &mut Frame,
     theme: &Theme,
+    targets: &mut Targets,
     title: &str,
     message: &[String],
     options: &[(&str, &str)],
 ) {
-    let height = (message.len() + options.len() + 4) as u16;
+    // The message, a blank row and the answers, inside a row of margin and
+    // the border. One row short of that, the last answer was never drawn:
+    // no dialog showed its Cancel.
+    let height = (message.len() + options.len() + 5) as u16;
     let width = message
         .iter()
         .map(|line| line.len())
@@ -390,6 +421,8 @@ fn render_confirm(
         width.min(screen.width),
         height.min(screen.height),
     );
+    // It has to be answered: a click beside it does nothing.
+    targets.dialog(area);
     let inner = popup_frame(frame, theme, area, popup_title(theme, title, None));
 
     let mut lines: Vec<Line> = message
@@ -416,13 +449,24 @@ fn render_confirm(
             ),
         ]));
     }
-    frame.render_widget(
-        Paragraph::new(lines).alignment(Alignment::Left),
-        inner.inner(ratatui::layout::Margin {
-            vertical: 1,
-            horizontal: 1,
-        }),
-    );
+    let text = inner.inner(ratatui::layout::Margin {
+        vertical: 1,
+        horizontal: 1,
+    });
+    // The answers follow the message and a blank row.
+    for (row, (key, _)) in (message.len() + 1..).zip(options) {
+        if let Some(key) = answer_key(key)
+            && let Ok(row) = u16::try_from(row)
+        {
+            let line = Rect {
+                y: text.y.saturating_add(row),
+                height: 1,
+                ..text
+            };
+            targets.add(line.intersection(text), Target::Key(key));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Left), text);
 }
 
 fn changes(count: usize) -> String {
@@ -433,10 +477,16 @@ fn changes(count: usize) -> String {
 }
 
 /// Render file creation confirmation dialog
-pub fn render_file_create_confirm(frame: &mut Frame, message: &str, theme: &Theme) {
+pub fn render_file_create_confirm(
+    frame: &mut Frame,
+    message: &str,
+    theme: &Theme,
+    targets: &mut Targets,
+) {
     render_confirm(
         frame,
         theme,
+        targets,
         "Create file?",
         &[message.to_string()],
         &[("y", "Create it"), ("n/Esc", "Cancel")],
@@ -444,10 +494,16 @@ pub fn render_file_create_confirm(frame: &mut Frame, message: &str, theme: &Them
 }
 
 /// Render the save width confirmation modal
-pub fn render_save_width_confirm(frame: &mut Frame, width: u16, theme: &Theme) {
+pub fn render_save_width_confirm(
+    frame: &mut Frame,
+    width: u16,
+    theme: &Theme,
+    targets: &mut Targets,
+) {
     render_confirm(
         frame,
         theme,
+        targets,
         "Save outline width",
         &[format!("Save width {width}% to the config file?")],
         &[("y", "Save"), ("n/Esc", "Cancel")],
@@ -455,10 +511,16 @@ pub fn render_save_width_confirm(frame: &mut Frame, width: u16, theme: &Theme) {
 }
 
 /// Render the save before quit confirmation modal
-pub fn render_save_before_quit_confirm(frame: &mut Frame, edit_count: usize, theme: &Theme) {
+pub fn render_save_before_quit_confirm(
+    frame: &mut Frame,
+    edit_count: usize,
+    theme: &Theme,
+    targets: &mut Targets,
+) {
     render_confirm(
         frame,
         theme,
+        targets,
         "Unsaved changes",
         &[changes(edit_count), "Save before quitting?".to_string()],
         &[
@@ -470,10 +532,16 @@ pub fn render_save_before_quit_confirm(frame: &mut Frame, edit_count: usize, the
 }
 
 /// Render the save before navigate confirmation modal
-pub fn render_save_before_nav_confirm(frame: &mut Frame, edit_count: usize, theme: &Theme) {
+pub fn render_save_before_nav_confirm(
+    frame: &mut Frame,
+    edit_count: usize,
+    theme: &Theme,
+    targets: &mut Targets,
+) {
     render_confirm(
         frame,
         theme,
+        targets,
         "Unsaved changes",
         &[
             changes(edit_count),
@@ -489,10 +557,12 @@ pub fn render_save_before_nav_confirm(frame: &mut Frame, edit_count: usize, them
 }
 
 /// Render the command palette with fuzzy search
-pub fn render_command_palette(frame: &mut Frame, app: &App, theme: &Theme) {
+pub fn render_command_palette(frame: &mut Frame, app: &App, targets: &mut Targets) {
     use crate::tui::app::PALETTE_COMMANDS;
 
+    let theme = &app.theme;
     let area = popup_area(frame.area(), 60, 50, 35, 10);
+    targets.popup(area);
     let palette = &app.command_palette;
     let inner = popup_frame(
         frame,
@@ -535,6 +605,7 @@ pub fn render_command_palette(frame: &mut Frame, app: &App, theme: &Theme) {
         .collect();
     let mut state = ListState::default().with_selected(Some(palette.selected));
     frame.render_stateful_widget(popup_list(theme, items), list_area, &mut state);
+    targets.rows(list_area, state.offset(), palette.filtered.len());
 
     if let Some(&index) = palette.filtered.get(palette.selected) {
         frame.render_widget(
@@ -548,7 +619,7 @@ pub fn render_command_palette(frame: &mut Frame, app: &App, theme: &Theme) {
 ///
 /// The directory's markdown files, then its subdirectories, each with a
 /// trailing `/`. A search filters both.
-pub fn render_file_picker(frame: &mut Frame, app: &App, area: Rect) {
+pub fn render_file_picker(frame: &mut Frame, app: &App, area: Rect, targets: &mut Targets) {
     let theme = &app.theme;
     let picker = &app.file_picker;
     let searching = picker.active || !picker.query.is_empty();
@@ -568,6 +639,7 @@ pub fn render_file_picker(frame: &mut Frame, app: &App, area: Rect) {
         .unwrap_or(20);
     let rows = app.file_picker_item_count().max(1) + if searching { 2 } else { 0 };
     let popup_area = fitted_area(area, rows, widest, 70, (40, 5));
+    targets.popup(popup_area);
     let inner = popup_frame(
         frame,
         theme,
@@ -616,6 +688,8 @@ pub fn render_file_picker(frame: &mut Frame, app: &App, area: Rect) {
         )))
     });
     let items: Vec<ListItem> = files.chain(dirs).collect();
+    let count = items.len();
     let mut state = ListState::default().with_selected(picker.selected);
     frame.render_stateful_widget(popup_list(theme, items), list_area, &mut state);
+    targets.rows(list_area, state.offset(), count);
 }

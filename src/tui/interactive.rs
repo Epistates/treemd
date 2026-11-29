@@ -932,73 +932,78 @@ impl InteractiveState {
     /// Get a short hint about the current element type for status bar
     pub fn get_status_hint(&self) -> String {
         if let Some(element) = self.current_element() {
-            // Check if nested inside a details block
-            let prefix = if let Some(parent) = self.find_parent_details(element) {
-                if let ElementType::Details { summary, .. } = &parent.element_type {
-                    // Strip HTML tags and truncate
-                    let clean_summary = summary
-                        .replace("<strong>", "")
-                        .replace("</strong>", "")
-                        .replace("<b>", "")
-                        .replace("</b>", "")
-                        .replace("<em>", "")
-                        .replace("</em>", "");
-                    let display = crate::tui::ui::util::truncate_with_ellipsis(&clean_summary, 15);
-                    format!("▸{} > ", display)
-                } else {
-                    String::new()
-                }
-            } else {
-                String::new()
-            };
-
-            let element_hint = match &element.element_type {
-                ElementType::Details { summary, .. } => {
-                    // Strip HTML tags and truncate for display
-                    let clean_summary = summary
-                        .replace("<strong>", "")
-                        .replace("</strong>", "")
-                        .replace("<b>", "")
-                        .replace("</b>", "")
-                        .replace("<em>", "")
-                        .replace("</em>", "");
-                    let display = crate::tui::ui::util::truncate_with_ellipsis(&clean_summary, 20);
-                    format!("▸ {}", display)
-                }
-                ElementType::Link { link, .. } => {
-                    let text = crate::tui::ui::util::truncate_with_ellipsis(&link.text, 20);
-                    format!("Link: {}", text)
-                }
-                ElementType::Checkbox {
-                    content, checked, ..
-                } => {
-                    let mark = if *checked { "☑" } else { "☐" };
-                    let text = crate::tui::ui::util::truncate_with_ellipsis(content, 15);
-                    format!("{} {}", mark, text)
-                }
-                ElementType::CodeBlock { language, .. } => {
-                    let lang = language.as_deref().unwrap_or("code");
-                    format!("Code: {}", lang)
-                }
-                ElementType::Table { rows, cols, .. } => match self.selected_cell() {
-                    Some((0, col)) => format!("Table {rows}×{cols}, header {}", col + 1),
-                    Some((row, col)) => {
-                        format!("Table {rows}×{cols}, row {row} column {}", col + 1)
-                    }
-                    None => format!("Table {rows}×{cols}"),
-                },
-                ElementType::Image { alt, .. } => {
-                    let text = crate::tui::ui::util::truncate_with_ellipsis(alt, 20);
-                    format!("Image: {}", text)
-                }
-            };
-
-            format!("{}{}", prefix, element_hint)
+            self.describe(element)
         } else if self.elements.is_empty() {
             "No elements".to_string()
         } else {
             "Select element".to_string()
         }
+    }
+
+    /// What `element` is, in a few words for the status bar: a link and
+    /// where it goes, a task and its state, a table and its selected cell.
+    pub fn describe(&self, element: &InteractiveElement) -> String {
+        use crate::tui::ui::util::truncate_with_ellipsis;
+
+        // Strip the inline HTML a summary may carry.
+        let plain = |summary: &str| {
+            summary
+                .replace("<strong>", "")
+                .replace("</strong>", "")
+                .replace("<b>", "")
+                .replace("</b>", "")
+                .replace("<em>", "")
+                .replace("</em>", "")
+        };
+
+        // Check if nested inside a details block
+        let prefix = match self
+            .find_parent_details(element)
+            .map(|parent| &parent.element_type)
+        {
+            Some(ElementType::Details { summary, .. }) => {
+                format!("▸{} > ", truncate_with_ellipsis(&plain(summary), 15))
+            }
+            _ => String::new(),
+        };
+
+        let hint = match &element.element_type {
+            ElementType::Details { summary, .. } => {
+                format!("▸ {}", truncate_with_ellipsis(&plain(summary), 20))
+            }
+            ElementType::Link { link, .. } => format!(
+                "Link: {} → {}",
+                truncate_with_ellipsis(&link.text, 20),
+                truncate_with_ellipsis(&link.target.as_str(), 48)
+            ),
+            ElementType::Checkbox {
+                content, checked, ..
+            } => {
+                let mark = if *checked { "☑" } else { "☐" };
+                format!("{} {}", mark, truncate_with_ellipsis(content, 15))
+            }
+            ElementType::CodeBlock { language, .. } => {
+                format!("Code: {}", language.as_deref().unwrap_or("code"))
+            }
+            ElementType::Table { rows, cols, .. } => {
+                let selected = self
+                    .current_element()
+                    .filter(|current| current.id == element.id)
+                    .and_then(|_| self.selected_cell());
+                match selected {
+                    Some((0, col)) => format!("Table {rows}×{cols}, header {}", col + 1),
+                    Some((row, col)) => {
+                        format!("Table {rows}×{cols}, row {row} column {}", col + 1)
+                    }
+                    None => format!("Table {rows}×{cols}"),
+                }
+            }
+            ElementType::Image { alt, .. } => {
+                format!("Image: {}", truncate_with_ellipsis(alt, 20))
+            }
+        };
+
+        format!("{prefix}{hint}")
     }
 
     /// Enter interactive mode (select first element)
@@ -1148,6 +1153,23 @@ impl InteractiveState {
                 selected_col,
             } => Some((*selected_row, *selected_col)),
             _ => None,
+        }
+    }
+
+    /// Put the table cursor on `cell`, as (row, column), row 0 being the
+    /// header.
+    pub fn select_cell(&mut self, (row, col): (usize, usize)) {
+        let Some(DetailMode::Table { element_idx }) = &self.detail_mode else {
+            return;
+        };
+        if let Some(element) = self.elements.get(*element_idx) {
+            self.element_states.insert(
+                element.id,
+                ElementState::Table {
+                    selected_row: row,
+                    selected_col: col,
+                },
+            );
         }
     }
 

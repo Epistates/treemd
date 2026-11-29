@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Everything the keys act on can be clicked.** A click selects what is under it, and a second click is Enter: a link is followed, an image opens, a code block is copied, a table cell is edited, a row of the link picker, the file picker, the command palette or the theme picker is opened. A click on a table cell selects that cell, where the keys have to walk to it. `Ctrl`+click, or `Alt`+click, selects and opens at once. Because the first click only selects, a stray one changes nothing, including the click that focuses a tmux pane, which tmux passes on
+- **Controls act on the first click.** A task's box ticks it, from reading mode and without leaving it. The arrow beside a heading folds it, and a `<details>` summary opens it. A key hint in the footer does what its key does, and an answer in a dialog gives it. A click beside a popup closes it; a dialog and the cell editor stay until they are answered
+- **Scrollbars and the border between the panes can be dragged.** The border resizes the outline to any width, for the session; `:sw` saves it
+- **The status bar shows where a link goes** while the pointer is over it, and for a selected link in interactive mode, which showed only its text
+
+### Changed
+
+- **The wheel scrolls the text in interactive mode.** It moved the selection from element to element, as the arrow keys do there, so there was no way to read on with the mouse
+
+### Fixed
+
+- **Dialogs show their last answer.** Every confirmation was one row too short, so the save and create dialogs never showed `Cancel`
+- **Moving the mouse no longer redraws the screen.** Every cell the pointer crossed drew a full frame
+- **The hint after resizing the outline names the right command.** It said `:w`, which saves edits to the file; the width is saved by `:sw`
+- **The cell editor's title counts columns from 1**, as the status bar does. It read `column 1` for the second column
+
 ## [0.11.0] - 2026-11-16
 
 Two opt-in additions and a Mermaid fix. `theme = "auto"` follows the terminal's light or dark background, and `ui.outline_popup = true` swaps the sidebar for a popup over the full-width document. Neither is on by default, so nothing changes until you turn it on. Mermaid diagrams now scroll with the text and stay visible in tmux.

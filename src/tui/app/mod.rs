@@ -25,6 +25,7 @@ mod editing;
 mod elements;
 mod file_picker;
 mod images;
+mod mouse;
 mod navigation;
 mod outline;
 mod outline_popup;
@@ -36,6 +37,7 @@ pub use file_picker::FilePickerState;
 pub use images::ImageModalState;
 pub(crate) use images::ItermAnimationSurface;
 use images::{ItermAnimationPlacement, ItermAnimationTarget};
+pub(crate) use mouse::{Target, Targets, handle_mouse};
 pub use navigation::{FileState, LinkPickerState};
 use navigation::{is_openable_url, link_root_for};
 pub use palette::{CommandPaletteState, PALETTE_COMMANDS};
@@ -82,7 +84,7 @@ pub enum ActionResult {
     Suspend,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Outline,
     Content,
@@ -122,13 +124,6 @@ impl OutlineSearch {
     pub fn is_on(self) -> bool {
         self != OutlineSearch::Off
     }
-}
-
-/// Where the last frame drew the two panes, for the mouse to find them.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PaneAreas {
-    pub outline: Option<Rect>,
-    pub content: Option<Rect>,
 }
 
 /// A popup shown in front of the current mode. It takes the keys until it
@@ -210,8 +205,14 @@ pub struct App {
     pub content_viewport_height: u16, // Actual viewport height for scroll calculations
     /// The popup in front of the current mode, if any.
     pub overlay: Option<Overlay>,
-    /// Where the panes were drawn, for mouse clicks and the wheel.
-    pub pane_areas: PaneAreas,
+    /// What the last frame drew that the mouse can act on.
+    pub(crate) targets: Targets,
+    /// What the held mouse button is dragging, and where that was drawn.
+    drag: Option<(Target, Rect)>,
+    /// The click that selected the element now selected, if a click did.
+    selecting: Option<mouse::Selecting>,
+    /// The element the pointer is over.
+    hover: Option<crate::tui::interactive::ElementId>,
     pub help_scroll: u16,
     /// The help popup's last scroll position and page height, in rows, as
     /// laid out by the frame that drew it.
@@ -526,7 +527,10 @@ impl App {
             content_height: content_lines,
             content_viewport_height: 20, // Default, will be updated by UI on first render
             overlay: None,
-            pane_areas: PaneAreas::default(),
+            targets: Targets::default(),
+            drag: None,
+            selecting: None,
+            hover: None,
             help_scroll: 0,
             help_max_scroll: u16::MAX,
             help_page: 1,

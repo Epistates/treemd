@@ -24,11 +24,10 @@ use crate::keybindings::{Action, KeybindingMode};
 use crate::tui::image_cache::IMAGE_WORK_POLL_INTERVAL;
 use color_eyre::Result;
 use crossterm::ExecutableCommand;
-use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::KeyCode;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use opensesame::{Editor, EditorConfig};
 use ratatui::DefaultTerminal;
-use ratatui::layout::Rect;
 use std::io::stdout;
 use std::path::Path;
 use std::time::Duration;
@@ -345,10 +344,30 @@ pub fn run(terminal: &mut DefaultTerminal, app: App) -> Result<()> {
             continue;
         }
 
-        // Any input event requires a redraw
-        needs_redraw = true;
-
         let event = tty::read_event()?;
+
+        // The mouse: a click, a drag or the wheel. Some amount to an action,
+        // which runs as a key's does. The pointer only moving is no reason
+        // to draw the screen again, which it used to do for every cell it
+        // crossed.
+        if let Some(mouse) = event.as_mouse_event() {
+            let prev_status = app.status_message.clone();
+            let prev_status_time = app.status_message_time;
+            let (action, changed) = app::handle_mouse(&mut app, mouse);
+            needs_redraw |= changed || action.is_some();
+            if let Some(action) = action
+                && run_action(terminal, &mut app, action)?
+            {
+                return Ok(());
+            }
+            if app.status_message != prev_status && app.status_message_time == prev_status_time {
+                app.status_message_time = None;
+            }
+            continue;
+        }
+
+        // Any other input event requires a redraw
+        needs_redraw = true;
 
         // Bracketed paste arrives as one event, preventing pasted text from
         // being interpreted as navigation commands.
@@ -357,13 +376,9 @@ pub fn run(terminal: &mut DefaultTerminal, app: App) -> Result<()> {
             continue;
         }
 
-        // Mouse handling — keep simple: scroll wheel scrolls content / outline.
-        if let Some(mouse) = event.as_mouse_event() {
-            handle_mouse(&mut app, mouse);
-            continue;
-        }
-
         if let Some(key) = event.as_key_press_event() {
+            // A key may move what is on screen out from under the pointer.
+            app.forget_hover();
             // A sticky message (error set without a timestamp) stays visible
             // until the user presses a key; dismiss it now. Track the message
             // state so anything set directly during this keypress is marked
@@ -403,79 +418,8 @@ pub fn run(terminal: &mut DefaultTerminal, app: App) -> Result<()> {
                 if !digit_handled {
                     // Try to get an action from the keybinding system
                     if let Some(action) = app.get_action_for_key(key.code, key.modifiers) {
-                        {
-                            // CommandPalette confirm routes through the palette
-                            // executor; everything else through the action dispatch.
-                            // Both produce an ActionResult handled uniformly below.
-                            let result = if action == Action::ConfirmAction
-                                && app.mode == app::AppMode::CommandPalette
-                            {
-                                app.execute_selected_command()
-                            } else {
-                                app.execute_action(action)
-                            };
-                            // A count applies to the action right after it.
-                            // Left over, `3`, Enter, `j` moved three rows.
-                            app.clear_count();
-                            match result {
-                                ActionResult::Quit => return Ok(()),
-                                ActionResult::RunEditor(path, line) => {
-                                    let editor_config = app.editor_config();
-                                    match run_editor(
-                                        terminal,
-                                        &path,
-                                        line,
-                                        &editor_config,
-                                        app.mouse_capture,
-                                    ) {
-                                        Ok(_) => {
-                                            // The user deliberately edited the file externally,
-                                            // so the on-disk version wins over any buffered edits.
-                                            let had_pending = app.has_unsaved_changes();
-                                            match app.reload_current_file() {
-                                                Err(e) => {
-                                                    app.status_message =
-                                                        Some(format!("✗ Failed to reload: {}", e));
-                                                }
-                                                Ok(reloaded) => {
-                                                    if reloaded && had_pending {
-                                                        app.discard_pending_edits();
-                                                        app.status_message = Some(
-                                                            "✓ File reloaded after editing (buffered edits discarded)"
-                                                                .to_string(),
-                                                        );
-                                                    } else if reloaded {
-                                                        app.status_message = Some(
-                                                            "✓ File reloaded after editing"
-                                                                .to_string(),
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                            app.update_content_metrics();
-                                        }
-                                        Err(e) => {
-                                            app.status_message =
-                                                Some(format!("✗ Editor failed: {}", e));
-                                        }
-                                    }
-                                }
-                                ActionResult::Redraw => {
-                                    repaint(terminal)?;
-                                }
-                                ActionResult::Suspend => {
-                                    #[cfg(unix)]
-                                    suspend_to_shell(terminal, app.mouse_capture)?;
-                                    #[cfg(not(unix))]
-                                    {
-                                        app.status_message = Some(
-                                            "Suspending is not supported on this platform"
-                                                .to_string(),
-                                        );
-                                    }
-                                }
-                                ActionResult::Continue => {}
-                            }
+                        if run_action(terminal, &mut app, action)? {
+                            return Ok(());
                         }
                     } else {
                         // No action found - clear count prefix (invalid key cancels count)
@@ -494,86 +438,67 @@ pub fn run(terminal: &mut DefaultTerminal, app: App) -> Result<()> {
     }
 }
 
-/// Handle a mouse event. Currently scroll-only — pointer-click routing into
-/// outline/content panes would require knowing the laid-out rects, which the
-/// renderer hasn't published yet.
-fn handle_mouse(app: &mut App, mouse: MouseEvent) {
-    use ratatui::layout::Position;
-
-    if app.is_image_modal_open() {
-        return;
-    }
-
-    // With the panes in front, the mouse works on the pane under it: the
-    // wheel scrolls the content or moves through the outline wherever the
-    // focus is, and a click selects a heading or focuses a pane. The wheel
-    // used to go to the focused pane, so over the text it stepped from
-    // heading to heading, and clicks did nothing.
-    let panes_in_front = matches!(
-        app.current_keybinding_mode(),
-        KeybindingMode::Normal | KeybindingMode::Search | KeybindingMode::DocSearch
-    );
-    if panes_in_front {
-        let at = Position::new(mouse.column, mouse.row);
-        let over = |area: Option<Rect>| area.is_some_and(|area| area.contains(at));
-        let (outline, content) = (app.pane_areas.outline, app.pane_areas.content);
-        match mouse.kind {
-            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if over(outline) => {
-                app.outline_step(mouse.kind == MouseEventKind::ScrollDown);
-                return;
-            }
-            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if over(content) => {
-                let action = if mouse.kind == MouseEventKind::ScrollDown {
-                    crate::keybindings::Action::ScrollDown
-                } else {
-                    crate::keybindings::Action::ScrollUp
-                };
-                // Three lines a notch, as most terminals scroll.
-                for _ in 0..3 {
-                    let _ = app.execute_action(action);
-                }
-                return;
-            }
-            MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(area) = outline.filter(|area| area.contains(at)) {
-                    // Inside the border.
-                    if mouse.row > area.y && mouse.row < area.bottom().saturating_sub(1) {
-                        app.click_outline_row(usize::from(mouse.row - area.y - 1));
-                    }
-                } else if over(content) {
-                    app.focus = app::Focus::Content;
-                }
-                return;
-            }
-            _ => {}
-        }
-    }
-
-    // Anything else in front, help, a picker or the palette, takes the
-    // wheel as its arrow keys, so keybindings stay authoritative and a
-    // popup scrolls itself.
-    // In search, Up and Down step through the matches, which is not what a
-    // wheel is for; it scrolls the text there.
-    if app.mode == app::AppMode::DocSearch {
-        let action = match mouse.kind {
-            MouseEventKind::ScrollDown => crate::keybindings::Action::ScrollDown,
-            MouseEventKind::ScrollUp => crate::keybindings::Action::ScrollUp,
-            _ => return,
-        };
-        let _ = app.execute_action(action);
-        return;
-    }
-    let key = match mouse.kind {
-        MouseEventKind::ScrollDown => KeyCode::Down,
-        MouseEventKind::ScrollUp => KeyCode::Up,
-        _ => return,
+/// Run `action` and do what it asks of the terminal: an editor, a redraw,
+/// a suspend. Returns whether it was to quit.
+fn run_action(terminal: &mut DefaultTerminal, app: &mut App, action: Action) -> Result<bool> {
+    // CommandPalette confirm routes through the palette executor; everything
+    // else through the action dispatch. Both produce an ActionResult.
+    let result = if action == Action::ConfirmAction && app.mode == app::AppMode::CommandPalette {
+        app.execute_selected_command()
+    } else {
+        app.execute_action(action)
     };
-    let action = app.get_action_for_key(key, crossterm::event::KeyModifiers::NONE);
-
-    if let Some(a) = action {
-        // Bypass quit/editor/redraw return paths — scroll never produces them.
-        let _ = app.execute_action(a);
+    // A count applies to the action right after it. Left over, `3`, Enter,
+    // `j` moved three rows.
+    app.clear_count();
+    match result {
+        ActionResult::Quit => return Ok(true),
+        ActionResult::RunEditor(path, line) => {
+            let editor_config = app.editor_config();
+            match run_editor(terminal, &path, line, &editor_config, app.mouse_capture) {
+                Ok(_) => {
+                    // The user deliberately edited the file externally, so
+                    // the on-disk version wins over any buffered edits.
+                    let had_pending = app.has_unsaved_changes();
+                    match app.reload_current_file() {
+                        Err(e) => {
+                            app.status_message = Some(format!("✗ Failed to reload: {}", e));
+                        }
+                        Ok(reloaded) => {
+                            if reloaded && had_pending {
+                                app.discard_pending_edits();
+                                app.status_message = Some(
+                                    "✓ File reloaded after editing (buffered edits discarded)"
+                                        .to_string(),
+                                );
+                            } else if reloaded {
+                                app.status_message =
+                                    Some("✓ File reloaded after editing".to_string());
+                            }
+                        }
+                    }
+                    app.update_content_metrics();
+                }
+                Err(e) => {
+                    app.status_message = Some(format!("✗ Editor failed: {}", e));
+                }
+            }
+        }
+        ActionResult::Redraw => {
+            repaint(terminal)?;
+        }
+        ActionResult::Suspend => {
+            #[cfg(unix)]
+            suspend_to_shell(terminal, app.mouse_capture)?;
+            #[cfg(not(unix))]
+            {
+                app.status_message =
+                    Some("Suspending is not supported on this platform".to_string());
+            }
+        }
+        ActionResult::Continue => {}
     }
+    Ok(false)
 }
 
 /// Handle text input for search/edit modes.
@@ -602,114 +527,4 @@ fn handle_text_input(
     };
 
     app.apply_text_input_edit(edit)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
-
-    fn wheel_down() -> MouseEvent {
-        MouseEvent {
-            kind: MouseEventKind::ScrollDown,
-            column: 0,
-            row: 0,
-            modifiers: KeyModifiers::NONE,
-        }
-    }
-
-    /// The wheel was mapped to Normal mode's Next whatever was open, so it
-    /// moved the content behind the help screen instead of scrolling help.
-    #[test]
-    fn the_wheel_scrolls_whatever_is_in_front() {
-        let md: String = (0..40).map(|i| format!("# H{i}\n\nbody\n\n")).collect();
-        let mut app = App::new(
-            crate::parser::parse_markdown(&md),
-            "t.md".into(),
-            std::path::PathBuf::from("<stdin>"),
-            crate::Config::default(),
-            ColorMode::Rgb,
-            false,
-        );
-
-        let selected = app.outline_state.selected();
-        app.toggle_help();
-        handle_mouse(&mut app, wheel_down());
-        assert_eq!(app.help_scroll, 1, "help scrolls");
-        assert_eq!(
-            app.outline_state.selected(),
-            selected,
-            "the outline stays put"
-        );
-
-        app.toggle_help();
-        handle_mouse(&mut app, wheel_down());
-        assert_ne!(
-            app.outline_state.selected(),
-            selected,
-            "without help it moves"
-        );
-    }
-
-    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
-        MouseEvent {
-            kind,
-            column,
-            row,
-            modifiers: KeyModifiers::NONE,
-        }
-    }
-
-    /// The wheel went to the focused pane wherever the pointer was, so over
-    /// the text it stepped through headings, and clicks did nothing. It now
-    /// works on the pane under the pointer, and a click selects or focuses.
-    #[test]
-    fn the_mouse_works_on_the_pane_under_it() {
-        let body: String = (0..80).map(|i| format!("line {i}\n\n")).collect();
-        let md = format!("# A\n\n{body}# B\n\n# C\n");
-        let mut app = App::new(
-            crate::parser::parse_markdown(&md),
-            "t.md".into(),
-            std::path::PathBuf::from("t.md"),
-            crate::Config::default(),
-            ColorMode::Rgb,
-            false,
-        );
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
-        terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
-        let outline = app.pane_areas.outline.unwrap();
-        let content = app.pane_areas.content.unwrap();
-        let selected = app.outline_state.selected();
-
-        // The wheel over the text scrolls it, and leaves the outline alone.
-        handle_mouse(
-            &mut app,
-            mouse(MouseEventKind::ScrollDown, content.x + 5, content.y + 5),
-        );
-        assert_eq!(app.content_scroll, 3);
-        assert_eq!(app.outline_state.selected(), selected);
-
-        // A click on a heading selects it; another on it folds it.
-        handle_mouse(
-            &mut app,
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                outline.x + 3,
-                outline.y + 3,
-            ),
-        );
-        assert_eq!(app.selected_heading_text(), Some("C"));
-
-        // A click on the text focuses it.
-        handle_mouse(
-            &mut app,
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                content.x + 5,
-                content.y + 5,
-            ),
-        );
-        assert_eq!(app.focus, app::Focus::Content);
-    }
 }

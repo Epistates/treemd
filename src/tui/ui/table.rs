@@ -4,6 +4,7 @@
 //! borders, selection highlighting, and cell navigation.
 
 use crate::parser::output::Alignment;
+use crate::tui::content_view::TableGrid;
 use crate::tui::theme::Theme;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -137,10 +138,37 @@ pub fn render_table(
     selected_cell: Option<(usize, usize)>,
     available_width: Option<u16>,
 ) -> Vec<Line<'static>> {
+    render_table_grid(
+        headers,
+        alignments,
+        rows,
+        theme,
+        is_selected,
+        in_table_mode,
+        selected_cell,
+        available_width,
+    )
+    .0
+}
+
+/// [`render_table`], also returning where each cell was drawn: the lines
+/// of each row, the header first, and the columns of each cell.
+#[allow(clippy::too_many_arguments)]
+pub fn render_table_grid(
+    headers: &[String],
+    alignments: &[Alignment],
+    rows: &[Vec<String>],
+    theme: &Theme,
+    is_selected: bool,
+    in_table_mode: bool,
+    selected_cell: Option<(usize, usize)>,
+    available_width: Option<u16>,
+) -> (Vec<Line<'static>>, TableGrid) {
     let mut lines = Vec::new();
+    let mut grid = TableGrid::default();
 
     if headers.is_empty() {
-        return lines;
+        return (lines, grid);
     }
 
     let col_count = headers.len();
@@ -157,11 +185,18 @@ pub fn render_table(
     }
 
     // Shrink to fit if the table is wider than the space it has.
+    let prefix_width = if in_table_mode || is_selected { 2 } else { 0 };
     if let Some(max_width) = available_width {
-        let prefix_width = if in_table_mode || is_selected { 2 } else { 0 };
         let border_width = col_count + 1; // │ between and around columns
         let budget = usize::from(max_width).saturating_sub(border_width + prefix_width);
         fit_columns_to_budget(&mut col_widths, budget);
+    }
+
+    // Each cell sits between two borders, the first after the prefix.
+    let mut column = prefix_width + 1;
+    for &width in &col_widths {
+        grid.cols.push(column..column + width);
+        column += width + 1;
     }
 
     // Top border (add selection indicator or spacing)
@@ -203,6 +238,8 @@ pub fn render_table(
             selected_cell,
         },
     );
+    grid.rows
+        .push(lines.len()..lines.len() + header_lines.len());
     lines.extend(header_lines);
 
     // Header separator
@@ -240,6 +277,7 @@ pub fn render_table(
                 selected_cell,
             },
         );
+        grid.rows.push(lines.len()..lines.len() + row_lines.len());
         lines.extend(row_lines);
     }
 
@@ -262,7 +300,7 @@ pub fn render_table(
     ));
     lines.push(Line::from(bottom_border_spans));
 
-    lines
+    (lines, grid)
 }
 
 /// Render a single table row with proper alignment and styling

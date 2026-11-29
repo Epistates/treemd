@@ -219,21 +219,6 @@ impl App {
         self.select_outline_index(i);
     }
 
-    /// A click on the outline's `row`-th visible row: select that heading,
-    /// or fold or unfold it when it is already selected.
-    pub(crate) fn click_outline_row(&mut self, row: usize) {
-        let index = self.outline_state.offset() + row;
-        if index >= self.outline_items.len() {
-            return;
-        }
-        self.focus = Focus::Outline;
-        if self.outline_state.selected() == Some(index) {
-            self.toggle_expand();
-        } else {
-            self.select_outline_index(index);
-        }
-    }
-
     pub fn first(&mut self) {
         if self.mode == AppMode::FilePicker {
             let total = self.file_picker_item_count();
@@ -693,7 +678,7 @@ impl App {
         // Decide whether to persist based on user's config type
         if self.config_has_custom_outline_width {
             // Power user: protect their custom config value, offer explicit save
-            self.set_status_message(&format!("Width: {}% | :w to save", self.outline_width));
+            self.set_status_message(&format!("Width: {}% | :sw to save", self.outline_width));
         } else {
             // New user or standard config: safe to persist for better UX
             let _ = self.config.set_outline_width(self.outline_width);

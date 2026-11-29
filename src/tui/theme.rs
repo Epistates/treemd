@@ -532,6 +532,13 @@ impl Theme {
         )
     }
 
+    /// A link's text.
+    pub fn link_style(&self) -> Style {
+        Style::default()
+            .fg(self.link_fg)
+            .add_modifier(Modifier::UNDERLINED)
+    }
+
     pub fn inline_code_style(&self) -> Style {
         Style::default()
             .fg(self.inline_code_fg)
