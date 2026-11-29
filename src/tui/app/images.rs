@@ -1029,6 +1029,108 @@ mod image_modal_tests {
         assert!(app.image_decoding.is_empty());
     }
 
+    /// An image is drawn in the rows left for it, under its paragraph's
+    /// text however many rows that takes, and one that turns out not to be
+    /// an image gives its rows back.
+    #[test]
+    fn an_image_is_drawn_under_its_text_and_a_bad_one_gives_its_rows_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        image::RgbaImage::from_pixel(40, 40, image::Rgba([200, 0, 0, 255]))
+            .save(root.join("ok.png"))
+            .unwrap();
+        std::fs::write(root.join("bad.png"), "not a png").unwrap();
+        let words = "word ".repeat(40);
+        let markdown =
+            format!("# A\n\n{words}the end ![ok](ok.png)\n\nbetween\n\n![bad](bad.png)\n\nlast\n");
+        let path = root.join("doc.md");
+        std::fs::write(&path, &markdown).unwrap();
+
+        let mut app = App::new(
+            crate::parser::parse_markdown(&markdown),
+            "doc.md".into(),
+            path,
+            Config::default(),
+            ColorMode::Rgb,
+            false,
+        );
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.image_worker = Some(ImageWorker::new());
+        app.images_enabled = true;
+        app.select_outline_index(0);
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 40)).unwrap();
+        fn draw(
+            terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+            app: &mut App,
+        ) -> Vec<String> {
+            terminal
+                .draw(|frame| crate::tui::ui::render(frame, app))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            (0..buffer.area.height)
+                .map(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect()
+                })
+                .collect()
+        }
+        draw(&mut terminal, &mut app);
+        settle_images(&mut app);
+        // Until the image worker has encoded the picture for its place.
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let screen = loop {
+            app.process_image_results();
+            let screen = draw(&mut terminal, &mut app);
+            if !app.has_pending_image_work() && !screen.join("").contains("image…") {
+                break screen;
+            }
+            assert!(Instant::now() < deadline, "the image was never drawn");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let row = |text: &str| {
+            screen
+                .iter()
+                .position(|row| row.contains(text))
+                .unwrap_or_else(|| panic!("{text:?} is not on screen:\n{}", screen.join("\n")))
+        };
+
+        // Every row of the paragraph is there to read, the last included.
+        let words_drawn: usize = screen.iter().map(|row| row.matches("word").count()).sum();
+        assert_eq!(words_drawn, 40, "{}", screen.join("\n"));
+        let end = row("the end");
+        // The picture is under it, in the rows it was given: cells in its
+        // own red, which nothing else on screen is.
+        let buffer = terminal.backend().buffer();
+        let is_red = |color: ratatui::style::Color| matches!(color, ratatui::style::Color::Rgb(r, g, b) if r > 150 && g < 50 && b < 50);
+        let red_rows: Vec<u16> = (0..buffer.area.height)
+            .filter(|&y| {
+                (0..buffer.area.width).any(|x| {
+                    let cell = &buffer[(x, y)];
+                    is_red(cell.fg) || is_red(cell.bg)
+                })
+            })
+            .collect();
+        assert!(!red_rows.is_empty(), "the picture is not drawn");
+        assert!(
+            red_rows
+                .iter()
+                .all(|&y| usize::from(y) > end && usize::from(y) < end + 14),
+            "{red_rows:?} with the text ending on row {end}"
+        );
+        assert_eq!(
+            row("between"),
+            end + 15,
+            "its thirteen rows and a blank one"
+        );
+        // The file that is no image has no rows: it is named, and the text
+        // after it follows at once.
+        assert!(app.image_failures.contains_key(&root.join("bad.png")));
+        assert_eq!(row("last"), row("bad") + 2);
+    }
+
     /// A three-frame GIF whose frames are red, green and blue.
     fn three_frame_gif() -> tempfile::NamedTempFile {
         use std::borrow::Cow;

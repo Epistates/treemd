@@ -233,6 +233,16 @@ impl ContentView {
         view
     }
 
+    /// The rows the renderer gave the element `id`, when it gave it whole
+    /// lines: a picture's, a code block's, a table's.
+    pub fn rows_of(&self, id: ElementId) -> Option<(usize, usize)> {
+        let region = self.blocks.iter().find(|region| region.id == id)?;
+        Some((
+            self.row_of_line(region.lines.start),
+            self.row_of_line(region.lines.end),
+        ))
+    }
+
     /// The rows that row `row` of the table `id` is drawn on, the header
     /// being row 0, as `(first, past the last)`.
     pub fn table_row(&self, id: ElementId, row: usize) -> Option<(usize, usize)> {

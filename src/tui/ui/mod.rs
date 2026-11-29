@@ -713,11 +713,20 @@ fn render_inline_images(frame: &mut Frame, app: &mut App, area: Rect) {
         .elements
         .iter()
         .filter_map(|element| match &element.element_type {
-            // Where the element was drawn, in screen rows, which is not where
-            // it was counted once anything above it wraps.
-            ElementType::Image { src, .. } => app
-                .element_rows(element)
-                .map(|rows| (element.id, rows, src.clone())),
+            // The rows the renderer left for it. An image in a paragraph or
+            // a list item is drawn from the row above them, which is where
+            // its frame goes when it is selected: the last row of its text.
+            // It was placed from the first row of its text, so under a
+            // paragraph that wrapped it covered every row but the first.
+            ElementType::Image { src, .. } => {
+                let (start, end) = app.content_view.rows_of(element.id)?;
+                let start = if element.id.sub_idx.is_some() {
+                    start.saturating_sub(1)
+                } else {
+                    start
+                };
+                Some((element.id, (start, end), src.clone()))
+            }
             _ => None,
         })
         .collect();
