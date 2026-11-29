@@ -167,20 +167,51 @@ impl Engine {
     /// heading).
     fn eval_stages(&mut self, stages: &[Expr], input: Value) -> Result<Vec<Value>, QueryError> {
         let saved = self.context.current.clone();
-        let result = self.run_stages(stages, input);
+        let result = self.run_stages(stages, vec![input], false);
         self.context.current = saved;
         result
     }
 
-    fn run_stages(&mut self, stages: &[Expr], input: Value) -> Result<Vec<Value>, QueryError> {
-        let mut current = vec![input];
-        let mut is_stream = false;
-
+    /// Run `stages` over the values in `current`, which are a stream when
+    /// `is_stream` and one value otherwise.
+    fn run_stages(
+        &mut self,
+        stages: &[Expr],
+        mut current: Vec<Value>,
+        mut is_stream: bool,
+    ) -> Result<Vec<Value>, QueryError> {
         for stage in stages {
             let mode = self.stream_mode(stage);
             let collect = is_stream && mode != StreamMode::PerValue;
 
-            current = if collect {
+            current = if !collect {
+                let mut next = Vec::new();
+                for value in current {
+                    self.context.current = value;
+                    next.extend(self.eval_expr(stage)?);
+                }
+                next
+            } else if let Expr::Function { name, args, .. } = stage
+                && name == "_pipe"
+            {
+                // A property chain on a collection function, `first.text`:
+                // the function takes the stream and the properties follow
+                // as stages of their own, so `sort_by(.level).text` is
+                // `sort_by(.level) | .text`. Counted as a level of nesting,
+                // which a pipe evaluated as an expression would be.
+                self.depth += 1;
+                let out = if self.depth > MAX_EVAL_DEPTH {
+                    Err(QueryError::new(
+                        QueryErrorKind::RecursionLimit,
+                        stage.span(),
+                        String::new(),
+                    ))
+                } else {
+                    self.run_stages(args, current, true)
+                };
+                self.depth -= 1;
+                out?
+            } else {
                 self.context.current = Value::Array(current);
                 let out = self.eval_expr(stage)?;
                 match (mode, <[Value; 1]>::try_from(out)) {
@@ -188,13 +219,6 @@ impl Engine {
                     (_, Ok(single)) => single.into(),
                     (_, Err(out)) => out,
                 }
-            } else {
-                let mut next = Vec::new();
-                for value in current {
-                    self.context.current = value;
-                    next.extend(self.eval_expr(stage)?);
-                }
-                next
             };
 
             is_stream = self.yields_stream(stage, is_stream);
@@ -203,25 +227,65 @@ impl Engine {
         Ok(current)
     }
 
-    /// How the function a pipeline stage calls treats a piped stream.
+    /// How a pipeline stage treats a piped stream, which is how the
+    /// function it starts with does.
     ///
-    /// A stage that starts with a reducing function, as `count > 3` and
-    /// `count + 1` do, reduces too: it compares or adds to the count of the
-    /// whole stream. It used to run once per value, so `.h | count > 3`
-    /// printed `false` for each heading.
+    /// That function is the call itself, or the one at the head of a
+    /// property chain (`first.text`), an index (`sort_by(.level)[0]`), an
+    /// operator (`count > 3`, `-count`, `not count > 3`) or a condition
+    /// (`if count > 3 ...`). Only a bare call and the left of a binary
+    /// operator used to be looked at, so the other shapes ran once per
+    /// value: `.h | first.text` printed every heading's text.
+    ///
+    /// Whatever wraps a reducing function reduces too. An ordering
+    /// function's stream stays a stream through a property chain or a slice
+    /// (`sort_by(.level)[1:]`), and an index picks one value from it. Under
+    /// an operator or a condition an ordering function is not looked
+    /// through, as it never was, so `.h | text | limit(3) + "..."` still
+    /// shortens each text.
     fn stream_mode(&self, stage: &Expr) -> StreamMode {
-        match stage {
-            Expr::Function { name, .. } if !is_internal_form(name) => self
-                .registry
-                .get_function(name)
-                .map(|f| f.stream)
-                .unwrap_or_default(),
-            Expr::Binary { left, .. } => match self.stream_mode(left) {
-                StreamMode::Reduce => StreamMode::Reduce,
-                _ => StreamMode::PerValue,
-            },
-            _ => StreamMode::PerValue,
+        // What the wrapper nearest the head makes of an ordering function.
+        let mut ordered = StreamMode::Reorder;
+        let mut head = stage;
+        loop {
+            head = match head {
+                Expr::Binary { left: inner, .. }
+                | Expr::Unary { expr: inner, .. }
+                | Expr::Conditional {
+                    condition: inner, ..
+                } => {
+                    ordered = StreamMode::PerValue;
+                    inner
+                }
+                Expr::Function { name, args, .. } if is_internal_form(name) => {
+                    let sliced = matches!(
+                        args.get(1).map(decode_index_arg),
+                        Some(IndexOp::Slice { .. })
+                    );
+                    if name == "_index" && !sliced {
+                        ordered = StreamMode::Reduce;
+                    }
+                    match args.first() {
+                        Some(first) => first,
+                        None => return StreamMode::PerValue,
+                    }
+                }
+                Expr::Function { name, .. } => {
+                    let mode = self.registry.get_function(name).map(|f| f.stream);
+                    return match mode.unwrap_or_default() {
+                        StreamMode::Reorder => ordered,
+                        mode => mode,
+                    };
+                }
+                _ => return StreamMode::PerValue,
+            };
         }
+    }
+
+    /// Whether `stage` takes a stream whole, as one array, when it is
+    /// piped one.
+    fn collects(&self, stage: &Expr) -> bool {
+        self.stream_mode(stage) != StreamMode::PerValue
     }
 
     /// Whether `expr`, given an input that is (`input`) or is not a stream,
@@ -245,7 +309,10 @@ impl Engine {
                 ..
             } => {
                 // Each value of the condition picks a branch. With no
-                // `else` the input passes through unchanged.
+                // `else` the input passes through unchanged. A condition
+                // that starts with a collection function takes the stream
+                // as one value, and then so do the branches.
+                let input = input && !self.collects(expr);
                 self.yields_stream(condition, input)
                     || self.yields_stream(then_branch, input)
                     || else_branch
@@ -269,12 +336,16 @@ impl Engine {
                     StreamMode::Reduce => false,
                 },
             },
-            Expr::Binary { .. } if self.stream_mode(expr) == StreamMode::Reduce => false,
-            // One result for each combination of the operands' values.
+            // One result for each combination of the operands' values. An
+            // operator that starts with a collection function takes the
+            // stream as one value, so `.h | count > 3` is one answer.
             Expr::Binary { left, right, .. } => {
+                let input = input && !self.collects(expr);
                 self.yields_stream(left, input) || self.yields_stream(right, input)
             }
-            Expr::Unary { expr, .. } => self.yields_stream(expr, input),
+            Expr::Unary { expr: operand, .. } => {
+                self.yields_stream(operand, input && !self.collects(expr))
+            }
             _ => input,
         }
     }

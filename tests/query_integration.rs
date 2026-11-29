@@ -348,6 +348,53 @@ fn a_stage_led_by_count_reduces() {
     assert_eq!(run(md, ".h1[0] | .parent | length"), ["0"]);
 }
 
+/// So does a stage where the function is followed by a property or an
+/// index, or sits under `not`, a minus or an `if`. Each of these ran once
+/// per heading: the first two printed all seven headings and the third
+/// `small` seven times.
+#[test]
+fn a_stage_that_starts_with_a_collection_function_takes_the_whole_stream() {
+    assert_eq!(run(GUIDE, ".h | first.text"), ["Title"]);
+    assert_eq!(run(GUIDE, ".h | sort_by(.level)[0] | text"), ["Title"]);
+    assert_eq!(
+        run(GUIDE, r#".h | if count > 3 then "big" else "small" end"#),
+        ["big"]
+    );
+    assert_eq!(run(GUIDE, ".h | not count > 3"), ["false"]);
+    assert_eq!(run(GUIDE, ".h | -count"), ["-7"]);
+    assert_eq!(run(GUIDE, ".h | last.level + 1"), ["3"]);
+    assert_eq!(
+        run(GUIDE, ".h | sort_by(.level)[0].text + \"!\""),
+        ["Title!"]
+    );
+
+    // An ordering function's stream is still a stream through a property
+    // chain or a slice.
+    let by_level = [
+        "Title", "Second", "Install", "Usage", "API", "Sub", "Prereqs",
+    ];
+    assert_eq!(run(GUIDE, ".h | sort_by(.level).text"), by_level);
+    assert_eq!(
+        run(GUIDE, ".h | sort_by(.level)[5:] | .text"),
+        by_level[5..]
+    );
+    assert_eq!(run(GUIDE, ".h | sort_by(.level)[5:] | count"), ["2"]);
+
+    // The branches of a collected `if` see the stream as one array.
+    assert_eq!(
+        run(GUIDE, ".h1 | if count > 1 then .[] else first end | text"),
+        ["Title", "Second"]
+    );
+
+    // What did not change: parentheses keep a function to each value, and
+    // an ordering function under an operator still works on each value.
+    assert_eq!(run(GUIDE, ".h | (count)").len(), 7);
+    assert_eq!(
+        run(GUIDE, r#".h1 | text | limit(3) + "...""#),
+        ["Tit...", "Sec..."]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Operands and conditions that yield several values
 // ---------------------------------------------------------------------------
