@@ -548,6 +548,26 @@ fn elif_chain_single_end() {
     );
 }
 
+/// An `elif` chain is walked in a loop. Each value of each condition still
+/// goes its own way, in the order the conditions gave them.
+#[test]
+fn an_elif_chain_follows_every_value_of_every_condition() {
+    let q = r#"if [false, true][] then "a" elif [true, false][] then "b" else "c" end"#;
+    assert_eq!(run("", q), ["b", "c", "a"]);
+    assert_eq!(
+        run(
+            GUIDE,
+            r#".h | if .level == 1 then "top" elif .level == 2 then "mid" else "deep" end"#
+        ),
+        ["top", "mid", "deep", "mid", "mid", "top", "mid"]
+    );
+    // With no `else` at the end of the chain the input passes through.
+    assert_eq!(
+        run("", r#"3 | if . == 1 then "one" elif . == 2 then "two" end"#),
+        ["3"]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Hierarchy vs comparison disambiguation (item 4d)
 // ---------------------------------------------------------------------------
@@ -975,6 +995,139 @@ fn deeply_nested_parens_error_not_overflow() {
             q.push('.');
             q.push_str(&")".repeat(depth));
             run_err("# X\n", &q);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// A chain written flat is not nesting. Every operator used to count as a
+/// level, so a sum of 300 terms failed with "Expression nesting too deep".
+/// These run on the test thread's own stack, a quarter of the main
+/// thread's.
+#[test]
+fn a_flat_chain_of_a_few_thousand_terms_is_evaluated() {
+    assert_eq!(run("", &vec!["1"; 4000].join(" + ")), ["4000"]);
+    assert_eq!(run("", &vec!["true"; 4000].join(" and ")), ["true"]);
+    assert_eq!(run("", &vec!["false"; 4000].join(" or ")), ["false"]);
+    assert_eq!(run("", &vec!["null"; 4000].join(" // ")), [""]);
+    assert_eq!(
+        run("", &format!("true{}", " == true".repeat(4000))),
+        ["true"]
+    );
+    let elifs = format!(
+        "if false then 0 {} else 1 end",
+        "elif false then 0 ".repeat(4000)
+    );
+    assert_eq!(run("", &elifs), ["1"]);
+    // A stage that long still finds the collection function it starts with.
+    assert_eq!(
+        run(GUIDE, &format!(".h | count{}", " + 1".repeat(4000))),
+        ["4007"]
+    );
+    // Pipes and commas were never nesting, however many there are.
+    assert_eq!(
+        run("", &format!("1{}", " | . + 1".repeat(20_000))),
+        ["20001"]
+    );
+    assert_eq!(run("", &vec!["1"; 20_000].join(", ")).len(), 20_000);
+}
+
+/// A chain too long to be a tree that can be dropped safely is refused when
+/// it is parsed. 100,000 `+` terms, 60,000 `elif` branches and the rest
+/// each overflowed the stack and aborted the process.
+#[test]
+fn a_chain_past_the_limit_is_an_error_not_an_abort() {
+    for query in [
+        vec!["1"; 100_000].join("+"),
+        vec!["true"; 100_000].join(" and "),
+        format!("1{}", " // 1".repeat(50_000)),
+        format!(
+            "if false then 0 {} else 1 end",
+            "elif false then 0 ".repeat(60_000)
+        ),
+        format!("[1]{}", "[0:]".repeat(50_000)),
+        format!(".h1{}", " > .h2".repeat(50_000)),
+        format!(".h1{}", " >> .h2".repeat(50_000)),
+        // A syntax error after a long chain drops what was parsed so far.
+        format!("{} +", vec!["1"; 100_000].join("+")),
+    ] {
+        let doc = parse_markdown("# X\n");
+        let err = query::execute(&doc, &query).unwrap_err().to_string();
+        assert!(
+            err.contains("Expression nesting too deep"),
+            "{}...: {err}",
+            &query[..40]
+        );
+    }
+}
+
+/// A value can nest a level deeper at every stage of a pipeline, with no
+/// nesting in the query: `1 | [.] | [.] ...` over 50,000 stages built a
+/// value 50,000 arrays deep, and cloning it overflowed the stack.
+#[test]
+fn a_value_nested_too_deeply_is_an_error_not_an_abort() {
+    for stage in [" | [.]", " | {a: .}", " | group_by(1)", " | [[.]]"] {
+        let doc = parse_markdown("# X\n");
+        let err = query::execute(&doc, &format!("1{}", stage.repeat(50_000)))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("nested more than 256 levels deep"),
+            "{stage}: {err}"
+        );
+    }
+    // Up to the limit a value is fine.
+    assert_eq!(
+        run("", &format!("1{} | count", " | [.]".repeat(256))),
+        ["1"]
+    );
+    // And a stage that does not nest can repeat as often as it likes.
+    assert_eq!(
+        run(
+            "",
+            &format!("[1]{} | count", " | sort_by(.)".repeat(20_000))
+        ),
+        ["1"]
+    );
+}
+
+/// The two limits together, on a stack the size of the main thread's: a
+/// chain past the limit at the bottom of 250 levels of parentheses is
+/// refused, and what was parsed is dropped, with the parser 250 levels deep.
+#[test]
+fn a_long_chain_inside_deep_nesting_is_an_error_not_an_abort() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let open = "(".repeat(250);
+            let close = ")".repeat(250);
+            for chain in [
+                vec!["1"; 5000].join("+"),
+                format!("[1]{}", "[0:]".repeat(5000)),
+                format!(
+                    "if false then 0 {} else 1 end",
+                    "elif false then 0 ".repeat(5000)
+                ),
+            ] {
+                run_err("# X\n", &format!("{open}{chain}{close}"));
+            }
+            // A chain as the first operand of the chain around it, over
+            // and over, is one tall tree.
+            let mut nested = String::from("1");
+            for _ in 0..200 {
+                nested = format!("({nested}{})", " + 1".repeat(1000));
+            }
+            run_err("# X\n", &nested);
+            // Within the limits it is evaluated.
+            let sum = vec!["1"; 3000].join("+");
+            assert_eq!(
+                run(
+                    "# X\n",
+                    &format!("{}{sum}{}", "(".repeat(200), ")".repeat(200))
+                ),
+                ["3000"]
+            );
         })
         .unwrap()
         .join()

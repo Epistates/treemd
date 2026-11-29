@@ -17,6 +17,18 @@ use super::lexer::{Token, TokenKind};
 /// nesting than any real query needs.
 const MAX_DEPTH: usize = 256;
 
+/// Maximum height of the tree a query parses to.
+///
+/// `MAX_DEPTH` bounds what is written nested, but a chain written flat nests
+/// too: `1 + 1 + 1` is a tree that leans left, one level for each operator,
+/// and so do a run of indexes and a run of `elif` branches. Nothing held
+/// those to any length. The evaluator walks such a chain in a loop, but
+/// dropping the tree recurses once for each level, so a chain of 100,000
+/// terms overflowed the stack and aborted the process. A height of 4096 is
+/// dropped with room to spare on a 2 MiB stack in a debug build, and is far
+/// longer than a chain anyone writes.
+const MAX_HEIGHT: usize = 4096;
+
 /// Parser state.
 pub struct Parser<'a> {
     tokens: &'a [Token],
@@ -26,6 +38,10 @@ pub struct Parser<'a> {
     /// descent cycle passes through `parse_unary_expr`, so guarding there
     /// bounds total recursion.
     depth: usize,
+    /// Height of the expression the last `parse_*` function returned: 1
+    /// for a leaf, and one more than its tallest part for anything else.
+    /// See [`MAX_HEIGHT`].
+    height: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -35,7 +51,30 @@ impl<'a> Parser<'a> {
             pos: 0,
             source,
             depth: 0,
+            height: 0,
         }
+    }
+
+    /// Record the height of an expression just built on parts of which the
+    /// tallest has height `tallest`, or fail when that is over
+    /// [`MAX_HEIGHT`].
+    fn built_on(&mut self, tallest: usize) -> Result<(), QueryError> {
+        self.height = tallest + 1;
+        if self.height > MAX_HEIGHT {
+            return Err(self.too_tall());
+        }
+        Ok(())
+    }
+
+    fn too_tall(&self) -> QueryError {
+        QueryError::new(
+            QueryErrorKind::RecursionLimit,
+            self.current_span(),
+            self.source.to_string(),
+        )
+        .with_help(format!(
+            "at most {MAX_HEIGHT} operators, indexes or elif branches can follow one another"
+        ))
     }
 
     fn current(&self) -> &Token {
@@ -126,10 +165,18 @@ fn parse_query(p: &mut Parser) -> Result<Query, QueryError> {
 
 fn parse_piped_expr(p: &mut Parser) -> Result<PipedExpr, QueryError> {
     let mut stages = vec![parse_hierarchy_expr(p)?];
+    let mut tallest = p.height;
 
     // Handle pipes
     while p.matches(&[TokenKind::Pipe]) {
         stages.push(parse_hierarchy_expr(p)?);
+        tallest = tallest.max(p.height);
+    }
+
+    // Several stages are one pipe node wherever the pipeline is part of an
+    // expression (see `From<PipedExpr>`).
+    if stages.len() > 1 {
+        p.built_on(tallest)?;
     }
 
     Ok(PipedExpr::new(stages))
@@ -157,11 +204,13 @@ fn parse_hierarchy_expr(p: &mut Parser) -> Result<Expr, QueryError> {
     loop {
         let descendant = p.check(&TokenKind::GtGt);
         let child_op = p.check(&TokenKind::Gt);
+        let left_height = p.height;
 
         if descendant {
             p.advance();
             let start_span = expr.span();
             let child = parse_or_expr(p)?;
+            p.built_on(left_height.max(p.height))?;
             let end_span = child.span();
             expr = Expr::Hierarchy {
                 parent: Box::new(expr),
@@ -173,6 +222,7 @@ fn parse_hierarchy_expr(p: &mut Parser) -> Result<Expr, QueryError> {
             p.advance();
             let start_span = expr.span();
             let right = parse_or_expr(p)?;
+            p.built_on(left_height.max(p.height))?;
             let end_span = right.span();
 
             if is_element_selector(&expr) && is_element_selector(&right) {
@@ -203,7 +253,9 @@ fn parse_or_expr(p: &mut Parser) -> Result<Expr, QueryError> {
 
     while p.matches(&[TokenKind::Or]) {
         let start_span = left.span();
+        let left_height = p.height;
         let right = parse_and_expr(p)?;
+        p.built_on(left_height.max(p.height))?;
         let end_span = right.span();
 
         left = Expr::Binary {
@@ -222,7 +274,9 @@ fn parse_and_expr(p: &mut Parser) -> Result<Expr, QueryError> {
 
     while p.matches(&[TokenKind::And]) {
         let start_span = left.span();
+        let left_height = p.height;
         let right = parse_equality_expr(p)?;
+        p.built_on(left_height.max(p.height))?;
         let end_span = right.span();
 
         left = Expr::Binary {
@@ -249,7 +303,9 @@ fn parse_equality_expr(p: &mut Parser) -> Result<Expr, QueryError> {
         };
 
         let start_span = left.span();
+        let left_height = p.height;
         let right = parse_comparison_expr(p)?;
+        p.built_on(left_height.max(p.height))?;
         let end_span = right.span();
 
         left = Expr::Binary {
@@ -291,7 +347,9 @@ fn parse_comparison_expr(p: &mut Parser) -> Result<Expr, QueryError> {
         };
 
         let start_span = left.span();
+        let left_height = p.height;
         let right = parse_alt_expr(p)?;
+        p.built_on(left_height.max(p.height))?;
         let end_span = right.span();
 
         left = Expr::Binary {
@@ -310,7 +368,9 @@ fn parse_alt_expr(p: &mut Parser) -> Result<Expr, QueryError> {
 
     while p.matches(&[TokenKind::SlashSlash]) {
         let start_span = left.span();
+        let left_height = p.height;
         let right = parse_additive_expr(p)?;
+        p.built_on(left_height.max(p.height))?;
         let end_span = right.span();
 
         left = Expr::Binary {
@@ -337,7 +397,9 @@ fn parse_additive_expr(p: &mut Parser) -> Result<Expr, QueryError> {
         };
 
         let start_span = left.span();
+        let left_height = p.height;
         let right = parse_multiplicative_expr(p)?;
+        p.built_on(left_height.max(p.height))?;
         let end_span = right.span();
 
         left = Expr::Binary {
@@ -366,7 +428,9 @@ fn parse_multiplicative_expr(p: &mut Parser) -> Result<Expr, QueryError> {
         };
 
         let start_span = left.span();
+        let left_height = p.height;
         let right = parse_unary_expr(p)?;
+        p.built_on(left_height.max(p.height))?;
         let end_span = right.span();
 
         left = Expr::Binary {
@@ -424,6 +488,7 @@ fn parse_unary_expr_inner(p: &mut Parser) -> Result<Expr, QueryError> {
         )
     {
         p.advance();
+        p.height = 1;
         return Ok(Expr::Function {
             name: "not".to_string(),
             args: Vec::new(),
@@ -436,6 +501,7 @@ fn parse_unary_expr_inner(p: &mut Parser) -> Result<Expr, QueryError> {
     // `(not .level) == 2`, which is never true.
     if p.matches(&[TokenKind::Not]) {
         let expr = parse_equality_expr(p)?;
+        p.built_on(p.height)?;
         let end_span = expr.span();
         return Ok(Expr::Unary {
             op: UnaryOp::Not,
@@ -446,6 +512,7 @@ fn parse_unary_expr_inner(p: &mut Parser) -> Result<Expr, QueryError> {
 
     if p.matches(&[TokenKind::Minus]) {
         let expr = parse_unary_expr(p)?;
+        p.built_on(p.height)?;
         let end_span = expr.span();
         return Ok(Expr::Unary {
             op: UnaryOp::Neg,
@@ -459,8 +526,10 @@ fn parse_unary_expr_inner(p: &mut Parser) -> Result<Expr, QueryError> {
 
 /// Build a pipe expression `left | right`, flattening when `left` is already a
 /// `_pipe` so chains stay flat (`a | b | c` rather than `(a | b) | c`).
-fn _pipe(left: Expr, right: Expr, span: Span) -> Expr {
-    match left {
+/// `left` is the expression the parser just returned and `right` a leaf, so
+/// only a new pipe node adds to the height.
+fn _pipe(p: &mut Parser, left: Expr, right: Expr, span: Span) -> Result<Expr, QueryError> {
+    Ok(match left {
         Expr::Function {
             name,
             mut args,
@@ -473,12 +542,15 @@ fn _pipe(left: Expr, right: Expr, span: Span) -> Expr {
                 span: left_span.merge(span),
             }
         }
-        other => Expr::Function {
-            name: "_pipe".to_string(),
-            args: vec![other, right],
-            span,
-        },
-    }
+        other => {
+            p.built_on(p.height)?;
+            Expr::Function {
+                name: "_pipe".to_string(),
+                args: vec![other, right],
+                span,
+            }
+        }
+    })
 }
 
 fn parse_postfix_expr(p: &mut Parser) -> Result<Expr, QueryError> {
@@ -499,7 +571,7 @@ fn parse_postfix_expr(p: &mut Parser) -> Result<Expr, QueryError> {
                 name,
                 span: start_span.merge(name_span),
             };
-            expr = _pipe(expr, property, start_span.merge(name_span));
+            expr = _pipe(p, expr, property, start_span.merge(name_span))?;
         } else if p.check(&TokenKind::LBracket) {
             // Index: [0], [-1], [0:3], [], or a key: ["my-key"]
             let (filter_or_index, span) = parse_filter_or_index(p)?;
@@ -517,7 +589,7 @@ fn parse_postfix_expr(p: &mut Parser) -> Result<Expr, QueryError> {
                         name: pattern,
                         span: start_span.merge(span),
                     };
-                    expr = _pipe(expr, property, start_span.merge(span));
+                    expr = _pipe(p, expr, property, start_span.merge(span))?;
                     continue;
                 }
                 FilterOrIndex::Filter(_) => {
@@ -534,7 +606,10 @@ fn parse_postfix_expr(p: &mut Parser) -> Result<Expr, QueryError> {
             // own node, which the evaluator handles. A selector takes its
             // first index where it is parsed. A second one used to be
             // folded into the selector in place of the first, so
-            // `.h2[1:][0]` was `.h2[0]`.
+            // `.h2[1:][0]` was `.h2[0]`. It counts as two levels: it is a
+            // call that holds a list, which takes about twice the stack to
+            // drop that a boxed operand does.
+            p.built_on(p.height.max(2) + 1)?;
             let start_span = expr.span();
             expr = Expr::Function {
                 name: "_index".to_string(),
@@ -584,6 +659,9 @@ fn parse_postfix_expr(p: &mut Parser) -> Result<Expr, QueryError> {
 
 fn parse_primary_expr(p: &mut Parser) -> Result<Expr, QueryError> {
     let span = p.current_span();
+
+    // A leaf, unless one of the forms below builds on other expressions.
+    p.height = 1;
 
     // Identity: .
     if p.check(&TokenKind::Dot) {
@@ -656,6 +734,7 @@ fn parse_primary_expr(p: &mut Parser) -> Result<Expr, QueryError> {
         let expr = parse_piped_expr(p)?;
         let end_span = p.current_span();
         p.expect(&TokenKind::RParen)?;
+        p.built_on(p.height)?;
         return Ok(Expr::Group {
             expr: Box::new(Expr::from(expr)),
             span: span.merge(end_span),
@@ -914,22 +993,29 @@ fn parse_filter_or_index(p: &mut Parser) -> Result<(FilterOrIndex, Span), QueryE
     ))
 }
 
+/// The arguments of a call. The height left behind is that of the call
+/// they belong to.
 fn parse_function_args(p: &mut Parser) -> Result<Vec<Expr>, QueryError> {
     let mut args = Vec::new();
+    let mut tallest = 0;
 
     if !p.check(&TokenKind::RParen) {
         args.push(parse_piped_expr(p).map(Expr::from)?);
+        tallest = tallest.max(p.height);
 
         while p.matches(&[TokenKind::Comma]) {
             args.push(parse_piped_expr(p).map(Expr::from)?);
+            tallest = tallest.max(p.height);
         }
     }
 
+    p.built_on(tallest)?;
     Ok(args)
 }
 
 fn parse_object_literal(p: &mut Parser, start_span: Span) -> Result<Expr, QueryError> {
     let mut pairs = Vec::new();
+    let mut tallest = 0;
 
     if !p.check(&TokenKind::RBrace) {
         loop {
@@ -956,6 +1042,7 @@ fn parse_object_literal(p: &mut Parser, start_span: Span) -> Result<Expr, QueryE
 
             // Value
             let value = parse_piped_expr(p).map(Expr::from)?;
+            tallest = tallest.max(p.height);
             pairs.push((key, value));
 
             if !p.matches(&[TokenKind::Comma]) {
@@ -966,6 +1053,7 @@ fn parse_object_literal(p: &mut Parser, start_span: Span) -> Result<Expr, QueryE
 
     let end_span = p.current_span();
     p.expect(&TokenKind::RBrace)?;
+    p.built_on(tallest)?;
 
     Ok(Expr::Object {
         pairs,
@@ -975,10 +1063,12 @@ fn parse_object_literal(p: &mut Parser, start_span: Span) -> Result<Expr, QueryE
 
 fn parse_array_literal(p: &mut Parser, start_span: Span) -> Result<Expr, QueryError> {
     let mut elements = Vec::new();
+    let mut tallest = 0;
 
     if !p.check(&TokenKind::RBracket) {
         loop {
             elements.push(parse_piped_expr(p).map(Expr::from)?);
+            tallest = tallest.max(p.height);
 
             if !p.matches(&[TokenKind::Comma]) {
                 break;
@@ -988,6 +1078,7 @@ fn parse_array_literal(p: &mut Parser, start_span: Span) -> Result<Expr, QueryEr
 
     let end_span = p.current_span();
     p.expect(&TokenKind::RBracket)?;
+    p.built_on(tallest)?;
 
     Ok(Expr::Array {
         elements,
@@ -995,12 +1086,59 @@ fn parse_array_literal(p: &mut Parser, start_span: Span) -> Result<Expr, QueryEr
     })
 }
 
+/// One `if` or `elif` branch of a conditional: its condition, its `then`
+/// expression, where it starts, and the height of the taller of the two.
+struct Branch {
+    condition: Expr,
+    then_branch: Expr,
+    span: Span,
+    height: usize,
+}
+
 fn parse_conditional(p: &mut Parser, start_span: Span) -> Result<Expr, QueryError> {
-    // Parse the `if … then … [elif …]* [else …]` body, then consume a single
-    // closing `end`. `elif` chains are parsed recursively by the body parser
-    // *without* each level consuming its own `end`, so
-    // `if a then b elif c then d else e end` needs exactly one `end`.
-    let expr = parse_conditional_body(p, start_span)?;
+    // Parse `if … then … [elif … then …]* [else …]`, then consume a single
+    // closing `end`: `if a then b elif c then d else e end` needs exactly
+    // one. Each `elif` is the `else` of the branch before it, so the
+    // branches are collected in a loop and nested from the last one back.
+    // They used to be parsed by recursion that nothing counted, and 60,000
+    // of them overflowed the stack.
+    let mut branches = Vec::new();
+    let mut branch_span = start_span;
+    let last_else = loop {
+        let condition = parse_piped_expr(p).map(Expr::from)?;
+        let mut height = p.height;
+
+        if !p.matches(&[TokenKind::Then]) {
+            return Err(QueryError::new(
+                QueryErrorKind::MissingThen,
+                p.current_span(),
+                p.source.to_string(),
+            ));
+        }
+
+        let then_branch = parse_piped_expr(p).map(Expr::from)?;
+        height = height.max(p.height);
+        branches.push(Branch {
+            condition,
+            then_branch,
+            span: branch_span,
+            height,
+        });
+        // Every branch is a level of the tree, so stop here rather than
+        // after reading a hundred thousand of them.
+        if branches.len() > MAX_HEIGHT {
+            return Err(p.too_tall());
+        }
+
+        if p.matches(&[TokenKind::Elif]) {
+            branch_span = p.current_span();
+        } else if p.matches(&[TokenKind::Else]) {
+            break Some(parse_piped_expr(p).map(Expr::from)?);
+        } else {
+            p.height = 0;
+            break None;
+        }
+    };
 
     let end_span = p.current_span();
     if !p.matches(&[TokenKind::End]) {
@@ -1011,62 +1149,24 @@ fn parse_conditional(p: &mut Parser, start_span: Span) -> Result<Expr, QueryErro
         ));
     }
 
-    // Stretch the outermost conditional's span to include the `end`.
-    if let Expr::Conditional {
-        condition,
-        then_branch,
-        else_branch,
-        span,
-    } = expr
-    {
-        Ok(Expr::Conditional {
-            condition,
-            then_branch,
+    let mut else_branch = last_else.map(Box::new);
+    while let Some(branch) = branches.pop() {
+        p.built_on(branch.height.max(p.height))?;
+        let mut span = branch.span.merge(branch.then_branch.span());
+        // The outermost conditional's span includes the `end`.
+        if branches.is_empty() {
+            span = span.merge(end_span);
+        }
+        else_branch = Some(Box::new(Expr::Conditional {
+            condition: Box::new(branch.condition),
+            then_branch: Box::new(branch.then_branch),
             else_branch,
-            span: span.merge(end_span),
-        })
-    } else {
-        Ok(expr)
-    }
-}
-
-/// Parse the body of a conditional (`if … then … [elif … | else …]`) but do
-/// NOT consume the closing `end`. The caller (`parse_conditional`) consumes the
-/// single `end` for the whole chain.
-fn parse_conditional_body(p: &mut Parser, start_span: Span) -> Result<Expr, QueryError> {
-    // Condition
-    let condition = parse_piped_expr(p).map(Expr::from)?;
-
-    // then
-    if !p.matches(&[TokenKind::Then]) {
-        return Err(QueryError::new(
-            QueryErrorKind::MissingThen,
-            p.current_span(),
-            p.source.to_string(),
-        ));
+            span,
+        }));
     }
 
-    // Then branch
-    let then_branch = parse_piped_expr(p).map(Expr::from)?;
-    let then_span = then_branch.span();
-
-    // Optional elif/else. `elif` recurses into the body parser (no `end`),
-    // `else` is a plain expression.
-    let else_branch = if p.matches(&[TokenKind::Elif]) {
-        let elif_span = p.current_span();
-        Some(Box::new(parse_conditional_body(p, elif_span)?))
-    } else if p.matches(&[TokenKind::Else]) {
-        Some(Box::new(parse_piped_expr(p).map(Expr::from)?))
-    } else {
-        None
-    };
-
-    Ok(Expr::Conditional {
-        condition: Box::new(condition),
-        then_branch: Box::new(then_branch),
-        else_branch,
-        span: start_span.merge(then_span),
-    })
+    // The loop above always parses one branch, so there is a conditional.
+    Ok(*else_branch.expect("a conditional has an `if` branch"))
 }
 
 // Convert PipedExpr to Expr (wrapping single stage or creating pipe chain)
@@ -1274,6 +1374,46 @@ mod tests {
             query.expressions[0].stages[0],
             Expr::Hierarchy { direct: true, .. }
         ));
+    }
+
+    /// A flat chain is a tree one level taller for each operator, and
+    /// nothing bounded it: dropping the tree for 100,000 `+` terms
+    /// overflowed the stack.
+    #[test]
+    fn test_a_tree_taller_than_the_limit_is_refused() {
+        // `MAX_HEIGHT - 1` operators over a leaf is as tall as allowed.
+        let tallest = vec!["1"; MAX_HEIGHT].join("+");
+        assert!(parse_str(&tallest).is_ok());
+
+        let err = parse_str(&format!("{tallest}+1")).unwrap_err();
+        assert!(matches!(err.0.kind, QueryErrorKind::RecursionLimit));
+        assert!(err.0.help.as_deref().is_some_and(|h| h.contains("4096")));
+
+        // The height is the tree's, not one chain's: a chain can be the
+        // first operand of another.
+        let half = vec!["1"; MAX_HEIGHT / 2].join("+");
+        assert!(parse_str(&format!("({half}) * 2")).is_ok());
+        let err = parse_str(&format!("({half}){}", " * 2".repeat(MAX_HEIGHT / 2))).unwrap_err();
+        assert!(matches!(err.0.kind, QueryErrorKind::RecursionLimit));
+
+        // Operands side by side do not add up.
+        let wide = format!("[{}]", [half.as_str(); 8].join(", "));
+        assert!(parse_str(&wide).is_ok());
+
+        // An `elif` is a level too, and a run of them is nested back from
+        // the last, each the `else` of the one before.
+        let elifs = "elif false then 0 ".repeat(MAX_HEIGHT);
+        let err = parse_str(&format!("if false then 0 {elifs}end")).unwrap_err();
+        assert!(matches!(err.0.kind, QueryErrorKind::RecursionLimit));
+        let query = parse_str("if .a then 1 elif .b then 2 elif .c then 3 else 4 end").unwrap();
+        let mut branch = &query.expressions[0].stages[0];
+        let mut branches = 0;
+        while let Expr::Conditional { else_branch, .. } = branch {
+            branches += 1;
+            branch = else_branch.as_deref().expect("the chain ends in an else");
+        }
+        assert_eq!(branches, 3);
+        assert!(matches!(branch, Expr::Literal { .. }));
     }
 
     #[test]

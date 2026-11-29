@@ -88,6 +88,15 @@ impl EvalContext {
 /// would produce).
 const MAX_EVAL_DEPTH: usize = 256;
 
+/// How deep arrays and objects may nest in a value.
+///
+/// Cloning, comparing, printing and dropping a value all recurse once for
+/// each level, and a pipeline can add a level at every stage without
+/// nesting the query at all: `1 | [.] | [.] ...` with 50,000 stages built a
+/// value 50,000 deep and overflowed the stack. The limit is the one on
+/// nesting in the query, which a literal such as `[[[1]]]` already had.
+const MAX_VALUE_DEPTH: usize = MAX_EVAL_DEPTH;
+
 /// Query execution engine.
 pub struct Engine {
     registry: Arc<Registry>,
@@ -295,39 +304,61 @@ impl Engine {
     /// so that `.h | text | first` is the first heading's text even in a
     /// document with one heading, rather than that text's first character.
     fn yields_stream(&self, expr: &Expr, input: bool) -> bool {
+        self.yields_stream_within(expr, input, MAX_EVAL_DEPTH)
+    }
+
+    /// [`Self::yields_stream`], looking at most `depth` levels into `expr`.
+    ///
+    /// This runs outside `eval_expr` and its depth guard, so it keeps its
+    /// own count, and like the evaluator it walks a chain of operators or
+    /// `elif` branches in a loop. Past the depth the evaluator stops at,
+    /// the answer cannot matter.
+    fn yields_stream_within(&self, expr: &Expr, input: bool, depth: usize) -> bool {
+        let Some(depth) = depth.checked_sub(1) else {
+            return input;
+        };
         match expr {
             Expr::Element { kind, index, .. } => match (kind, index) {
                 (ElementKind::FrontMatter, _) | (_, Some(IndexOp::Single(_))) => input,
                 _ => true,
             },
             Expr::Hierarchy { .. } => true,
-            Expr::Group { expr, .. } => self.yields_stream(expr, input),
-            Expr::Conditional {
-                condition,
-                then_branch,
-                else_branch,
-                ..
-            } => {
+            Expr::Group { expr, .. } => self.yields_stream_within(expr, input, depth),
+            Expr::Conditional { .. } => {
                 // Each value of the condition picks a branch. With no
                 // `else` the input passes through unchanged. A condition
                 // that starts with a collection function takes the stream
                 // as one value, and then so do the branches.
                 let input = input && !self.collects(expr);
-                self.yields_stream(condition, input)
-                    || self.yields_stream(then_branch, input)
-                    || else_branch
-                        .as_deref()
-                        .map_or(input, |e| self.yields_stream(e, input))
+                let mut branch = expr;
+                while let Expr::Conditional {
+                    condition,
+                    then_branch,
+                    else_branch,
+                    ..
+                } = branch
+                {
+                    if self.yields_stream_within(condition, input, depth)
+                        || self.yields_stream_within(then_branch, input, depth)
+                    {
+                        return true;
+                    }
+                    match else_branch.as_deref() {
+                        Some(next) => branch = next,
+                        None => return input,
+                    }
+                }
+                self.yields_stream_within(branch, input, depth)
             }
             Expr::Function { name, args, .. } => match name.as_str() {
                 "_pipe" => args
                     .iter()
-                    .fold(input, |s, stage| self.yields_stream(stage, s)),
+                    .fold(input, |s, stage| self.yields_stream_within(stage, s, depth)),
                 // An index or a slice keeps its target's shape: one array
                 // sliced is one array, and a stream sliced is a stream.
                 "_index" => match args.get(1).map(decode_index_arg) {
                     Some(IndexOp::Single(_) | IndexOp::Slice { .. }) => {
-                        self.yields_stream(&args[0], input)
+                        self.yields_stream_within(&args[0], input, depth)
                     }
                     _ => true,
                 },
@@ -339,12 +370,19 @@ impl Engine {
             // One result for each combination of the operands' values. An
             // operator that starts with a collection function takes the
             // stream as one value, so `.h | count > 3` is one answer.
-            Expr::Binary { left, right, .. } => {
+            Expr::Binary { .. } => {
                 let input = input && !self.collects(expr);
-                self.yields_stream(left, input) || self.yields_stream(right, input)
+                let mut operand = expr;
+                while let Expr::Binary { left, right, .. } = operand {
+                    if self.yields_stream_within(right, input, depth) {
+                        return true;
+                    }
+                    operand = left;
+                }
+                self.yields_stream_within(operand, input, depth)
             }
             Expr::Unary { expr: operand, .. } => {
-                self.yields_stream(operand, input && !self.collects(expr))
+                self.yields_stream_within(operand, input && !self.collects(expr), depth)
             }
             _ => input,
         }
@@ -471,12 +509,11 @@ impl Engine {
     }
 
     /// Whether `expr` is a selector that reads a key of the current value.
-    fn reads_key(&self, expr: &Expr) -> bool {
-        match expr {
-            Expr::Element { name, .. } => self.own_key(name).is_some(),
-            Expr::Group { expr, .. } => self.reads_key(expr),
-            _ => false,
+    fn reads_key(&self, mut expr: &Expr) -> bool {
+        while let Expr::Group { expr: inner, .. } = expr {
+            expr = inner;
         }
+        matches!(expr, Expr::Element { name, .. } if self.own_key(name).is_some())
     }
 
     /// Every element of `kind` in the document.
@@ -743,13 +780,13 @@ impl Engine {
             // itself, so it is not evaluated here. With any other count
             // the arity check below rejects the call.
             if let (Some(form), [arg]) = (Form::of(&func), args) {
-                return match form {
+                return bounded(match form {
                     Form::Select => self.eval_select(arg),
                     Form::Any => self.eval_any_all(false, arg),
                     Form::All => self.eval_any_all(true, arg),
                     Form::SortBy => self.eval_sort_by(arg),
                     Form::GroupBy => self.eval_group_by(arg),
-                };
+                }?);
             }
 
             // Evaluate arguments
@@ -787,7 +824,7 @@ impl Engine {
                 ));
             }
 
-            func.call(&eval_args, &self.context)
+            bounded(func.call(&eval_args, &self.context)?)
         } else {
             // Unknown function
             let suggestions = self.registry.suggest_function(name);
@@ -1011,14 +1048,50 @@ impl Engine {
         Ok(results)
     }
 
+    /// Evaluate `left op right`.
+    ///
+    /// A chain such as `a + b + c` is a tree that leans left, one level
+    /// for each operator. It is walked down and then combined back up in a
+    /// loop, so only its first operand is a level of nesting. Each
+    /// operator used to be one, and a sum of 300 terms failed with
+    /// "Expression nesting too deep".
     fn eval_binary(
         &mut self,
         op: BinaryOp,
         left: &Expr,
         right: &Expr,
+        span: Span,
+    ) -> Result<Vec<Value>, QueryError> {
+        let mut links = vec![(op, right, span)];
+        let mut first = left;
+        while let Expr::Binary {
+            op,
+            left,
+            right,
+            span,
+        } = first
+        {
+            links.push((*op, right.as_ref(), *span));
+            first = left;
+        }
+
+        let mut values = self.eval_expr(first)?;
+        while let Some((op, right, span)) = links.pop() {
+            values = self.combine(op, values, right, span)?;
+        }
+        Ok(values)
+    }
+
+    /// The results of `op` over `lefts`, the values of its left operand,
+    /// and the values of `right`.
+    fn combine(
+        &mut self,
+        op: BinaryOp,
+        lefts: Vec<Value>,
+        right: &Expr,
         _span: Span,
     ) -> Result<Vec<Value>, QueryError> {
-        let lefts = operand(self.eval_expr(left)?);
+        let lefts = operand(lefts);
 
         // One result for each combination of the operands' values, as in
         // jq. Only the first value of each used to count, so
@@ -1112,7 +1185,7 @@ impl Engine {
             obj.insert(key.clone(), value);
         }
 
-        Ok(vec![Value::Object(obj)])
+        bounded(vec![Value::Object(obj)])
     }
 
     fn eval_array(&mut self, elements: &[Expr], _span: Span) -> Result<Vec<Value>, QueryError> {
@@ -1122,7 +1195,7 @@ impl Engine {
             arr.extend(self.eval_expr(elem)?);
         }
 
-        Ok(vec![Value::Array(arr)])
+        bounded(vec![Value::Array(arr)])
     }
 
     fn eval_conditional(
@@ -1132,18 +1205,59 @@ impl Engine {
         else_branch: Option<&Expr>,
     ) -> Result<Vec<Value>, QueryError> {
         // Each value of the condition picks a branch, as in jq.
-        let mut results = Vec::new();
-        for cond in operand(self.eval_expr(condition)?) {
-            if cond.is_truthy() {
-                results.extend(self.eval_expr(then_branch)?);
-            } else if let Some(else_expr) = else_branch {
-                results.extend(self.eval_expr(else_expr)?);
+        //
+        // An `elif` is a conditional in the `else` of the one before it.
+        // The chain is walked down in a loop, noting at each branch which
+        // way each condition value went, and put together on the way back,
+        // so only the conditions and the branch bodies are levels of
+        // nesting. Each `elif` used to be one.
+        let (mut condition, mut then_branch, mut else_branch) =
+            (condition, then_branch, else_branch);
+        let mut taken: Vec<(Vec<bool>, Vec<Value>)> = Vec::new();
+        let mut results = loop {
+            let held: Vec<bool> = operand(self.eval_expr(condition)?)
+                .iter()
+                .map(Value::is_truthy)
+                .collect();
+            let then_values = if held.contains(&true) {
+                self.eval_expr(then_branch)?
             } else {
+                Vec::new()
+            };
+            let falls_through = held.contains(&false);
+            taken.push((held, then_values));
+            if !falls_through {
+                break Vec::new();
+            }
+            match else_branch {
+                Some(Expr::Conditional {
+                    condition: next_condition,
+                    then_branch: next_then,
+                    else_branch: next_else,
+                    ..
+                }) => {
+                    condition = next_condition;
+                    then_branch = next_then;
+                    else_branch = next_else.as_deref();
+                }
+                Some(else_expr) => break self.eval_expr(else_expr)?,
                 // No `else` passes the input through, as in jq 1.7, so
                 // `if .level == 1 then upper end` leaves other headings
                 // alone rather than turning them into null.
-                results.push(self.context.current.clone());
+                None => break vec![self.context.current.clone()],
             }
+        };
+
+        while let Some((held, then_values)) = taken.pop() {
+            results = match held[..] {
+                [true] => then_values,
+                [false] => results,
+                _ => held
+                    .iter()
+                    .flat_map(|&held| if held { &then_values } else { &results })
+                    .cloned()
+                    .collect(),
+            };
         }
         Ok(results)
     }
@@ -1556,6 +1670,25 @@ fn code_matches_language(code: &CodeValue, language: &str) -> bool {
     code.language
         .as_deref()
         .is_some_and(|lang| lang.eq_ignore_ascii_case(language))
+}
+
+/// `values`, unless one of them nests deeper than [`MAX_VALUE_DEPTH`].
+/// Checked wherever a value can gain a level: an array, an object and the
+/// result of a function.
+fn bounded(values: Vec<Value>) -> Result<Vec<Value>, QueryError> {
+    if values
+        .iter()
+        .any(|value| value.nests_deeper_than(MAX_VALUE_DEPTH))
+    {
+        return Err(QueryError::new(
+            QueryErrorKind::InvalidOperation(format!(
+                "value nested more than {MAX_VALUE_DEPTH} levels deep"
+            )),
+            Span::default(),
+            String::new(),
+        ));
+    }
+    Ok(values)
 }
 
 /// The values of an operator's operand or a condition, with `null`

@@ -324,6 +324,17 @@ impl Value {
         self.to_json().to_string()
     }
 
+    /// Whether arrays and objects nest more than `limit` levels deep in
+    /// this value. A scalar or an element has no levels, and `[[1]]` two.
+    pub(crate) fn nests_deeper_than(&self, limit: usize) -> bool {
+        let deeper = |item: &Value| item.nests_deeper_than(limit - 1);
+        match self {
+            Value::Array(items) => limit == 0 || items.iter().any(deeper),
+            Value::Object(map) | Value::FrontMatter(map) => limit == 0 || map.values().any(deeper),
+            _ => false,
+        }
+    }
+
     /// Get the length of this value (for arrays, strings, objects).
     pub fn len(&self) -> Option<usize> {
         match self {
