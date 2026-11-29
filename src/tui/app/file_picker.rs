@@ -216,16 +216,7 @@ impl App {
         let document = crate::parser::parse_markdown(&content);
 
         // Save current state to history
-        let current_state = FileState {
-            path: self.current_file_path.clone(),
-            document: self.document.clone(),
-            filename: self.filename.clone(),
-            selected_heading: self.selected_heading_text().map(|s| s.to_string()),
-            content_scroll: self.content_scroll,
-            outline_state_selected: self.outline_state.selected(),
-        };
-        self.file_history.push(current_state);
-        self.file_future.clear(); // Clear forward history when navigating to new file
+        self.save_to_history();
 
         let filename = file_path
             .file_name()

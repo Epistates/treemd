@@ -39,16 +39,32 @@ pub(super) fn is_openable_url(url: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
-/// Saved state for file navigation history
+/// A document left for another, to go back to: where it is, and where the
+/// reader was in it.
+///
+/// It held the whole parsed document, so going back showed the file as it
+/// was when it was left, edits made since not in it, and a save from there
+/// was refused as a change made on disk. It also held one copy of every
+/// document passed through, for as long as the session lasted.
 #[derive(Debug, Clone)]
 pub struct FileState {
-    pub path: PathBuf,
-    pub document: Document,
-    pub filename: String,
-    pub selected_heading: Option<String>,
-    pub content_scroll: usize,
-    pub outline_state_selected: Option<usize>,
+    path: PathBuf,
+    filename: String,
+    /// The text, kept only for a document that cannot be read again: one
+    /// piped in, or fetched from a URL. A file is read when it is gone back
+    /// to.
+    document: Option<Document>,
+    outline_state_selected: Option<usize>,
+    content_scroll: usize,
+    /// Where its links may lead, its folded headings and its bookmark,
+    /// which are the document's and not the session's.
+    link_root: PathBuf,
+    collapsed_headings: HashSet<HeadingKey>,
+    bookmark_position: Option<HeadingKey>,
 }
+
+/// The most documents kept to go back to. The oldest is dropped past it.
+const HISTORY_LIMIT: usize = 200;
 
 impl App {
     /// Enter link follow mode - extract links from current section and highlight them
@@ -390,8 +406,7 @@ impl App {
         });
 
         let index = found.ok_or_else(|| format!("Heading '{}' not found", anchor))?;
-        self.reveal_heading(index);
-        self.select_by_heading_index(index);
+        self.go_to_heading(index);
         Ok(())
     }
 
@@ -629,16 +644,27 @@ impl App {
     }
 
     /// Save current state to history before navigating away
-    pub(super) fn save_to_history(&mut self) {
-        let state = FileState {
+    /// The document on screen and the reader's place in it, to come back to.
+    pub(super) fn file_state(&self) -> FileState {
+        let on_disk = self.current_file_path.is_absolute() && self.current_file_path.is_file();
+        FileState {
             path: self.current_file_path.clone(),
-            document: self.document.clone(),
             filename: self.filename.clone(),
-            selected_heading: self.selected_heading_text().map(|s| s.to_string()),
-            content_scroll: self.content_scroll,
+            document: (!on_disk).then(|| self.document.clone()),
             outline_state_selected: self.outline_state.selected(),
-        };
+            content_scroll: self.content_scroll,
+            link_root: self.link_root.clone(),
+            collapsed_headings: self.collapsed_headings.clone(),
+            bookmark_position: self.bookmark_position.clone(),
+        }
+    }
+
+    pub(super) fn save_to_history(&mut self) {
+        let state = self.file_state();
         self.file_history.push(state);
+        if self.file_history.len() > HISTORY_LIMIT {
+            self.file_history.remove(0);
+        }
 
         // Clear forward history when navigating to a new file
         self.file_future.clear();
@@ -649,6 +675,14 @@ impl App {
         // Signal file watcher if path changed
         if self.current_file_path != path {
             self.file_path_changed = true;
+            // A filter over one document's headings says nothing of
+            // another's, nor do its folds or its bookmark: kept, they
+            // folded and marked whatever heading shared a name. A reload
+            // of the same file keeps them.
+            self.outline_search = OutlineSearch::Off;
+            self.search_query.clear();
+            self.collapsed_headings.clear();
+            self.bookmark_position = None;
         }
 
         self.disk_hash = content_hash(document.content.as_bytes());
@@ -702,48 +736,34 @@ impl App {
             .file_history
             .pop()
             .ok_or("No previous file in history")?;
-
-        // Save current state to future stack
-        let current_state = FileState {
-            path: self.current_file_path.clone(),
-            document: self.document.clone(),
-            filename: self.filename.clone(),
-            selected_heading: self.selected_heading_text().map(|s| s.to_string()),
-            content_scroll: self.content_scroll,
-            outline_state_selected: self.outline_state.selected(),
-        };
+        let current_state = self.file_state();
+        self.restore_file_state(previous_state)?;
         self.file_future.push(current_state);
-
-        // Restore previous state
-        self.restore_file_state(previous_state);
-
         Ok(())
     }
 
     /// Navigate forward in file history
     pub fn go_forward(&mut self) -> Result<(), String> {
         let next_state = self.file_future.pop().ok_or("No next file in history")?;
-
-        // Save current state to history stack
-        let current_state = FileState {
-            path: self.current_file_path.clone(),
-            document: self.document.clone(),
-            filename: self.filename.clone(),
-            selected_heading: self.selected_heading_text().map(|s| s.to_string()),
-            content_scroll: self.content_scroll,
-            outline_state_selected: self.outline_state.selected(),
-        };
+        let current_state = self.file_state();
+        self.restore_file_state(next_state)?;
         self.file_history.push(current_state);
-
-        // Restore next state
-        self.restore_file_state(next_state);
-
         Ok(())
     }
 
-    /// Restore a file state from history
-    pub(super) fn restore_file_state(&mut self, state: FileState) {
-        self.load_document(state.document, state.filename, state.path);
+    /// Go back to a document left earlier, as it now is on disk. Nothing
+    /// changes when it can no longer be read.
+    pub(super) fn restore_file_state(&mut self, state: FileState) -> Result<(), String> {
+        let document = match state.document {
+            Some(document) => document,
+            None => crate::parser::parse_file(&state.path)
+                .map_err(|e| format!("{} can no longer be read: {e}", state.filename))?,
+        };
+        self.load_document(document, state.filename, state.path);
+        self.link_root = state.link_root;
+        self.collapsed_headings = state.collapsed_headings;
+        self.bookmark_position = state.bookmark_position;
+        self.rebuild_outline_items();
 
         // Restore selection and scroll position
         if let Some(selected_idx) = state.outline_state_selected
@@ -755,8 +775,8 @@ impl App {
         // The section is laid out for the new selection first: done on the
         // next frame instead, that reset the scroll restored here to the top.
         self.update_content_metrics();
-        self.content_scroll = state.content_scroll.min(self.max_content_scroll());
-        self.content_scroll_state = self.content_scroll_state.position(state.content_scroll);
+        self.restore_scroll(state.content_scroll);
+        Ok(())
     }
 
     /// Reload current file from disk (used after external editing).
@@ -806,10 +826,7 @@ impl App {
         }
 
         // Restore scroll position (may be adjusted if content changed)
-        if current_scroll < self.content_height {
-            self.content_scroll = current_scroll;
-            self.content_scroll_state = self.content_scroll_state.position(current_scroll);
-        }
+        self.restore_scroll(current_scroll);
 
         Ok(true)
     }
@@ -1107,5 +1124,80 @@ mod link_boundary_tests {
                 .iter()
                 .all(|&index| index < app.links_in_view.len())
         );
+    }
+
+    /// Going back showed the document as it was when it was left, and a
+    /// save from there was refused as a change made on disk. Folds and the
+    /// bookmark went along to the next document, onto any heading of the
+    /// same name, and the place links may lead stayed the other file's.
+    #[test]
+    fn going_back_reads_the_file_again_and_keeps_what_is_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let first = root.join("first.md");
+        let second = root.join("sub").join("second.md");
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(&first, "# Setup\n\n## Steps\n\nold\n\n# Usage\n").unwrap();
+        std::fs::write(&second, "# Setup\n\n## Steps\n\nother\n").unwrap();
+        let mut app = App::new(
+            crate::parser::parse_file(&first).unwrap(),
+            "first.md".into(),
+            first.clone(),
+            Config::default(),
+            ColorMode::Rgb,
+            false,
+        );
+        let first_root = app.link_root.clone();
+
+        // Fold Setup and bookmark Usage, then open the other file.
+        app.execute_action(Action::Collapse);
+        app.select_outline_index(1);
+        app.execute_action(Action::SetBookmark);
+        assert_eq!(app.outline_items.len(), 2);
+        app.open_picked_file(second.clone()).unwrap();
+        assert_eq!(app.outline_items.len(), 2, "its Setup is not folded");
+        assert!(app.bookmark_position.is_none());
+        assert_eq!(app.file_history.len(), 1);
+        assert!(
+            app.file_history[0].document.is_none(),
+            "a file is read again"
+        );
+
+        // The first file changes on disk meanwhile.
+        std::fs::write(&first, "# Setup\n\n## Steps\n\nnew\n\n# Usage\n").unwrap();
+        app.go_back().unwrap();
+        assert!(app.document.content.contains("new"));
+        assert_eq!(app.link_root, first_root);
+        assert_eq!(app.outline_items.len(), 2, "folded as it was left");
+        assert!(app.bookmark_position.is_some());
+        // And it can be saved: it is what is on disk.
+        let content = app.document.content.clone();
+        app.write_document(&content).unwrap();
+
+        // A file that has gone is said to be gone, and nothing changes.
+        app.go_forward().unwrap();
+        std::fs::remove_file(&first).unwrap();
+        let error = app.go_back().unwrap_err();
+        assert!(error.contains("can no longer be read"), "{error}");
+        assert_eq!(app.current_file_path, second);
+    }
+
+    /// A piped document cannot be read again, so it is kept to go back to.
+    #[test]
+    fn a_piped_document_is_kept_to_go_back_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().canonicalize().unwrap().join("other.md");
+        std::fs::write(&other, "# Other\n").unwrap();
+        let mut app = App::new(
+            crate::parser::parse_markdown("# Piped\n"),
+            "stdin".into(),
+            PathBuf::from(crate::input::STDIN_PATH),
+            Config::default(),
+            ColorMode::Rgb,
+            false,
+        );
+        app.open_picked_file(other).unwrap();
+        app.go_back().unwrap();
+        assert_eq!(app.document.content, "# Piped\n");
     }
 }

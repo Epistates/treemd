@@ -73,6 +73,16 @@ impl App {
 
     /// Rebuild outline items from the tree, optionally adding document overview
     pub(super) fn rebuild_outline_items(&mut self) {
+        // A filter stays on through whatever rebuilds the outline. Only
+        // typing in the search bar applied it, so folding a match, the todo
+        // filter or a reload put the whole outline back under a search bar
+        // that still said filtered, where `n` cycled through every heading
+        // and `q` cleared the search instead of quitting.
+        if self.outline_search.is_on() && !self.search_query.is_empty() {
+            self.outline_items = self.headings_matching_search();
+            return;
+        }
+
         let mut items = Self::flatten_tree(
             &self.tree,
             &self.collapsed_headings,
@@ -733,11 +743,19 @@ impl App {
             self.set_status_message("No bookmark yet: m sets one");
             return;
         };
-        match heading_keys(&self.document).iter().position(|k| *k == key) {
-            Some(index) => {
-                self.reveal_heading(index);
-                self.select_by_heading_index(index);
-            }
+        // The bookmarked heading, or failing that the first of its name.
+        let index = heading_keys(&self.document)
+            .iter()
+            .position(|k| *k == key)
+            .or_else(|| {
+                self.document
+                    .headings
+                    .iter()
+                    .position(|heading| heading.text == key.0)
+            });
+        match index {
+            Some(index) => self.go_to_heading(index),
+            // The whole document, by its entry in the outline.
             None => {
                 self.select_by_text(&key.0);
             }

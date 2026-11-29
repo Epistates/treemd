@@ -363,8 +363,8 @@ impl App {
                 if self.has_unsaved_changes() {
                     self.pending_navigation = Some(PendingNavigation::Back);
                     self.mode = AppMode::ConfirmSaveBeforeNav;
-                } else if self.go_back().is_ok() {
-                    self.update_content_metrics();
+                } else {
+                    self.go_in_history(false);
                 }
             }
             GoForward => {
@@ -377,8 +377,8 @@ impl App {
                 if self.has_unsaved_changes() {
                     self.pending_navigation = Some(PendingNavigation::Forward);
                     self.mode = AppMode::ConfirmSaveBeforeNav;
-                } else if self.go_forward().is_ok() {
-                    self.update_content_metrics();
+                } else {
+                    self.go_in_history(true);
                 }
             }
             OpenInEditor => {
@@ -717,25 +717,28 @@ impl App {
         }
     }
 
+    /// Go back in the file history, or forward, and say so when the file
+    /// can no longer be read. That used to do nothing, without a word.
+    fn go_in_history(&mut self, forward: bool) {
+        let gone = if forward {
+            self.go_forward()
+        } else {
+            self.go_back()
+        };
+        match gone {
+            Ok(()) => self.update_content_metrics(),
+            Err(error) => self.status_message = Some(format!("✗ {error}")),
+        }
+    }
+
     /// Execute the pending navigation action
-    // Suggested guard collapse would call go_back/go_forward inside match guards
-    // (side effects in guards) — keep the explicit ifs.
-    #[allow(clippy::collapsible_match)]
     pub(super) fn execute_pending_navigation(&mut self) {
         let nav = self.pending_navigation.take();
         self.mode = AppMode::Normal;
 
         match nav {
-            Some(PendingNavigation::Back) => {
-                if self.go_back().is_ok() {
-                    self.update_content_metrics();
-                }
-            }
-            Some(PendingNavigation::Forward) => {
-                if self.go_forward().is_ok() {
-                    self.update_content_metrics();
-                }
-            }
+            Some(PendingNavigation::Back) => self.go_in_history(false),
+            Some(PendingNavigation::Forward) => self.go_in_history(true),
             Some(PendingNavigation::LoadFile(path, anchor)) => {
                 // Call internal load_file_internal that skips the unsaved check
                 if let Err(e) = self.load_file_internal(&path, anchor.as_deref()) {

@@ -140,9 +140,8 @@ impl App {
         // Re-index interactive elements
         self.reindex_interactive_elements();
 
-        // Restore scroll position (clamped to valid range)
-        self.content_scroll = saved_scroll.min(self.max_content_scroll());
-        self.content_scroll_state = self.content_scroll_state.position(self.content_scroll);
+        // Restore scroll position
+        self.restore_scroll(saved_scroll);
 
         // Restore interactive element selection if still valid
         if let Some(idx) = saved_element_idx
@@ -189,9 +188,8 @@ impl App {
     /// outline is a popup over all of it.
     pub(super) fn current_section_range(&self) -> std::ops::Range<usize> {
         let content = &self.document.content;
-        let index = match self.selected_heading_index() {
-            Some(index) if !self.outline_popup && index < self.document.headings.len() => index,
-            _ => return 0..content.len(),
+        let Some(index) = self.shown_heading_index() else {
+            return 0..content.len();
         };
         let end = self.document.section_end(index);
         let start = self.document.body_start(index).min(end);
@@ -209,15 +207,10 @@ impl App {
         // Exclusive upper bound in the same 0-indexed line space as
         // `line_of_offset` (newline count), so start/end/total never disagree.
         let total = self.line_of_offset(self.document.content.len()) + 1;
-        if self.outline_popup {
-            return (0, total);
-        }
-        let Some(idx) = self.selected_heading_index() else {
+        let Some(idx) = self.shown_heading_index() else {
             return (0, total);
         };
-        let Some(heading) = self.document.headings.get(idx) else {
-            return (0, total);
-        };
+        let heading = &self.document.headings[idx];
         let start = self.line_of_offset(heading.offset);
         let end = self.document.headings[idx + 1..]
             .iter()
@@ -819,5 +812,36 @@ mod save_tests {
         app.undo_last_edit().unwrap();
         assert_eq!(app.document.content, original);
         assert!(app.pending_edits.is_empty());
+    }
+
+    /// The scroll is in rows of the wrapped text. After a reload it was held
+    /// to the number of lines in the source, so a section of a few long
+    /// paragraphs, many rows from few lines, went back to its top.
+    #[test]
+    fn a_reload_keeps_the_view_where_it_was_in_wrapped_text() {
+        let paragraph = "word ".repeat(400);
+        let original = format!("# A\n\n{paragraph}\n\n{paragraph}\n");
+        let (_dir, path, mut app) = file_app(&original);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut draw = |app: &mut App| {
+            terminal
+                .draw(|frame| crate::tui::ui::render(frame, app))
+                .unwrap();
+        };
+        draw(&mut app);
+        assert!(
+            app.max_content_scroll() > 40,
+            "{}",
+            app.max_content_scroll()
+        );
+        app.content_scroll = 40;
+        draw(&mut app);
+
+        std::fs::write(&path, format!("{original}\nadded elsewhere\n")).unwrap();
+        assert!(app.reload_current_file().unwrap());
+        app.update_content_metrics();
+        draw(&mut app);
+        assert_eq!(app.content_scroll, 40);
     }
 }

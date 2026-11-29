@@ -62,6 +62,12 @@ impl App {
     }
 
     pub fn toggle_search(&mut self) {
+        // The filter is over the outline, so the outline has to be showing:
+        // with the popup closed it filtered, and selected in, a list nobody
+        // could see.
+        if self.outline_popup && !self.show_outline {
+            self.open_outline_popup();
+        }
         match self.outline_search {
             // If actively typing in search, toggle it off (clear and hide)
             OutlineSearch::Typing => {
@@ -122,42 +128,45 @@ impl App {
         }
     }
 
+    /// The outline's rows under the search bar's query: every heading
+    /// whose text holds it.
+    pub(super) fn headings_matching_search(&self) -> Vec<OutlineItem> {
+        // Filter by search query, but always include overview entry if applicable
+        let query_lower = self.search_query.to_lowercase();
+        let has_preamble = Self::has_preamble_content(&self.document);
+
+        // Every heading, collapsed parents or not: a match under a
+        // collapsed heading was not found at all.
+        let mut items: Vec<OutlineItem> = Self::flatten_tree(&self.tree, &HashSet::new(), &[])
+            .into_iter()
+            .filter(|item| item.text.to_lowercase().contains(&query_lower))
+            .collect();
+
+        // Add overview entry if it matches the search or if document has preamble
+        if (has_preamble || self.document.headings.is_empty())
+            && DOCUMENT_OVERVIEW.to_lowercase().contains(&query_lower)
+        {
+            items.insert(
+                0,
+                OutlineItem {
+                    level: 0,
+                    text: DOCUMENT_OVERVIEW.to_string(),
+                    expanded: true,
+                    has_children: !self.tree.is_empty(),
+                    heading_index: None,
+                },
+            );
+        }
+        items
+    }
+
     pub fn filter_outline(&mut self) {
         // Save current selection
         let current_idx = self.selected_heading_index();
         let current_selection = self.selected_heading_text().map(|s| s.to_string());
 
-        if self.search_query.is_empty() {
-            // Reset to full tree with overview entry
-            self.rebuild_outline_items();
-        } else {
-            // Filter by search query, but always include overview entry if applicable
-            let query_lower = self.search_query.to_lowercase();
-            let has_preamble = Self::has_preamble_content(&self.document);
-
-            // Every heading, collapsed parents or not: a match under a
-            // collapsed heading was not found at all.
-            self.outline_items = Self::flatten_tree(&self.tree, &HashSet::new(), &[])
-                .into_iter()
-                .filter(|item| item.text.to_lowercase().contains(&query_lower))
-                .collect();
-
-            // Add overview entry if it matches the search or if document has preamble
-            if (has_preamble || self.document.headings.is_empty())
-                && DOCUMENT_OVERVIEW.to_lowercase().contains(&query_lower)
-            {
-                self.outline_items.insert(
-                    0,
-                    OutlineItem {
-                        level: 0,
-                        text: DOCUMENT_OVERVIEW.to_string(),
-                        expanded: true,
-                        has_children: !self.tree.is_empty(),
-                        heading_index: None,
-                    },
-                );
-            }
-        }
+        // The whole outline, or under a query the headings that match it.
+        self.rebuild_outline_items();
 
         // Try to restore previous selection, otherwise select first item
         if !self.outline_items.is_empty() {
@@ -445,5 +454,44 @@ mod tests {
         app.toggle_help();
         assert_eq!(app.text_input(), None);
         assert!(!app.apply_text_input_paste("b"));
+    }
+
+    /// An applied filter was dropped by anything that rebuilt the outline,
+    /// folding a match or the todo filter, while the search bar stayed up.
+    #[test]
+    fn an_applied_filter_survives_a_rebuild_of_the_outline() {
+        let mut app = App::new(
+            crate::parser::parse_markdown(
+                "# Alpha\n\n## Alphabet\n\n- [ ] task\n\n# Beta\n\n## Gamma\n",
+            ),
+            "t.md".into(),
+            std::path::PathBuf::from("t.md"),
+            Config::default(),
+            ColorMode::Rgb,
+            false,
+        );
+        app.execute_action(Action::EnterSearchMode);
+        app.search_query = "alph".to_string();
+        app.filter_outline();
+        app.execute_action(Action::ConfirmAction);
+        assert_eq!(app.outline_search, OutlineSearch::Applied);
+        assert_eq!(outline(&app), ["Alpha", "Alphabet"]);
+
+        // Enter on a match folds it, which rebuilds the outline.
+        app.execute_action(Action::ToggleExpand);
+        assert_eq!(outline(&app), ["Alpha", "Alphabet"]);
+        app.execute_action(Action::ToggleTodoFilter);
+        assert_eq!(outline(&app), ["Alpha", "Alphabet"]);
+        app.execute_action(Action::ToggleTodoFilter);
+
+        // Another document is another outline: the filter goes with the
+        // one it was over.
+        app.load_document(
+            crate::parser::parse_markdown("# Other\n"),
+            "o.md".into(),
+            std::path::PathBuf::from("o.md"),
+        );
+        assert_eq!(app.outline_search, OutlineSearch::Off);
+        assert_eq!(outline(&app), ["Other"]);
     }
 }

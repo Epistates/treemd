@@ -276,6 +276,9 @@ pub struct App {
     /// Set when the selected element should be scrolled into view once the
     /// frame being drawn has laid the section out.
     pending_element_scroll: bool,
+    /// The row to put the view back on once the section is laid out, after
+    /// a reload or a return to a file.
+    pending_scroll_restore: Option<usize>,
     /// Hash of the file as treemd last read or wrote it. A save checks the
     /// disk against this first, so an edit made elsewhere since then is not
     /// silently overwritten by the in-memory copy.
@@ -571,6 +574,7 @@ impl App {
             content_cache: Default::default(),
             content_view: Default::default(),
             pending_element_scroll: false,
+            pending_scroll_restore: None,
             disk_hash,
             link_root,
             links_in_view: Vec::new(),
@@ -687,6 +691,25 @@ impl App {
     pub fn max_content_scroll(&self) -> usize {
         self.content_height
             .saturating_sub(self.content_viewport_height as usize)
+    }
+
+    /// Put the view back on `row` once the section is laid out again.
+    ///
+    /// The scroll is in rows of the wrapped text, which exist only once a
+    /// frame has laid the section out. Restored at once, after a reload or
+    /// on going back to a file, it was held to the number of lines in the
+    /// source, so in a section of long paragraphs the view jumped up, to
+    /// the top when the paragraphs were few.
+    pub(crate) fn restore_scroll(&mut self, row: usize) {
+        self.pending_scroll_restore = Some(row);
+    }
+
+    /// Apply a scroll asked for by [`Self::restore_scroll`], against the
+    /// layout of the frame being drawn.
+    pub(crate) fn apply_scroll_restore(&mut self) {
+        if let Some(row) = self.pending_scroll_restore.take() {
+            self.content_scroll = row.min(self.max_content_scroll());
+        }
     }
 
     /// Scroll content down by one line
@@ -1140,10 +1163,36 @@ impl App {
         self.document.content[self.current_section_range()].to_string()
     }
 
+    /// The heading whose section the content pane shows, by its index in
+    /// the document: the selected one, or none when the pane shows the whole
+    /// document, which with the outline a popup it always does, whatever is
+    /// selected in the popup.
+    ///
+    /// Everything that reads or edits the text on screen asks here. Asking
+    /// for the selection instead, with a heading left selected under the
+    /// whole document, a task outside that heading was "not found", a table
+    /// was counted from the wrong line, and frontmatter came out of hiding.
+    pub(crate) fn shown_heading_index(&self) -> Option<usize> {
+        if self.outline_popup {
+            return None;
+        }
+        self.selected_heading_index()
+            .filter(|&index| index < self.document.headings.len())
+    }
+
     /// Get the source line number (1-indexed) for the currently selected heading.
     ///
     /// Returns None if no heading is selected or if the selection is the document overview.
     pub fn selected_heading_source_line(&self) -> Option<u32> {
+        // Over the whole document, the heading the top of the screen is in.
+        if self.outline_popup && !self.show_outline {
+            let line = self
+                .heading_at_row(self.content_scroll)
+                .and_then(|index| self.document.headings.get(index))
+                .map_or(1, |heading| self.line_of_offset(heading.offset) + 1);
+            return u32::try_from(line).ok();
+        }
+
         let selected_text = self.selected_heading_text()?;
 
         // Document overview doesn't have a source line
@@ -1166,7 +1215,7 @@ impl App {
     /// line or more above the element.
     fn displayed_text_first_line(&self) -> usize {
         let content = &self.document.content;
-        let start = match self.selected_heading_index() {
+        let start = match self.shown_heading_index() {
             Some(index) => {
                 let end = self.document.section_end(index);
                 let body = self.document.body_start(index).min(end);
@@ -1275,7 +1324,7 @@ impl App {
     /// with frontmatter. Applied to a section, it took a section opening
     /// with a `---` rule for frontmatter and hid it up to the next rule.
     fn frontmatter_filter_active(&self) -> bool {
-        self.should_hide_frontmatter() && self.selected_heading_index().is_none()
+        self.should_hide_frontmatter() && self.shown_heading_index().is_none()
     }
 
     /// Whether LaTeX is filtered from this document: `hide_latex` is on and

@@ -519,6 +519,7 @@ fn render_content(frame: &mut Frame, app: &mut App, area: Rect, targets: &mut Ta
     // on changed, so a frame that only scrolls slices rows out of it.
     let view = content_view(app, &theme, text_area.width);
     app.content_height = view.rows.len();
+    app.apply_scroll_restore();
     app.apply_element_scroll();
     app.apply_popup_scroll();
 
@@ -1636,6 +1637,7 @@ fn render_markdown_with_blocks(
 ) -> Rendered {
     let mut lines = Vec::new();
     let mut regions: Vec<Region> = Vec::new();
+    let mut headings = Vec::new();
 
     // Parse content into structured blocks
     let blocks = parse_content(content, 0);
@@ -1658,8 +1660,9 @@ fn render_markdown_with_blocks(
                 level,
                 content,
                 inline,
-                ..
+                anchor,
             } => {
+                headings.push((lines.len(), *level, anchor.clone()));
                 // Render sub-heading with appropriate styling
                 let mut formatted = if !inline.is_empty() {
                     render_inline_elements(inline, theme, selected_inline_idx)
@@ -2441,6 +2444,7 @@ fn render_markdown_with_blocks(
         lines,
         block_lines,
         regions,
+        headings,
     }
 }
 

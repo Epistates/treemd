@@ -27,6 +27,8 @@ pub struct Rendered {
     pub block_lines: Vec<usize>,
     /// Where each interactive element was drawn, for the mouse to find it.
     pub regions: Vec<Region>,
+    /// Each top-level heading drawn: its line, its level and its anchor.
+    pub headings: Vec<(usize, usize, Option<String>)>,
 }
 
 /// Where the renderer drew an interactive element, in its own lines.
@@ -151,6 +153,8 @@ pub struct ContentView {
     /// For each row, the line it belongs to and the byte offset into that
     /// line's text where it starts.
     pub row_origin: Vec<(usize, usize)>,
+    /// Each top-level heading drawn: its line, its level and its anchor.
+    pub headings: Vec<(usize, usize, Option<String>)>,
     /// The elements that take a click anywhere on their lines, or by cell.
     blocks: Vec<Region>,
     /// The elements drawn inside a line, by the cells they ended up in once
@@ -177,9 +181,11 @@ impl ContentView {
             lines,
             block_lines,
             regions,
+            headings,
         } = rendered;
         let mut view = Self {
             block_lines,
+            headings,
             ..Self::default()
         };
 
@@ -548,7 +554,7 @@ mod tests {
             Rendered {
                 lines,
                 block_lines: vec![0, 3],
-                regions: Vec::new(),
+                ..Rendered::default()
             },
             40,
         );
