@@ -114,7 +114,7 @@ readme-images: (screenshots "target/screenshots")
     #!/usr/bin/env bash
     set -euo pipefail
     dir=target/screenshots
-    rsvg-convert -z 2 "$dir/OceanDark-normal.svg" -o "$dir/hero.png"
+    rsvg-convert -z 2 "$dir/hero.svg" -o "$dir/hero.png"
     magick "$dir/hero.png" -strip +dither -colors 256 PNG8:assets/screenshot.png
     tiles=()
     for theme in Nord:Nord Dracula:Dracula Gruvbox:Gruvbox \

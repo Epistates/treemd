@@ -11,9 +11,10 @@
 #
 # A compromised release of someone else's crate is usually found and yanked
 # within days, so a release waits a week for each new version. The crates we
-# publish ourselves are exempt. A security fix taken early is named in
-# COOLDOWN_ALLOW, as `name@version`, several separated by spaces, and in the
-# commit message that takes it.
+# publish ourselves are exempt. A version taken early, a security fix or one
+# whose changes have been read, is listed in `reviewed` below, with the
+# reason in the commit that adds it. COOLDOWN_ALLOW adds more for one run.
+# Both take `name@version`, several separated by spaces.
 #
 # Needs curl and jq.
 set -euo pipefail
@@ -21,7 +22,8 @@ set -euo pipefail
 days=7
 # The crates Epistates publishes, as shell patterns.
 own='turbovault-* opensesame'
-allowed=${COOLDOWN_ALLOW:-}
+reviewed='toml_parser@1.1.7+spec-1.1.0'
+allowed="$reviewed ${COOLDOWN_ALLOW:-}"
 
 cd "$(dirname "$0")/.."
 

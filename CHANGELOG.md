@@ -85,6 +85,7 @@ The mouse now reaches everything the keys do, the query language gains what its 
 - **A 256-color terminal is sent only its 256 colors.** The text on a chip, on the pointer beside a selection and on the current search match was chosen in 24-bit color whatever the terminal
 - **Half-width katakana wraps where the pane ends.** Its sound marks take a cell each on screen and were counted as none, so its rows ran to twice the pane's width and lost their right half
 - **The mermaid status lines and the pointer beside a table's row follow the theme.** The first were a fixed yellow and gray, with `NO_COLOR` too, and the pointer was all but invisible on a dark theme
+- **A warning callout's title can be read.** `[!WARNING]` was drawn in the background color of a search match, between 1.3:1 and 2.5:1 against the page in every theme, and `[!CAUTION]` in a yellow under 3:1 in Catppuccin Latte and Solarized Light. Both take a new theme color, `warning_fg`, held to the 3:1 a heading is, and `[theme]` can set it
 - **Dialogs show their last answer.** Every confirmation was one row too short, so the save and create dialogs never showed `Cancel`
 - **Moving the mouse no longer redraws the screen.** Every cell the pointer crossed drew a full frame
 - **Quitting with the mouse moving leaves nothing on the command line.** The terminal goes on reporting the pointer until it has read the request to stop, and what it sent meanwhile was left for the shell, which printed it: `35;104;23M` after `q`. An editor opened with `e` and the shell after Ctrl+Z were given the same. It is read and thrown away before the terminal is handed back
@@ -96,9 +97,13 @@ The mouse now reaches everything the keys do, the query language gains what its 
 - **The cell editor's title counts columns from 1**, as the status bar does. It read `column 1` for the second column
 - **The README's own `-s` example works**, and `[editor]`'s `editor_kind` and `args` are in it
 
+### Documentation
+
+- **The README covers this release**, with a new screenshot, and says how to turn on PowerShell and elvish completions, which already worked
+
 ### Internal
 
-- **`just release-preflight` checks how old each new dependency version is.** No crate version published in the last seven days goes into a release, which gives a compromised release of a dependency time to be found and yanked. `scripts/dependency-cooldown.sh` looks up every version that is new since the last tag. `toml_parser` is held at 1.1.6 for this release
+- **`just release-preflight` checks how old each new dependency version is.** No crate version published in the last seven days goes into a release, which gives a compromised release of a dependency time to be found and yanked. `scripts/dependency-cooldown.sh` looks up every version that is new since the last tag. A version taken before its seven days, once its changes have been read, is listed in the script, as `toml_parser` 1.1.7 is for this release
 
 ## [0.11.0] - 2026-11-16
 

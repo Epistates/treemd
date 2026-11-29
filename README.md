@@ -16,6 +16,7 @@ shell the same view: list, extract and query any part of a document with a
 - **Outline navigation**: fold, filter and jump between headings; the content follows.
 - **Rich rendering**: syntax highlighting for 50+ languages, tables, task lists, callouts, images and Mermaid diagrams in terminals that support them.
 - **Interactive mode**: toggle checkboxes, edit table cells, follow links and copy any element, writing changes back to the file.
+- **The mouse throughout**: click anything the keys act on, and drag the scrollbars and the border between the panes.
 - **Seventeen themes**, light ones included, each held to WCAG contrast, plus a no-color mode.
 - **A CLI for scripts and agents**: heading lists with line ranges, section extraction, JSON output and a query language.
 - **Remote documents**: `treemd github:owner/repo` or any markdown URL.
@@ -57,6 +58,17 @@ Shell completions, which offer only markdown files and directories:
 ```sh
 treemd --setup-completions   # bash, zsh or fish, set up interactively
 treemd --man-page > treemd.1 # the man page, for packagers
+```
+
+PowerShell and elvish completions work too. Add the line for your shell to
+your PowerShell profile (`$PROFILE`) or to elvish's `rc.elv`:
+
+```powershell
+$env:COMPLETE = "powershell"; treemd | Out-String | Invoke-Expression; Remove-Item Env:\COMPLETE
+```
+
+```elvish
+eval (E:COMPLETE=elvish treemd | slurp)
 ```
 
 ## Quick start
@@ -120,7 +132,7 @@ Every key can be remapped, see [Keybindings](#keybindings).
 | `Enter` / `Space` | Fold or unfold |
 | `h` / `l`, `←` / `→` | Fold (or go to the parent) / unfold |
 | `w` | Hide or show the outline |
-| `[` / `]` | Outline width: 20%, 30% or 40% |
+| `[` / `]` | Outline width: 20%, 30% or 40%; drag the border for any other |
 | `#` | Show or hide the `#` level markers |
 | `T` | Only headings with open todos (`Esc` clears it) |
 
@@ -237,7 +249,8 @@ and as half blocks where there isn't one. `Enter` on one in interactive mode
 shows it full screen, and animated GIFs play. On Linux and macOS, Mermaid
 diagrams render as images too, in the theme's light or dark colors, and
 scroll with the text. `--no-images` or `images.enabled = false` turns
-images off.
+images off. An image that isn't drawn is named by its alt text where it stands,
+and a Mermaid diagram that isn't drawn shows its source.
 
 ## Themes
 
@@ -302,7 +315,8 @@ treemd --count README.md            # headings per level
 treemd -l -o json README.md         # the whole document as JSON
 ```
 
-`-s` takes a heading's full text, in any case. The line ranges from `-n` make
+`-s` takes a heading's full text, in any case. When several headings share
+it, `-s` prints the first and names the others' lines on stderr. The line ranges from `-n` make
 treemd a good first step for an LLM or a script reading a large file: list the
 headings, then read only the lines of the section that matters.
 
@@ -324,6 +338,9 @@ treemd -q '.code[rust]' doc.md                  # Rust code blocks
 treemd -q '.h2[Install] | .code' doc.md         # code inside one section
 treemd -q '.h1 > .h2' doc.md                    # direct children
 treemd -q '.link | url' doc.md                  # every link target
+treemd -q '.h[/Chapter \d+/]' doc.md            # headings matching a regex
+treemd -q '.h1[0] | children | text' doc.md     # the headings directly under one
+treemd -q '.fm.title' doc.md                    # a front matter field, YAML or TOML
 treemd -q '.h | select(contains("API")) | text' doc.md
 treemd -q '. | stats' doc.md                    # counts of everything
 ```
@@ -331,7 +348,9 @@ treemd -q '. | stats' doc.md                    # counts of everything
 Selectors are `.h`, `.h1` to `.h6`, `.code`, `.link`, `.img`, `.table`,
 `.list`, `.blockquote` and more. Functions like `count`, `first`, `sort_by` and
 `join` see everything a selector returns at once, and a selector piped from a
-heading looks only inside that heading's section.
+heading looks only inside that heading's section. A filter between slashes is
+a regex, and `parent`, `children`, `siblings`, `next`, `prev` and
+`descendants` walk the outline from a heading.
 
 `--query-output` picks `plain` (the default), `json`, `json-pretty`, `jsonl`,
 `md` or `tree`. The JSON formats always print an array, `[]` when nothing
@@ -348,6 +367,7 @@ treemd https://example.com/guide.md   # any markdown URL
 treemd github:owner/repo              # a repository's README
 curl -s https://example.com/doc.md | treemd -q '.h2'
 cat notes.md | treemd                 # the TUI reads a pipe too
+treemd - < notes.md                   # so does `-`
 ```
 
 A piped document could come from anywhere, so its links and images stay inside
@@ -379,7 +399,7 @@ theme = "OceanDark"             # see Themes; "auto" follows the terminal's back
 theme_light = "GitHubLight"     # the theme "auto" picks on a light background
 theme_dark = "OceanDark"        # ... on a dark one, or when the terminal does not say
 code_theme = "auto"             # follows the theme; or a syntect theme name
-outline_width = 30              # 20, 30 or 40
+outline_width = 30              # percent of the screen, 10 to 80
 outline_heading_markers = true  # the # markers in the outline
 outline_popup = false           # the outline as a popup over the whole document
 tree_style = "compact"          # "compact" or "spaced", for --tree
@@ -390,7 +410,7 @@ color_mode = "auto"             # "auto", "rgb", "256" or "none"
 [content]
 hide_frontmatter = true         # hide YAML (or TOML) frontmatter
 hide_latex = true               # hide $...$, $$...$$ and \begin{...}
-latex_aggressive = true         # also drop every line starting with \
+latex_aggressive = true         # also drop each line starting with \, outside code
 code_fences = "full"            # "full", "label" or "none"
 slug_style = "treemd"           # "treemd" or "github"
 
@@ -406,8 +426,9 @@ editor = "nvim"                 # instead of $VISUAL / $EDITOR
 trust_piped_documents = false
 ```
 
-A keybinding that names an unknown key, action or mode is skipped and reported in
-the status bar; the rest of the file still applies.
+A value treemd can't read, or a keybinding that names an unknown key, action or
+mode, is skipped and reported in the status bar; the rest of the file still
+applies.
 
 To override any of these for one run:
 
@@ -476,7 +497,7 @@ search_match_bg = { rgb = [100, 100, 50] }
 | Borders and selection | `border_focused`, `border_unfocused`, `selection_bg`, `selection_fg`, `selection_indicator_fg`, `selection_indicator_bg`, `scrollbar_fg` |
 | Bars | `title_bar_fg`, `status_bar_bg`, `status_bar_fg`, `footer_bg` |
 | Code | `inline_code_fg`, `inline_code_bg`, `code_fence`, `code_block_bg` |
-| Quotes and tables | `blockquote_border`, `blockquote_fg`, `table_border` |
+| Quotes, callouts and tables | `blockquote_border`, `blockquote_fg`, `warning_fg`, `table_border` |
 | Links | `link_fg`, `link_selected_bg`, `link_selected_fg` |
 | Search | `search_match_bg`, `search_match_fg`, `search_current_bg`, `search_current_fg` |
 | Help and popups | `help_key_bg`, `help_key_fg`, `help_desc_fg` |
