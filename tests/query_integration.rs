@@ -1331,3 +1331,74 @@ fn a_long_chain_inside_deep_nesting_is_an_error_not_an_abort() {
         .join()
         .unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Constructs the guide used to list as not implemented
+// ---------------------------------------------------------------------------
+
+/// `{level, text}` failed with `Expected ':', found ','`. A key on its own
+/// is short for the value of that name, as in jq.
+#[test]
+fn a_key_on_its_own_in_an_object_takes_the_value_of_that_name() {
+    assert_eq!(
+        json(GUIDE, ".h1 | {level, text}"),
+        [
+            r#"{"level":1,"text":"Title"}"#,
+            r#"{"level":1,"text":"Second"}"#
+        ]
+    );
+    // Mixed with written-out pairs, and a single key.
+    assert_eq!(
+        json(GUIDE, ".h3 | {text, up: .parent.text, level}"),
+        [r#"{"text":"Prereqs","up":"Install","level":3}"#]
+    );
+    assert_eq!(json(GUIDE, ".link | {url}").len(), 2);
+    assert_eq!(json(GUIDE, r#".fm | {"title"}"#), [r#"{"title":"Demo"}"#]);
+    // It means what `.name` means, so a selector's name selects.
+    assert_eq!(
+        json(GUIDE, ".h2[Install] | {text, code}"),
+        json(GUIDE, ".h2[Install] | {text: .text, code: .code}")
+    );
+    assert_eq!(
+        run(GUIDE, ".h2[Install] | {text, code} | .code[] | lang"),
+        ["rust", "sh"]
+    );
+    assert_eq!(
+        json(GUIDE, ".h2[Usage] | {text, table} | .table | type"),
+        [r#""table""#]
+    );
+    // A property the input does not have is the error it always was.
+    run_err(GUIDE, ".h1 | {level, nme}");
+    // And a key still needs a `:` before a value.
+    run_err(GUIDE, ".h1 | {level .level}");
+}
+
+/// `(.h1, .h2) | text` failed with `Expected ')', found ','`. A comma in
+/// parentheses yields what each side does, in turn, as in jq.
+#[test]
+fn a_comma_inside_parentheses_yields_each_side_in_turn() {
+    assert_eq!(
+        run(GUIDE, "(.h1, .h3) | text"),
+        ["Title", "Second", "Prereqs"]
+    );
+    assert_eq!(run(GUIDE, "(.h3, .h1) | text | count"), ["3"]);
+    assert_eq!(run("", "(1, 2, 3) | . * 2"), ["2", "4", "6"]);
+    assert_eq!(run("", "(1, 2) + (10, 20)"), ["11", "12", "21", "22"]);
+    assert_eq!(run("", "[(1, 2), 3] | count"), ["3"]);
+    // A side that yields an array yields it as one value.
+    assert_eq!(json("", "([1, 2], [3])"), ["[1,2]", "[3]"]);
+    // A side that yields nothing adds nothing.
+    assert_eq!(run(GUIDE, "(.h5, .h3) | text"), ["Prereqs"]);
+    assert_eq!(run(GUIDE, "(.h5, .h6) | text"), NOTHING);
+    // Each side is a whole pipeline.
+    assert_eq!(
+        run(GUIDE, "(.h3 | text, .code | lang)"),
+        ["Prereqs", "rust", "sh"]
+    );
+    assert_eq!(
+        run(GUIDE, r#".h3 | select((.text, .level) == 3) | text"#),
+        ["Prereqs"]
+    );
+    // Parentheses around one expression are grouping, as before.
+    assert_eq!(run("", "(1 + 2) * 3"), ["9"]);
+}

@@ -742,13 +742,44 @@ fn parse_primary_expr(p: &mut Parser) -> Result<Expr, QueryError> {
 
     // Parenthesized expression
     if p.matches(&[TokenKind::LParen]) {
-        let expr = parse_piped_expr(p)?;
+        let mut listed = vec![parse_piped_expr(p).map(Expr::from)?];
+        let mut tallest = p.height;
+        while p.matches(&[TokenKind::Comma]) {
+            listed.push(parse_piped_expr(p).map(Expr::from)?);
+            tallest = tallest.max(p.height);
+        }
         let end_span = p.current_span();
         p.expect(&TokenKind::RParen)?;
+        let span = span.merge(end_span);
+
+        // `(a, b)` yields what `a` does and then what `b` does, as in jq.
+        // That is the array of both, iterated, which the evaluator already
+        // has: `[a, b][]`.
+        let expr = if listed.len() > 1 {
+            p.built_on(tallest)?;
+            p.built_on(p.height + 1)?;
+            Expr::Function {
+                name: "_index".to_string(),
+                args: vec![
+                    Expr::Array {
+                        elements: listed,
+                        span,
+                    },
+                    Expr::Literal {
+                        value: Literal::Null,
+                        span,
+                    },
+                ],
+                span,
+            }
+        } else {
+            listed.remove(0)
+        };
+
         p.built_on(p.height)?;
         return Ok(Expr::Group {
-            expr: Box::new(Expr::from(expr)),
-            span: span.merge(end_span),
+            expr: Box::new(expr),
+            span,
         });
     }
 
@@ -850,6 +881,21 @@ fn parse_primary_expr(p: &mut Parser) -> Result<Expr, QueryError> {
         span,
         p.source.to_string(),
     ))
+}
+
+/// What `.name` with nothing after it means: a selector when `name` is one
+/// and is not quoted, and a key or property otherwise.
+fn named(name: String, quoted: bool, span: Span) -> Expr {
+    match ElementKind::from_str(&name) {
+        Some(kind) if !quoted => Expr::Element {
+            kind,
+            name,
+            filters: Vec::new(),
+            index: None,
+            span,
+        },
+        _ => Expr::Property { name, span },
+    }
 }
 
 /// The name after a `.`: an identifier, or a quoted key (`.fm."my-key"`).
@@ -1031,12 +1077,13 @@ fn parse_object_literal(p: &mut Parser, start_span: Span) -> Result<Expr, QueryE
     if !p.check(&TokenKind::RBrace) {
         loop {
             // Key: identifier or string
-            let key = if let TokenKind::String(s) = p.current_kind().clone() {
+            let key_span = p.current_span();
+            let (key, quoted) = if let TokenKind::String(s) = p.current_kind().clone() {
                 p.advance();
-                s
+                (s, true)
             } else if let TokenKind::Ident(s) = p.current_kind().clone() {
                 p.advance();
-                s
+                (s, false)
             } else {
                 return Err(QueryError::new(
                     QueryErrorKind::UnexpectedToken {
@@ -1048,11 +1095,16 @@ fn parse_object_literal(p: &mut Parser, start_span: Span) -> Result<Expr, QueryE
                 ));
             };
 
-            // Colon
-            p.expect(&TokenKind::Colon)?;
-
-            // Value
-            let value = parse_piped_expr(p).map(Expr::from)?;
+            // A key on its own takes the value of that name from the
+            // input, as in jq: `{level, text}` is
+            // `{level: .level, text: .text}`.
+            let value = if matches!(p.current_kind(), TokenKind::Comma | TokenKind::RBrace) {
+                p.height = 1;
+                named(key.clone(), quoted, key_span)
+            } else {
+                p.expect(&TokenKind::Colon)?;
+                parse_piped_expr(p).map(Expr::from)?
+            };
             tallest = tallest.max(p.height);
             pairs.push((key, value));
 
