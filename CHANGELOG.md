@@ -96,6 +96,10 @@ The mouse now reaches everything the keys do, the query language gains what its 
 - **The cell editor's title counts columns from 1**, as the status bar does. It read `column 1` for the second column
 - **The README's own `-s` example works**, and `[editor]`'s `editor_kind` and `args` are in it
 
+### Internal
+
+- **`just release-preflight` checks how old each new dependency version is.** No crate version published in the last seven days goes into a release, which gives a compromised release of a dependency time to be found and yanked. `scripts/dependency-cooldown.sh` looks up every version that is new since the last tag. `toml_parser` is held at 1.1.6 for this release
+
 ## [0.11.0] - 2026-11-16
 
 Two opt-in additions and a Mermaid fix. `theme = "auto"` follows the terminal's light or dark background, and `ui.outline_popup = true` swaps the sidebar for a popup over the full-width document. Neither is on by default, so nothing changes until you turn it on. Mermaid diagrams now scroll with the text and stay visible in tmux.
