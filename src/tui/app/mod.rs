@@ -1132,16 +1132,12 @@ impl App {
         }
     }
 
-    /// Get the content for the currently selected section, or the full document if no heading is selected.
+    /// Get the content for the currently selected section, or the full
+    /// document if no heading is selected. In popup mode the content is
+    /// always the whole document: moving in the popup scrolls it instead of
+    /// switching sections.
     fn current_section_content(&self) -> String {
-        // In popup mode the content is always the whole document: moving
-        // in the popup scrolls it instead of switching sections.
-        if self.outline_popup {
-            return self.document.content.clone();
-        }
-        self.selected_heading_index()
-            .and_then(|idx| self.document.extract_section_at_index(idx))
-            .unwrap_or_else(|| self.document.content.clone())
+        self.document.content[self.current_section_range()].to_string()
     }
 
     /// Get the source line number (1-indexed) for the currently selected heading.

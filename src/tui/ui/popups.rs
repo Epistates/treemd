@@ -257,13 +257,13 @@ pub fn render_link_picker(frame: &mut Frame, app: &App, area: Rect, targets: &mu
     let items: Vec<ListItem> = picker
         .filtered_indices
         .iter()
-        .map(|&index| {
-            let link = &app.links_in_view[index];
-            ListItem::new(Line::from(vec![
+        .filter_map(|&index| {
+            let link = app.links_in_view.get(index)?;
+            Some(ListItem::new(Line::from(vec![
                 Span::styled(format!("{:>2} ", index + 1), muted),
                 Span::raw(link.text.clone()),
                 Span::styled(format!("  → {}", link_target(link)), muted),
-            ]))
+            ])))
         })
         .collect();
     let mut state = ListState::default().with_selected(picker.selected);

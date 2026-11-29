@@ -270,7 +270,7 @@ pub fn run(terminal: &mut DefaultTerminal, app: App) -> Result<()> {
                 .as_mut()
                 .is_some_and(|watcher| watcher.check_for_changes())
         };
-        if changed_on_disk && app.has_unsaved_changes() {
+        if changed_on_disk && app.holds_unsaved_work() {
             // Never clobber buffered edits with an external reload. It is
             // remembered and runs once they are saved or undone; dropped,
             // the change never appeared and every later save was refused
@@ -281,7 +281,7 @@ pub fn run(terminal: &mut DefaultTerminal, app: App) -> Result<()> {
                     .to_string(),
             );
             needs_redraw = true;
-        } else if changed_on_disk || (reload_deferred && !app.has_unsaved_changes()) {
+        } else if changed_on_disk || (reload_deferred && !app.holds_unsaved_work()) {
             reload_deferred = false;
             {
                 // Save state before reload
@@ -466,7 +466,9 @@ fn run_action(terminal: &mut DefaultTerminal, app: &mut App, action: Action) -> 
                         }
                         Ok(reloaded) => {
                             if reloaded && had_pending {
-                                app.discard_pending_edits();
+                                // They were made in the document the file
+                                // has just replaced.
+                                app.forget_pending_edits();
                                 app.status_message = Some(
                                     "✓ File reloaded after editing (buffered edits discarded)"
                                         .to_string(),

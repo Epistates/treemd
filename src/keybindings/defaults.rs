@@ -435,11 +435,10 @@ fn add_command_palette_mode(kb: &mut Keybindings) {
     // Execute selected command
     bind(kb, CommandPalette, "Enter", ConfirmAction);
 
-    // Navigation
+    // Navigation. Letters are typed into the query before any binding is
+    // looked up, so `j` and `k`, bound here until 0.12, never did anything.
     bind(kb, CommandPalette, "Down", CommandPaletteNext);
-    bind(kb, CommandPalette, "j", CommandPaletteNext);
     bind(kb, CommandPalette, "Up", CommandPalettePrev);
-    bind(kb, CommandPalette, "k", CommandPalettePrev);
 
     // Autocomplete selected command
     bind(kb, CommandPalette, "Tab", CommandPaletteAutocomplete);

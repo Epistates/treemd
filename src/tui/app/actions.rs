@@ -387,7 +387,7 @@ impl App {
                 // if the editor changed nothing.
                 if self.has_unsaved_changes() {
                     self.status_message = Some(
-                        "Save (:w) or undo (u) the unsaved edits before opening the editor"
+                        "Save (:w) or undo (:u) the unsaved edits before opening the editor"
                             .to_string(),
                     );
                     return ActionResult::Continue;

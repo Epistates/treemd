@@ -2,67 +2,62 @@
 //! table cell editing).
 //!
 //! These functions are kept free of I/O and `App` state so the file-mutation
-//! logic can be unit-tested directly. They preserve the document's original
-//! line endings (LF or CRLF, per line) and the presence/absence of a trailing
-//! newline, and they are code-fence aware so edits never land inside fenced
-//! code blocks that merely look like tables or task lists.
+//! logic can be unit-tested directly. An edit replaces one byte range and
+//! nothing else, so line endings and a missing trailing newline survive it,
+//! and what it edits is found by the parser the app selected it with, so an
+//! edit never lands in fenced code that merely looks like a table or a task
+//! list, or in a table or a task the app does not offer.
 
 use std::ops::Range;
 
-/// Tracks fenced code blocks (``` or ~~~) while scanning lines.
-#[derive(Default)]
-struct FenceTracker {
-    /// Open fence: (fence char, fence length)
-    open: Option<(char, usize)>,
-}
+/// `markdown` with the inside of every `<details>` block blanked out, byte
+/// for byte, so offsets into it are offsets into `markdown`.
+///
+/// turbovault-parser lifts each `<details>` block out before it parses, by
+/// the same scan: from `<details` to the first `</details>` after it. What
+/// is inside belongs to the block, so a table or a task there is not a
+/// top-level one. Read straight through, as pulldown-cmark reads it, they
+/// were counted as top-level, and an edit to the table after a `<details>`
+/// block was written into the table inside it.
+fn without_details(markdown: &str) -> std::borrow::Cow<'_, str> {
+    const CLOSE: &str = "</details>";
 
-impl FenceTracker {
-    /// Feed a line to the tracker. Returns true if the line is *inside* a
-    /// fenced code block (the delimiter lines themselves count as inside).
-    fn feed(&mut self, line: &str) -> bool {
-        let trimmed = line.trim_start();
-        let indent = line.len() - trimmed.len();
-
-        if let Some((ch, len)) = self.open {
-            // A closing fence: same char, at least as long, nothing but the
-            // fence char and trailing whitespace.
-            let run = trimmed.chars().take_while(|&c| c == ch).count();
-            if indent <= 3 && run >= len && trimmed[run..].trim().is_empty() {
-                self.open = None;
-            }
-            true
-        } else {
-            for ch in ['`', '~'] {
-                let run = trimmed.chars().take_while(|&c| c == ch).count();
-                if indent <= 3 && run >= 3 {
-                    // Backtick fences can't have backticks in the info string
-                    if ch == '`' && trimmed[run..].contains('`') {
-                        continue;
-                    }
-                    self.open = Some((ch, run));
-                    return true;
-                }
-            }
-            false
+    let mut masked: Option<String> = None;
+    let mut from = 0;
+    while let Some(open) = markdown[from..].find("<details").map(|at| from + at) {
+        let Some(inside) = markdown[open..].find('>').map(|at| open + at + 1) else {
+            break;
+        };
+        let Some(end) = markdown[inside..]
+            .find(CLOSE)
+            .map(|at| inside + at + CLOSE.len())
+        else {
+            break;
+        };
+        let out = masked.get_or_insert_with(|| String::with_capacity(markdown.len()));
+        out.push_str(&markdown[out.len()..inside]);
+        // The opening tag stays: it is a block of its own where the parser
+        // puts its placeholder, and ends a list or a table the same way.
+        out.extend(markdown[inside..end].bytes().map(|byte| match byte {
+            b'\n' | b'\r' => char::from(byte),
+            _ => ' ',
+        }));
+        from = end;
+    }
+    match masked {
+        Some(mut out) => {
+            out.push_str(&markdown[out.len()..]);
+            out.into()
         }
+        None => markdown.into(),
     }
 }
 
-/// Split a line into (text, line_ending) pairs, preserving each line's own
-/// terminator so edits never normalize line endings.
-fn split_lines_keep_endings(content: &str) -> Vec<(&str, &str)> {
-    content
-        .split_inclusive('\n')
-        .map(|seg| {
-            if let Some(text) = seg.strip_suffix("\r\n") {
-                (text, "\r\n")
-            } else if let Some(text) = seg.strip_suffix('\n') {
-                (text, "\n")
-            } else {
-                (seg, "")
-            }
-        })
-        .collect()
+/// The options turbovault-parser gives pulldown-cmark, so that what is a
+/// table or a task here is what was one when the user selected it.
+fn parser_options() -> pulldown_cmark::Options {
+    use pulldown_cmark::Options;
+    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
 }
 
 /// Byte ranges of the top-level tables in `markdown`, in document order.
@@ -70,18 +65,17 @@ fn split_lines_keep_endings(content: &str) -> Vec<(&str, &str)> {
 /// Located by pulldown-cmark, the parser turbovault-parser runs, with the
 /// same options, so what counts as a table here is what counted as one when
 /// the user selected it: pipe-less rows (`a | b`) included, a table nested in
-/// a list item or a quote excluded, a fence that merely looks like one
-/// skipped. Re-detecting tables with a line heuristic disagreed with the
-/// parser on all three, and an index from one applied to the other edited a
-/// different table.
+/// a list item, a quote or a `<details>` block excluded, a fence that merely
+/// looks like one skipped. Re-detecting tables with a line heuristic
+/// disagreed with the parser on all of these, and an index from one applied
+/// to the other edited a different table.
 fn top_level_tables(markdown: &str) -> Vec<Range<usize>> {
-    use pulldown_cmark::{Event, Options, Parser, Tag};
+    use pulldown_cmark::{Event, Parser, Tag};
 
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let markdown = without_details(markdown);
     let mut depth = 0usize;
     let mut tables = Vec::new();
-    for (event, range) in Parser::new_ext(markdown, options).into_offset_iter() {
+    for (event, range) in Parser::new_ext(&markdown, parser_options()).into_offset_iter() {
         match event {
             Event::Start(Tag::Table(_)) if depth == 0 => {
                 tables.push(range);
@@ -140,7 +134,7 @@ fn line_start(content: &str, line: usize) -> Option<usize> {
 /// `table_index` is the 0-based top-level table counting from line
 /// `section_start_line` (0-indexed), `row` 0 is the header row and the
 /// delimiter row is not counted, `col` is 0-based.
-fn locate_table_cell(
+pub fn table_cell_range(
     content: &str,
     section_start_line: usize,
     table_index: usize,
@@ -181,7 +175,7 @@ fn locate_table_cell(
 
 /// The source text of one table cell, exactly as written between its pipes:
 /// formatting, escapes and surrounding spaces included. See
-/// [`replace_table_cell`] for how the cell is addressed.
+/// [`table_cell_range`] for how the cell is addressed.
 pub fn table_cell_source(
     content: &str,
     section_start_line: usize,
@@ -189,178 +183,97 @@ pub fn table_cell_source(
     row: usize,
     col: usize,
 ) -> Result<String, String> {
-    locate_table_cell(content, section_start_line, table_index, row, col)
+    table_cell_range(content, section_start_line, table_index, row, col)
         .map(|range| content[range].to_string())
 }
 
-/// Replace one table cell's source with `source`, verbatim. Undo uses this
-/// with what [`table_cell_source`] returned, so the cell comes back byte for
-/// byte, escapes and formatting included.
-pub fn replace_table_cell_source(
-    content: &str,
-    section_start_line: usize,
-    table_index: usize,
-    row: usize,
-    col: usize,
-    source: &str,
-) -> Result<String, String> {
-    let range = locate_table_cell(content, section_start_line, table_index, row, col)?;
-    let mut out = String::with_capacity(content.len() + source.len());
+/// `content` with the bytes in `range` replaced by `with`.
+///
+/// Every edit is one of these, and is undone by one: the range the new text
+/// took, replaced by what was there. Undo used to find the cell again by
+/// its table, row and column, which fails once the edit itself has changed
+/// what the parser makes of the table, and the edit was then dropped from
+/// the undo list with its text still in the document.
+pub fn replace_range(content: &str, range: Range<usize>, with: &str) -> String {
+    let mut out = String::with_capacity(content.len() + with.len());
     out.push_str(&content[..range.start]);
-    out.push_str(source);
+    out.push_str(with);
     out.push_str(&content[range.end..]);
-    Ok(out)
+    out
 }
 
-/// Replace a table cell in `content` with `new_value`, padded by a space on
-/// each side.
+/// A table cell's source as it is written for the value `new_value`: padded
+/// by a space on each side. `new_value` must already have its pipes escaped.
+pub fn cell_source_for(new_value: &str) -> String {
+    format!(" {new_value} ")
+}
+
+/// The state character of every top-level task in `markdown`, the space or
+/// `x` between its brackets, by its byte offset, with whether it is checked,
+/// in document order.
 ///
-/// Tables are counted from `section_start_line` (0-indexed), top-level ones
-/// only, the way the parser reports them; fenced code is never a table.
-/// `table_index` is the 0-based table *within the section*, `row` 0 is the
-/// header row (the delimiter row is not counted), `col` is the 0-based
-/// column. `new_value` must already have its pipes escaped.
-pub fn replace_table_cell(
-    content: &str,
-    section_start_line: usize,
-    table_index: usize,
-    row: usize,
-    col: usize,
-    new_value: &str,
-) -> Result<String, String> {
-    replace_table_cell_source(
-        content,
-        section_start_line,
-        table_index,
-        row,
-        col,
-        &format!(" {new_value} "),
-    )
-}
+/// Top-level means an item of a list that is itself at the top level, which
+/// are the tasks the interactive index offers: not a nested item's, not one
+/// in a quote or a `<details>` block. They are found by the parser, not by
+/// reading lines, so a task is whatever the parser took for one.
+pub fn top_level_tasks(markdown: &str) -> Vec<(usize, bool)> {
+    use pulldown_cmark::{Event, Parser, Tag};
 
-/// A task-list line parsed into its components.
-struct TaskLine<'a> {
-    /// Byte offset of the state character inside `[ ]`/`[x]`/`[X]`
-    state_offset: usize,
-    checked: bool,
-    /// Text after the checkbox marker
-    text: &'a str,
-}
-
-/// Parse a task-list line like `- [ ] foo`, `* [x] bar`, `3. [X] baz`.
-fn parse_task_line(line: &str) -> Option<TaskLine<'_>> {
-    let trimmed = line.trim_start();
-    let indent = line.len() - trimmed.len();
-
-    // Bullet: -, *, + or an ordered marker like `3.` / `3)`
-    let after_bullet = if let Some(rest) = trimmed
-        .strip_prefix('-')
-        .or_else(|| trimmed.strip_prefix('*'))
-        .or_else(|| trimmed.strip_prefix('+'))
-    {
-        rest
-    } else {
-        let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
-        if digits == 0 {
-            return None;
-        }
-        let rest = &trimmed[digits..];
-        rest.strip_prefix('.').or_else(|| rest.strip_prefix(')'))?
-    };
-
-    let spaces = after_bullet.len() - after_bullet.trim_start().len();
-    if spaces == 0 {
-        return None;
-    }
-    let marker = after_bullet.trim_start();
-
-    let mut chars = marker.chars();
-    if chars.next() != Some('[') {
-        return None;
-    }
-    let state = chars.next()?;
-    if chars.next() != Some(']') {
-        return None;
-    }
-    let checked = match state {
-        ' ' => false,
-        'x' | 'X' => true,
-        _ => return None,
-    };
-    // Marker must be followed by whitespace or end of line
-    let after_marker = &marker[3..];
-    if !after_marker.is_empty() && !after_marker.starts_with([' ', '\t']) {
-        return None;
-    }
-
-    let state_offset = indent + (trimmed.len() - marker.len()) + 1;
-    Some(TaskLine {
-        state_offset,
-        checked,
-        text: after_marker.trim(),
-    })
-}
-
-/// Toggle the `occurrence`-th checkbox (0-based) within `line_range`
-/// (0-indexed, end-exclusive) whose stripped text equals `target_text` and
-/// whose current state equals `current_checked`.
-///
-/// `strip` is applied to each candidate line's text before comparison
-/// (the caller passes its inline-markdown stripper).
-pub fn toggle_checkbox(
-    content: &str,
-    line_range: (usize, usize),
-    target_text: &str,
-    current_checked: bool,
-    occurrence: usize,
-    strip: impl Fn(&str) -> String,
-) -> Result<String, String> {
-    let lines = split_lines_keep_endings(content);
-    let mut out = String::with_capacity(content.len());
-    let mut fences = FenceTracker::default();
-    let mut seen = 0usize;
-    let mut toggled = false;
-
-    for (idx, (text, ending)) in lines.iter().enumerate() {
-        let in_fence = fences.feed(text);
-        let in_range = idx >= line_range.0 && idx < line_range.1;
-
-        if !toggled
-            && !in_fence
-            && in_range
-            && let Some(task) = parse_task_line(text)
-            && task.checked == current_checked
-            && strip(task.text) == target_text
-        {
-            if seen == occurrence {
-                let new_state = if current_checked { ' ' } else { 'x' };
-                out.push_str(&text[..task.state_offset]);
-                out.push(new_state);
-                out.push_str(&text[task.state_offset + 1..]);
-                out.push_str(ending);
-                toggled = true;
-                continue;
+    let markdown = without_details(markdown);
+    // The open containers: `true` for a list, `false` for anything else.
+    let mut open: Vec<bool> = Vec::new();
+    let mut tasks = Vec::new();
+    for (event, range) in Parser::new_ext(&markdown, parser_options()).into_offset_iter() {
+        match event {
+            Event::Start(tag) => open.push(matches!(tag, Tag::List(_))),
+            Event::End(_) => {
+                open.pop();
             }
-            seen += 1;
+            // In an item of the outermost list, which nothing else contains.
+            Event::TaskListMarker(checked)
+                if open.first() == Some(&true)
+                    && open.iter().filter(|list| **list).count() == 1 =>
+            {
+                tasks.push((range.start + 1, checked));
+            }
+            _ => {}
         }
-
-        out.push_str(text);
-        out.push_str(ending);
     }
+    tasks
+}
 
-    if toggled {
-        Ok(out)
-    } else {
-        Err(format!("Checkbox not found in file: '{}'", target_text))
-    }
+/// Flip the task whose state character is at byte `offset` of `content`,
+/// leaving every other byte as it is.
+pub fn toggle_task(content: &str, offset: usize) -> Result<String, String> {
+    let flipped = match content.as_bytes().get(offset) {
+        Some(b' ') => "x",
+        Some(b'x' | b'X') => " ",
+        _ => return Err("That is not a task's box".to_string()),
+    };
+    Ok(replace_range(content, offset..offset + 1, flipped))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn no_strip(s: &str) -> String {
-        s.to_string()
+    /// Replace one cell as the app does: find it, then write its source.
+    fn replace_table_cell(
+        content: &str,
+        section_start_line: usize,
+        table_index: usize,
+        row: usize,
+        col: usize,
+        new_value: &str,
+    ) -> Result<String, String> {
+        let range = table_cell_range(content, section_start_line, table_index, row, col)?;
+        Ok(replace_range(content, range, &cell_source_for(new_value)))
+    }
+
+    /// Toggle the `ordinal`-th top-level task, as the app does.
+    fn toggle(content: &str, ordinal: usize) -> String {
+        let (offset, _) = top_level_tasks(content)[ordinal];
+        toggle_task(content, offset).unwrap()
     }
 
     // --- checkbox toggling ---
@@ -368,70 +281,116 @@ mod tests {
     #[test]
     fn toggles_simple_checkbox() {
         let content = "# T\n\n- [ ] task one\n- [ ] task two\n";
-        let out = toggle_checkbox(content, (0, 4), "task two", false, 0, no_strip).unwrap();
-        assert_eq!(out, "# T\n\n- [ ] task one\n- [x] task two\n");
-    }
-
-    #[test]
-    fn toggles_correct_duplicate_by_occurrence() {
-        let content = "- [ ] same\n- [ ] same\n- [ ] same\n";
-        let out = toggle_checkbox(content, (0, 3), "same", false, 1, no_strip).unwrap();
-        assert_eq!(out, "- [ ] same\n- [x] same\n- [ ] same\n");
-    }
-
-    #[test]
-    fn respects_section_line_range() {
-        let content = "# A\n- [ ] dup\n# B\n- [ ] dup\n";
-        // Only section B's lines are in range
-        let out = toggle_checkbox(content, (2, 4), "dup", false, 0, no_strip).unwrap();
-        assert_eq!(out, "# A\n- [ ] dup\n# B\n- [x] dup\n");
-    }
-
-    #[test]
-    fn matches_checked_state() {
-        // First "dup" is already checked; we're checking an unchecked one
-        let content = "- [x] dup\n- [ ] dup\n";
-        let out = toggle_checkbox(content, (0, 2), "dup", false, 0, no_strip).unwrap();
-        assert_eq!(out, "- [x] dup\n- [x] dup\n");
+        assert_eq!(
+            toggle(content, 1),
+            "# T\n\n- [ ] task one\n- [x] task two\n"
+        );
     }
 
     #[test]
     fn unchecks_capital_x_without_touching_text() {
-        let content = "- [X] see [x] note\n";
-        let out = toggle_checkbox(content, (0, 1), "see [x] note", true, 0, no_strip).unwrap();
-        assert_eq!(out, "- [ ] see [x] note\n");
+        assert_eq!(toggle("- [X] see [x] note\n", 0), "- [ ] see [x] note\n");
     }
 
     #[test]
     fn supports_star_plus_and_ordered_bullets() {
-        let content = "* [ ] star\n+ [ ] plus\n3. [ ] ordered\n";
-        let out = toggle_checkbox(content, (0, 3), "star", false, 0, no_strip).unwrap();
-        assert!(out.starts_with("* [x] star\n"));
-        let out = toggle_checkbox(content, (0, 3), "plus", false, 0, no_strip).unwrap();
-        assert!(out.contains("+ [x] plus\n"));
-        let out = toggle_checkbox(content, (0, 3), "ordered", false, 0, no_strip).unwrap();
-        assert!(out.contains("3. [x] ordered\n"));
+        let content = "* [ ] star\n\n+ [ ] plus\n\n3. [ ] ordered\n";
+        assert!(toggle(content, 0).starts_with("* [x] star\n"));
+        assert!(toggle(content, 1).contains("+ [x] plus\n"));
+        assert!(toggle(content, 2).contains("3. [x] ordered\n"));
     }
 
     #[test]
     fn ignores_checkboxes_inside_code_fences() {
         let content = "```\n- [ ] fake\n```\n- [ ] real\n";
-        let out = toggle_checkbox(content, (0, 4), "real", false, 0, no_strip).unwrap();
-        assert_eq!(out, "```\n- [ ] fake\n```\n- [x] real\n");
-        // The fenced one is never a candidate
-        assert!(toggle_checkbox(content, (0, 3), "fake", false, 0, no_strip).is_err());
+        assert_eq!(top_level_tasks(content).len(), 1);
+        assert_eq!(toggle(content, 0), "```\n- [ ] fake\n```\n- [x] real\n");
     }
 
     #[test]
     fn preserves_crlf_and_missing_trailing_newline() {
-        let content = "- [ ] a\r\n- [ ] b";
-        let out = toggle_checkbox(content, (0, 2), "b", false, 0, no_strip).unwrap();
-        assert_eq!(out, "- [ ] a\r\n- [x] b");
+        assert_eq!(toggle("- [ ] a\r\n- [ ] b", 1), "- [ ] a\r\n- [x] b");
     }
 
     #[test]
-    fn errors_when_not_found() {
-        assert!(toggle_checkbox("- [ ] a\n", (0, 1), "zzz", false, 0, no_strip).is_err());
+    fn refuses_an_offset_that_is_not_a_box() {
+        assert!(toggle_task("- [ ] a\n", 0).is_err());
+        assert!(toggle_task("- [ ] a\n", 99).is_err());
+    }
+
+    /// A task was found again by its text, among the task lines of the
+    /// section, so one with the same text in a nested item, in a quote or in
+    /// a `<details>` block was ticked in its place. It is found by where the
+    /// parser saw it: only the top-level ones are counted, as the app counts
+    /// them.
+    #[test]
+    fn a_task_is_found_by_its_place_and_not_by_its_text() {
+        let content = "\
+- [ ] parent
+  - [ ] review
+- [ ] review
+
+> - [ ] review
+
+<details>
+<summary>More</summary>
+
+- [ ] review
+
+</details>
+
+- [ ] review
+";
+        let tasks = top_level_tasks(content);
+        assert_eq!(tasks.len(), 3, "{tasks:?}");
+        let toggled = toggle(content, 1);
+        let changed: Vec<usize> = content
+            .lines()
+            .zip(toggled.lines())
+            .enumerate()
+            .filter(|(_, (before, after))| before != after)
+            .map(|(line, _)| line)
+            .collect();
+        assert_eq!(changed, [2], "{toggled}");
+        // The one after the `<details>` block is the third, not the one in it.
+        assert!(toggle(content, 2).ends_with("</details>\n\n- [x] review\n"));
+    }
+
+    /// Text that the old line match could not strip to what the parser
+    /// showed was "not found": a wikilink, inline HTML, bare asterisks.
+    #[test]
+    fn a_task_is_toggled_whatever_its_text() {
+        let content = "- [ ] see [[Note|the note]]\n- [ ] press <kbd>x</kbd>\n- [ ] 2 * 3 * 4\n- [ ] two\n  lines\n";
+        assert_eq!(top_level_tasks(content).len(), 4);
+        for ordinal in 0..4 {
+            let toggled = toggle(content, ordinal);
+            assert_eq!(toggled.matches("[x]").count(), 1, "{toggled}");
+            assert_eq!(toggled.len(), content.len());
+        }
+    }
+
+    /// Blanking a `<details>` block keeps every offset, multi-byte text and
+    /// line endings included.
+    #[test]
+    fn blanking_details_keeps_every_offset() {
+        let content = "a\n<details open>\n<summary>é</summary>\r\n\n| x | y |\n|---|---|\n</details>\nb <details>\n";
+        let masked = without_details(content);
+        assert_eq!(masked.len(), content.len());
+        assert_eq!(masked.matches('\n').count(), content.matches('\n').count());
+        assert!(masked.starts_with("a\n<details open>\n"));
+        assert!(!masked.contains('|'));
+        // An unclosed block is left as it is.
+        assert!(masked.ends_with("\nb <details>\n"));
+    }
+
+    /// A table inside a `<details>` block is not a top-level table, so the
+    /// table after the block is the first.
+    #[test]
+    fn a_table_inside_details_is_not_counted() {
+        let content = "<details>\n<summary>S</summary>\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n</details>\n\n| C | D |\n|---|---|\n| 3 | 4 |\n";
+        let out = replace_table_cell(content, 0, 0, 1, 0, "X").unwrap();
+        assert!(out.contains("| 1 | 2 |"), "{out}");
+        assert!(out.contains("| X | 4 |"), "{out}");
     }
 
     // --- table cell replacement ---
@@ -592,6 +551,7 @@ a | b
             let content = table_doc(&cells, outer, if crlf { "\r\n" } else { "\n" });
             let (row, col) = (pick.0 % cells.len(), pick.1);
 
+            let range = table_cell_range(&content, 0, 0, row, col).unwrap();
             let original = table_cell_source(&content, 0, 0, row, col).unwrap();
             let edited = replace_table_cell(&content, 0, 0, row, col, &value).unwrap();
             let before: Vec<&str> = content.split('\n').collect();
@@ -600,8 +560,9 @@ a | b
             let changed = before.iter().zip(&after).filter(|(a, b)| a != b).count();
             proptest::prop_assert!(changed <= 1, "{changed} lines changed:\n{edited}");
 
-            let restored = replace_table_cell_source(&edited, 0, 0, row, col, &original).unwrap();
-            proptest::prop_assert_eq!(restored, content);
+            // Undo puts back what was there, where the new source went.
+            let written = range.start..range.start + cell_source_for(&value).len();
+            proptest::prop_assert_eq!(replace_range(&edited, written, &original), content);
         }
     }
 
@@ -618,9 +579,10 @@ a | b
             " **bold** "
         );
 
+        let range = table_cell_range(content, 0, 0, 1, 0).unwrap();
         let edited = replace_table_cell(content, 0, 0, 1, 0, "new").unwrap();
-        let restored = replace_table_cell_source(&edited, 0, 0, 1, 0, &original).unwrap();
-        assert_eq!(restored, content);
+        let written = range.start..range.start + cell_source_for("new").len();
+        assert_eq!(replace_range(&edited, written, &original), content);
     }
 
     /// Found by the property above: the parser starts a table after its
@@ -631,10 +593,11 @@ a | b
         let content = "Intro.\n\n a | b\n--- | ---\nc | d\n";
         let original = table_cell_source(content, 0, 0, 0, 0).unwrap();
         assert_eq!(original, " a ");
+        let range = table_cell_range(content, 0, 0, 0, 0).unwrap();
         let edited = replace_table_cell(content, 0, 0, 0, 0, "x").unwrap();
         assert_eq!(edited, "Intro.\n\n x | b\n--- | ---\nc | d\n");
-        let restored = replace_table_cell_source(&edited, 0, 0, 0, 0, &original).unwrap();
-        assert_eq!(restored, content);
+        let written = range.start..range.start + cell_source_for("x").len();
+        assert_eq!(replace_range(&edited, written, &original), content);
     }
 
     #[test]

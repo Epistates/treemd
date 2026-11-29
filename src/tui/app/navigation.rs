@@ -193,9 +193,14 @@ impl App {
                         // Now extract links from parent's content
                         let content = self.current_section_content();
                         self.links_in_view = extract_links(&content);
+                        // The list shown is the filter over these links.
+                        // Left as it was, it indexed the child's: past the
+                        // end of a parent with fewer, which panicked, and
+                        // short of one with more.
+                        self.update_link_filter();
 
                         // Reset link selection
-                        if !self.links_in_view.is_empty() {
+                        if !self.link_picker.filtered_indices.is_empty() {
                             self.link_picker.selected = Some(0);
                             self.status_message = Some(format!(
                                 "✓ Jumped to parent ({} links found)",
@@ -1057,5 +1062,50 @@ mod link_boundary_tests {
         assert!(!is_openable_url("file:///etc/passwd"));
         assert!(!is_openable_url("vscode://x"));
         assert!(!is_openable_url("javascript:alert(1)"));
+    }
+
+    /// Going up to the parent section in link mode kept the child's list of
+    /// links over the parent's, and drawing it indexed past the end.
+    #[test]
+    fn going_to_the_parent_lists_the_parents_links() {
+        let md = "# Alpha\n\n[one](#a)\n\n## Child\n\n[x](#1) [y](#2) [z](#3)\n";
+        let mut app = App::new(
+            crate::parser::parse_markdown(md),
+            "t.md".into(),
+            PathBuf::from("t.md"),
+            Config::default(),
+            ColorMode::Rgb,
+            false,
+        );
+        app.select_outline_index(1);
+        app.enter_link_follow_mode();
+        assert_eq!(app.link_picker.filtered_indices, [0, 1, 2]);
+
+        app.jump_to_parent_links();
+        // The parent's section holds its own link and its child's three.
+        assert_eq!(app.links_in_view.len(), 4);
+        assert_eq!(app.link_picker.filtered_indices, [0, 1, 2, 3]);
+
+        // And from a section with more links to one with fewer.
+        let md = "# Alpha\n\n[one](#a)\n\n# Beta\n\n## Deep\n\n[x](#1) [y](#2)\n";
+        let mut app = App::new(
+            crate::parser::parse_markdown(md),
+            "t.md".into(),
+            PathBuf::from("t.md"),
+            Config::default(),
+            ColorMode::Rgb,
+            false,
+        );
+        app.select_outline_index(2);
+        app.enter_link_follow_mode();
+        app.link_picker.query = "x".to_string();
+        app.update_link_filter();
+        app.jump_to_parent_links();
+        assert!(
+            app.link_picker
+                .filtered_indices
+                .iter()
+                .all(|&index| index < app.links_in_view.len())
+        );
     }
 }
