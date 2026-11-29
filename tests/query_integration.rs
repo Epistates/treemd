@@ -859,6 +859,29 @@ fn matches_invalid_regex_errors() {
     run_err("# X\nx\n", ".h1.text | matches(\"[\")");
 }
 
+/// `matches` compiled its regex again for every value. With a class such
+/// as `\w` in the pattern that made this query take minutes in a debug
+/// build. The pattern can still differ from one value to the next.
+#[test]
+fn matches_compiles_a_pattern_once_for_all_the_values_it_tests() {
+    let md: String = (0..5_000).map(|i| format!("## Section {i}\n\n")).collect();
+    assert_eq!(
+        run(&md, r#".h | select(matches("^\\w+ \\d+$")) | count"#),
+        ["5000"]
+    );
+    assert_eq!(
+        run(&md, r#".h | select(matches("^Section 4\\d\\d$")) | count"#),
+        ["100"]
+    );
+    assert_eq!(
+        run(
+            "# a\n## b\n### a\n",
+            r#".h | select(matches("^" + .text + "$")) | count"#
+        ),
+        ["3"]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Codepoint length (item 6b)
 // ---------------------------------------------------------------------------

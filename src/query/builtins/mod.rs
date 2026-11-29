@@ -2,7 +2,11 @@
 //!
 //! This module provides all the standard functions available in queries.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
+
+use regex::Regex;
 
 use super::ast::Span;
 use super::error::{QueryError, QueryErrorKind};
@@ -430,22 +434,49 @@ fn fn_endswith(args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryEr
     Ok(vec![Value::Bool(result)])
 }
 
+/// How many compiled patterns [`compiled_regex`] keeps. A query uses a
+/// handful, and one whose pattern differs for every value gains nothing
+/// from keeping more.
+const REGEX_CACHE_SIZE: usize = 32;
+
+thread_local! {
+    static REGEX_CACHE: RefCell<HashMap<String, Regex>> = RefCell::new(HashMap::new());
+}
+
+/// The compiled regex for `pattern`, or the error for one that is invalid,
+/// rather than silently treating it as a non-match.
+///
+/// Compiled once and kept. `matches` compiled its pattern for every value
+/// it was given, which with a class such as `\w` or `\d` in it is a third
+/// of a millisecond each time: `select(matches("^\\w+ \\d+$"))` took 7
+/// seconds over 20,000 headings.
+pub(crate) fn compiled_regex(pattern: &str) -> Result<Regex, QueryError> {
+    REGEX_CACHE.with_borrow_mut(|cache| {
+        if let Some(regex) = cache.get(pattern) {
+            return Ok(regex.clone());
+        }
+        let regex = Regex::new(pattern).map_err(|e| {
+            QueryError::new(
+                QueryErrorKind::InvalidRegex {
+                    pattern: pattern.to_string(),
+                    error: e.to_string(),
+                },
+                Span::default(),
+                String::new(),
+            )
+        })?;
+        if cache.len() >= REGEX_CACHE_SIZE {
+            cache.clear();
+        }
+        cache.insert(pattern.to_string(), regex.clone());
+        Ok(regex)
+    })
+}
+
 fn fn_matches(args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryError> {
     let input = args.first().unwrap_or(&Value::Null);
     let pattern = args.get(1).map(|v| v.to_text()).unwrap_or_default();
-
-    // Propagate invalid-regex errors instead of silently treating them as a
-    // non-match.
-    let re = regex::Regex::new(&pattern).map_err(|e| {
-        QueryError::new(
-            QueryErrorKind::InvalidRegex {
-                pattern: pattern.clone(),
-                error: e.to_string(),
-            },
-            Span::default(),
-            String::new(),
-        )
-    })?;
+    let re = compiled_regex(&pattern)?;
 
     Ok(vec![Value::Bool(re.is_match(&input.to_text()))])
 }
@@ -788,4 +819,42 @@ fn fn_debug(args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryError
 /// other count the arity check rejects the call first.
 fn fn_form(_args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryError> {
     Ok(Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cached() -> usize {
+        REGEX_CACHE.with_borrow(|cache| cache.len())
+    }
+
+    /// `matches` compiled its pattern each time it was called, once for
+    /// every value piped to it.
+    #[test]
+    fn a_pattern_is_compiled_once_and_kept() {
+        let before = cached();
+        assert!(compiled_regex(r"^\w+ \d+$").unwrap().is_match("Section 12"));
+        assert!(!compiled_regex(r"^\w+ \d+$").unwrap().is_match("Section"));
+        assert_eq!(cached(), before + 1);
+
+        // An invalid pattern is an error each time, and is not kept.
+        assert!(compiled_regex("(").is_err());
+        assert!(compiled_regex("(").is_err());
+        assert_eq!(cached(), before + 1);
+    }
+
+    /// A pattern built from each value is different every time, and must
+    /// not be kept for ever.
+    #[test]
+    fn the_pattern_cache_stays_small() {
+        for i in 0..4 * REGEX_CACHE_SIZE {
+            assert!(
+                compiled_regex(&format!("^{i}$"))
+                    .unwrap()
+                    .is_match(&i.to_string())
+            );
+        }
+        assert!(cached() <= REGEX_CACHE_SIZE);
+    }
 }
