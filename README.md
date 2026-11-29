@@ -390,7 +390,7 @@ color_mode = "auto"             # "auto", "rgb", "256" or "none"
 [content]
 hide_frontmatter = true         # hide YAML frontmatter
 hide_latex = true               # hide $...$, $$...$$ and \begin{...}
-latex_aggressive = false        # also drop every line starting with \
+latex_aggressive = true         # also drop every line starting with \
 code_fences = "full"            # "full", "label" or "none"
 slug_style = "treemd"           # "treemd" or "github"
 
@@ -448,15 +448,16 @@ anchor.
 ### Custom colors
 
 Override any color of the theme you're using. A color is a name (`"Cyan"`,
-`"DarkGray"`), `{ rgb = [255, 128, 0] }`, or `{ indexed = 235 }` from the 256
-palette.
+`"DarkGray"`), a hex color (`"#ff8800"`, or `"#f80"`), `{ rgb = [255, 128, 0] }`,
+or `{ indexed = 235 }` from the 256 palette. A value that is none of these is
+reported when treemd starts, and the theme's own color is used.
 
 ```toml
 [ui]
 theme = "Nord"
 
 [theme]
-background = { rgb = [25, 25, 35] }
+background = "#19192d"
 heading_1 = { rgb = [120, 200, 255] }
 heading_2 = "LightBlue"
 border_focused = "Cyan"

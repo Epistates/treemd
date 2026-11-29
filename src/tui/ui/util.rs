@@ -365,7 +365,13 @@ pub fn strip_frontmatter(content: &str) -> String {
 ///
 /// # Returns
 /// Content with LaTeX expressions removed or converted to Unicode
-pub fn strip_latex(content: &str) -> String {
+///
+/// When `aggressive`, [`strip_latex_aggressive`] runs too, with code left
+/// as it is like the rest. That pass ran afterwards, over the text with its
+/// code put back, so in a document that held any LaTeX it deleted every
+/// line of a fenced block that started with a backslash and a letter: a
+/// Windows path, a regex, LaTeX shown as code.
+pub fn strip_latex(content: &str, aggressive: bool) -> String {
     use regex::{Captures, Regex};
     use std::sync::OnceLock;
 
@@ -688,6 +694,11 @@ pub fn strip_latex(content: &str) -> String {
         .map(collapse_inner_spaces)
         .collect();
 
+    // Catches anything the passes above missed, while code is still out.
+    if aggressive {
+        result = strip_latex_aggressive(&result);
+    }
+
     // Restore protected code spans and fenced code blocks, in one pass. A
     // replace over the whole text per span was quadratic: a large section
     // full of inline code took seconds to show.
@@ -883,12 +894,7 @@ pub fn filter_content(
     }
 
     if hide_latex {
-        result = strip_latex(&result);
-
-        // Apply aggressive filtering if enabled (catches anything standard missed)
-        if latex_aggressive {
-            result = strip_latex_aggressive(&result);
-        }
+        result = strip_latex(&result, latex_aggressive);
     }
 
     result
@@ -951,7 +957,7 @@ mod tests {
         fn indentation_and_hard_breaks_survive() {
             let content = "- top\n  - [ ] nested\n\n    indented code\n\nline one  \nline two \\textbf{x}  end\n";
             assert_eq!(
-                strip_latex(content),
+                strip_latex(content, false),
                 "- top\n  - [ ] nested\n\n    indented code\n\nline one  \nline two x end\n"
             );
         }
@@ -960,7 +966,7 @@ mod tests {
         #[test]
         fn dollar_amounts_and_variables_are_left_alone() {
             for text in ["It costs $5 and $10 later.", "echo $HOME and $PATH"] {
-                assert_eq!(strip_latex(text), text);
+                assert_eq!(strip_latex(text, false), text);
             }
         }
 
@@ -976,35 +982,35 @@ mod tests {
         #[test]
         fn test_inline_math() {
             let content = "The formula $x^2$ is quadratic";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert_eq!(result, "The formula x² is quadratic");
         }
 
         #[test]
         fn test_display_math() {
             let content = "The equation:\n$$\nE = mc^2\n$$\nis famous.";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert_eq!(result, "The equation:\n\nis famous.");
         }
 
         #[test]
         fn test_latex_environment() {
             let content = "An equation:\n\\begin{equation}\ny = mx + b\n\\end{equation}\ndone.";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert_eq!(result, "An equation:\n\ny = mx + b\n\ndone.");
         }
 
         #[test]
         fn test_greek_letters() {
             let content = "Angle $\\alpha$ and $\\beta$";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert_eq!(result, "Angle α and β");
         }
 
         #[test]
         fn test_math_symbols() {
             let content = "$\\sum_{i=1}^n x_i \\approx \\int f(x) dx$";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             // i=1 and n might not be mapped in sup/sub maps fully yet but let's check what we have
             // _i -> ᵢ, ^n -> ⁿ
             assert!(result.contains("∑"));
@@ -1015,7 +1021,7 @@ mod tests {
         #[test]
         fn test_no_latex() {
             let content = "Regular text without math";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert_eq!(result, content);
         }
 
@@ -1024,7 +1030,7 @@ mod tests {
             // Currency like "$5" shouldn't match inline math pattern
             // because it would need content between the dollars
             let content = "It costs $5";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             // This won't match because there's no closing $
             assert_eq!(result, content);
         }
@@ -1032,21 +1038,21 @@ mod tests {
         #[test]
         fn test_standalone_commands() {
             let content = "Some text\n\\newpage\nMore text";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert_eq!(result, "Some text\n\nMore text");
         }
 
         #[test]
         fn test_clearpage() {
             let content = "Chapter 1\n\\clearpage\nChapter 2";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert_eq!(result, "Chapter 1\n\nChapter 2");
         }
 
         #[test]
         fn test_usepackage() {
             let content = "\\usepackage{amsmath}\nSome content";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert_eq!(result, "\nSome content");
         }
 
@@ -1054,84 +1060,84 @@ mod tests {
         fn test_text_formatting_preserved() {
             // \textbf{} content should be preserved, just without the command
             let content = "This is \\textbf{bold} text";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert_eq!(result, "This is bold text");
         }
 
         #[test]
         fn test_font_size_normalsize() {
             let content = "Some text\n\\normalsize\nMore text";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert_eq!(result, "Some text\n\nMore text");
         }
 
         #[test]
         fn test_font_size_large() {
             let content = "\\Large\nHeading";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert_eq!(result, "\nHeading");
         }
 
         #[test]
         fn test_font_size_tiny() {
             let content = "Normal\n\\tiny\nSmall text\n\\normalsize\nBack to normal";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert_eq!(result, "Normal\n\nSmall text\n\nBack to normal");
         }
 
         #[test]
         fn test_centering() {
             let content = "\\centering\nCentered content";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert_eq!(result, "\nCentered content");
         }
 
         #[test]
         fn test_label_ref_stripped() {
             let content = "See Figure \\ref{fig:example} for details.";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert_eq!(result, "See Figure for details.");
         }
 
         #[test]
         fn test_cite_stripped() {
             let content = "As shown by \\cite{smith2020} in their work.";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert_eq!(result, "As shown by in their work.");
         }
 
         #[test]
         fn test_vspace_hspace_stripped() {
             let content = "Text\\vspace{1em}More text\\hspace{2cm}End";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert_eq!(result, "TextMore textEnd");
         }
 
         #[test]
         fn test_geometry_stripped() {
             let content = "\\geometry{margin=1in}\nDocument content";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert_eq!(result, "\nDocument content");
         }
 
         #[test]
         fn test_standalone_begin_end_stripped() {
             let content = "Text \\begin{center} centered \\end{center} more";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert_eq!(result, "Text centered more");
         }
 
         #[test]
         fn test_unpaired_begin_stripped() {
             let content = "Before \\begin{itemize} items";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert_eq!(result, "Before items");
         }
 
         #[test]
         fn test_inline_setlength_stripped() {
             let content = "Text \\setlength{\\parindent}{0pt} more text";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert!(result.contains("more text"));
             assert!(!result.contains("setlength"));
         }
@@ -1139,7 +1145,7 @@ mod tests {
         #[test]
         fn test_inline_fontsize_stripped() {
             let content = "Normal \\fontsize{12}{14} text here";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert!(!result.contains("fontsize"));
             assert!(result.contains("text here"));
         }
@@ -1147,7 +1153,7 @@ mod tests {
         #[test]
         fn test_bare_box_stripped() {
             let content = "Check \\Box$ next";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert!(!result.contains("\\Box"));
         }
 
@@ -1155,7 +1161,7 @@ mod tests {
         fn test_bare_commands_stripped() {
             // \no, \yes are bare commands with no content value
             let content = "Item \\no text \\yes more";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert!(!result.contains("\\no"));
             assert!(!result.contains("\\yes"));
         }
@@ -1163,7 +1169,7 @@ mod tests {
         #[test]
         fn test_inline_pagestyle_stripped() {
             let content = "Text \\pagestyle{fancy} more";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert!(!result.contains("pagestyle"));
             assert!(result.contains("more"));
         }
@@ -1171,7 +1177,7 @@ mod tests {
         #[test]
         fn test_inline_thispagestyle_stripped() {
             let content = "\\thispagestyle{empty} Content here";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert!(!result.contains("thispagestyle"));
             assert!(result.contains("Content here"));
         }
@@ -1179,14 +1185,14 @@ mod tests {
         #[test]
         fn test_inline_usepackage_stripped() {
             let content = "Load \\usepackage[utf8]{inputenc} text";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert!(!result.contains("usepackage"));
         }
 
         #[test]
         fn test_no_double_spaces_after_stripping() {
             let content = "Text with \\fontsize{12}{14} commands and \\setlength{\\parskip}{1em} more text here.";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert!(
                 !result.contains("  "),
                 "Double spaces found in: {:?}",
@@ -1200,7 +1206,7 @@ mod tests {
         fn test_code_spans_preserved_in_tables() {
             let content =
                 "| `post_tweet` | Post a tweet |\n| `post_reddit` | Submit a Reddit post |";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert!(
                 result.contains("`post_tweet`"),
                 "code span mangled: {result}"
@@ -1222,7 +1228,7 @@ mod tests {
         #[test]
         fn test_code_spans_with_underscores_preserved() {
             let content = "Use `my_variable` and `some_function` in code";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert!(
                 result.contains("`my_variable`"),
                 "code span mangled: {result}"
@@ -1234,16 +1240,28 @@ mod tests {
         }
 
         #[test]
+        fn the_aggressive_filter_leaves_code_alone() {
+            let content = "$x^2$\n\n```\n\\Users\\me\n\\d+ matches\n```\n\n\\vspace{1em}\n\ntext\n";
+            let result = filter_content(content, false, true, true);
+            assert!(
+                result.contains("```\n\\Users\\me\n\\d+ matches\n```"),
+                "{result}"
+            );
+            assert!(!result.contains("vspace"), "{result}");
+            assert!(result.contains("text"));
+        }
+
+        #[test]
         fn test_fenced_code_block_preserved() {
             let content = "Text\n```rust\nlet x_n = 1;\n```\nMore text";
-            let result = strip_latex(content);
+            let result = strip_latex(content, false);
             assert!(result.contains("x_n"), "fenced code mangled: {result}");
         }
 
         #[test]
         fn test_subscript_preserves_snake_case() {
-            assert_eq!(strip_latex("x_1 + z_{i}th"), "x₁ + zᵢth");
-            assert_eq!(strip_latex("i_am_a_snake x_1"), "i_am_a_snake x₁");
+            assert_eq!(strip_latex("x_1 + z_{i}th", false), "x₁ + zᵢth");
+            assert_eq!(strip_latex("i_am_a_snake x_1", false), "i_am_a_snake x₁");
         }
     }
 
