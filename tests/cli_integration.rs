@@ -229,6 +229,16 @@ fn a_heading_ending_in_braces_is_listed_and_found() {
     assert_eq!(stdout, "## GET /users/{id}\nbody\n");
 }
 
+/// `+++` TOML front matter was read as the document's text, so its
+/// comments were listed as headings.
+#[test]
+fn toml_front_matter_comments_are_not_headings() {
+    let input = "+++\n# a comment\ntitle = \"Post\"\n+++\n\n# Real\n";
+    let (stdout, _, code) = run_with_stdin(&["-l", "-n", "-"], input);
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "# Real [6-6]\n");
+}
+
 /// A byte order mark in front of the first `#` hid that heading.
 #[test]
 fn a_byte_order_mark_does_not_hide_the_first_heading() {

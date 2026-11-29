@@ -22,10 +22,11 @@ pub use utils::{parse_inline_html, strip_markdown_inline};
 
 use std::path::Path;
 
-/// The byte range of the YAML frontmatter block at the start of `content`:
+/// The byte range of the frontmatter block at the start of `content`: YAML,
 /// from its opening `---` line through the closing line, which has to be
-/// exactly `---` or `...`. A byte order mark may come first. `None` when
-/// the document does not open with one.
+/// exactly `---` or `...`, or TOML, between two `+++` lines as Hugo and Zola
+/// write it. A byte order mark may come first. `None` when the document
+/// does not open with one.
 ///
 /// Only the start of a document holds frontmatter. A `---` line later on is
 /// a rule, and a block of `key: value` lines between two rules is content.
@@ -36,18 +37,23 @@ pub fn frontmatter_range(content: &str) -> Option<std::ops::Range<usize>> {
         0
     };
     let mut lines = content[start..].split_inclusive('\n');
-    if lines.next()?.trim_end() != "---" {
-        return None;
-    }
+    let closes: fn(&str) -> bool = match lines.next()?.trim_end() {
+        "---" => |line| matches!(line, "---" | "..."),
+        TOML_FRONTMATTER => |line| line == TOML_FRONTMATTER,
+        _ => return None,
+    };
     let mut end = start + content[start..].find('\n')? + 1;
     for line in lines {
         end += line.len();
-        if matches!(line.trim_end(), "---" | "...") {
+        if closes(line.trim_end()) {
             return Some(start..end);
         }
     }
     None
 }
+
+/// The line that opens and closes TOML frontmatter.
+const TOML_FRONTMATTER: &str = "+++";
 
 /// Parse a markdown file and extract its structure.
 ///
@@ -123,6 +129,14 @@ pub fn parse_markdown(content: &str) -> Document {
 
     for heading in &mut headings {
         heading.offset += bom_len;
+    }
+
+    // The parser knows YAML frontmatter but not TOML's `+++`, so every
+    // `# comment` in a Hugo post's frontmatter was a heading of the document.
+    if let Some(frontmatter) = frontmatter_range(content)
+        .filter(|range| content[range.start..].starts_with(TOML_FRONTMATTER))
+    {
+        headings.retain(|heading| !frontmatter.contains(&heading.offset));
     }
 
     Document::new(content.to_string(), headings)
@@ -243,6 +257,41 @@ mod tests {
         assert_eq!(doc.heading_lines(), [1, 4, 6]);
         assert!(!has_lone_cr(b"a\r\nb\n"));
         assert!(has_lone_cr(b"a\rb"));
+    }
+
+    /// TOML front matter, as Hugo and Zola write it, was not front matter
+    /// here, so each `# comment` in it was a heading of the document.
+    #[test]
+    fn toml_front_matter_holds_no_headings() {
+        let md = "+++\n# a comment\ntitle = \"Post\"\n# another\n+++\n\n# Real\n\n## Also real\n";
+        let doc = parse_markdown(md);
+        let texts: Vec<&str> = doc.headings.iter().map(|h| h.text.as_str()).collect();
+        assert_eq!(texts, ["Real", "Also real"]);
+        assert_eq!(frontmatter_range(md), Some(0..md.find("\n# Real").unwrap()));
+
+        // Behind a byte order mark too, as for YAML.
+        let with_bom = format!("\u{feff}{md}");
+        let doc = parse_markdown(&with_bom);
+        assert_eq!(doc.headings.len(), 2);
+        assert!(doc.content[doc.headings[0].offset..].starts_with("# Real"));
+    }
+
+    /// Each kind of front matter closes with its own marker, and only a
+    /// block that is closed counts.
+    #[test]
+    fn front_matter_closes_with_its_own_marker() {
+        assert_eq!(frontmatter_range("+++\na = 1\n+++\nbody"), Some(0..14));
+        assert_eq!(frontmatter_range("---\na: 1\n---\nbody"), Some(0..13));
+        assert_eq!(frontmatter_range("---\na: 1\n...\nbody"), Some(0..13));
+        assert_eq!(frontmatter_range("+++\na = 1\n---\nbody"), None);
+        assert_eq!(frontmatter_range("+++\na = 1\n...\nbody"), None);
+        assert_eq!(frontmatter_range("---\na: 1\n+++\nbody"), None);
+        assert_eq!(frontmatter_range("+++\na = 1\n"), None);
+        assert_eq!(frontmatter_range("++++\na = 1\n++++\n"), None);
+
+        // Unclosed, the `#` lines are headings, as they are for the parser.
+        let doc = parse_markdown("+++\n# not closed\n\n# Real\n");
+        assert_eq!(doc.headings.len(), 2);
     }
 
     #[test]
