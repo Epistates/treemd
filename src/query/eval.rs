@@ -948,19 +948,31 @@ impl Engine {
         _span: Span,
     ) -> Result<Vec<Value>, QueryError> {
         let lefts = operand(self.eval_expr(left)?);
-        let rights = operand(self.eval_expr(right)?);
 
         // One result for each combination of the operands' values, as in
         // jq. Only the first value of each used to count, so
         // `.h2.text + "!"` gave one line however many h2s there were, and
         // `select(.children[].text == "Usage")` tested the first child.
-        let mut results = Vec::with_capacity(lefts.len() * rights.len());
+        //
+        // `and`, `or` and `//` leave their right side alone when the left
+        // settles the answer. Both sides were always evaluated, so
+        // `false and (1 / 0)` failed with a division by zero.
+        let mut results = Vec::new();
         match op {
             // jq runs through the left operand's values for these two.
             BinaryOp::And | BinaryOp::Or => {
+                let settles = op == BinaryOp::Or;
+                let mut rights = None;
                 for left in &lefts {
-                    for right in &rights {
-                        results.push(apply_binary(op, left, right)?);
+                    if left.is_truthy() == settles {
+                        results.push(Value::Bool(settles));
+                        continue;
+                    }
+                    if rights.is_none() {
+                        rights = Some(operand(self.eval_expr(right)?));
+                    }
+                    for right in rights.iter().flatten() {
+                        results.push(Value::Bool(right.is_truthy()));
                     }
                 }
             }
@@ -969,12 +981,13 @@ impl Engine {
             BinaryOp::Alt => {
                 results.extend(lefts.into_iter().filter(Value::is_truthy));
                 if results.is_empty() {
-                    results = rights;
+                    results = operand(self.eval_expr(right)?);
                 }
             }
             // And through the right operand's for the rest, so
             // `(1, 2) + (10, 20)` is 11, 12, 21, 22.
             _ => {
+                let rights = operand(self.eval_expr(right)?);
                 for right in &rights {
                     for left in &lefts {
                         results.push(apply_binary(op, left, right)?);

@@ -401,6 +401,35 @@ fn an_operand_that_yields_nothing_counts_as_null() {
     );
 }
 
+/// `and`, `or` and `//` evaluated both sides whatever the left one was, so
+/// `false and (1 / 0)` failed with `Division by zero`.
+#[test]
+fn and_or_and_alternative_skip_a_right_side_that_cannot_matter() {
+    assert_eq!(run("", "false and (1 / 0)"), ["false"]);
+    assert_eq!(run("", "true or (1 / 0)"), ["true"]);
+    assert_eq!(run("", "1 // (1 / 0)"), ["1"]);
+    assert_eq!(
+        run(
+            GUIDE,
+            ".h | select(.level == 3 and .parent.level == 2) | text"
+        ),
+        ["Prereqs"]
+    );
+    // The right side still runs when it decides the answer.
+    run_err("", "true and (1 / 0)");
+    run_err("", "false or (1 / 0)");
+    run_err("", "null // (1 / 0)");
+    // As in jq, a left value that settles it gives one result.
+    assert_eq!(
+        run("", "[true, false][] and [true, false][]"),
+        ["true", "false", "false"]
+    );
+    assert_eq!(
+        run("", "[true, false][] or [true, false][]"),
+        ["true", "true", "false"]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Conditionals (item 4b)
 // ---------------------------------------------------------------------------
