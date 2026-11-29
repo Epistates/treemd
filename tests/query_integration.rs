@@ -1402,3 +1402,143 @@ fn a_comma_inside_parentheses_yields_each_side_in_turn() {
     // Parentheses around one expression are grouping, as before.
     assert_eq!(run("", "(1 + 2) * 3"), ["9"]);
 }
+
+/// `parent`, `children`, `siblings`, `next`, `prev` and `descendants` were
+/// each `Unknown function`. They walk the outline from a heading and yield
+/// headings as a stream.
+#[test]
+fn outline_functions_walk_from_a_heading() {
+    assert_eq!(run(GUIDE, ".h3 | parent | text"), ["Install"]);
+    assert_eq!(
+        run(GUIDE, ".h2 | parent | text | unique"),
+        ["Title", "Second"]
+    );
+    assert_eq!(
+        run(GUIDE, ".h1[0] | children | text"),
+        ["Install", "Usage", "API"]
+    );
+    assert_eq!(
+        run(GUIDE, ".h1[0] | descendants | text"),
+        ["Install", "Prereqs", "Usage", "API"]
+    );
+    assert_eq!(
+        run(GUIDE, ".h2[Usage] | siblings | text"),
+        ["Install", "API"]
+    );
+    assert_eq!(run(GUIDE, ".h2[Install] | next | text"), ["Usage"]);
+    assert_eq!(run(GUIDE, ".h2[Usage] | prev | text"), ["Install"]);
+
+    // Where there is nothing to yield they yield nothing, not null.
+    assert_eq!(run(GUIDE, ".h1 | parent"), NOTHING);
+    assert_eq!(run(GUIDE, ".h3 | children"), NOTHING);
+    assert_eq!(run(GUIDE, ".h3 | siblings"), NOTHING);
+    assert_eq!(run(GUIDE, ".h2[API] | next"), NOTHING);
+    assert_eq!(run(GUIDE, ".h2[Install] | prev"), NOTHING);
+
+    // A heading with no parent is a child of the document, so top-level
+    // headings are each other's siblings.
+    assert_eq!(run(GUIDE, ".h1[0] | siblings | text"), ["Second"]);
+    assert_eq!(run(GUIDE, ".h1[0] | next | text"), ["Second"]);
+    assert_eq!(run(GUIDE, "children | text"), ["Title", "Second"]);
+    assert_eq!(run(GUIDE, ". | descendants | count"), ["7"]);
+
+    // They yield a stream, whatever the input was, so a collection
+    // function after one takes all of it.
+    assert_eq!(run(GUIDE, ".h1[0] | children | count"), ["3"]);
+    assert_eq!(run(GUIDE, ".h | children | count"), ["5"]);
+    assert_eq!(run(GUIDE, ".h1[0] | children | first | text"), ["Install"]);
+    assert_eq!(
+        json(GUIDE, ".h1 | {text, sections: [children | text]}"),
+        [
+            r#"{"text":"Title","sections":["Install","Usage","API"]}"#,
+            r#"{"text":"Second","sections":["Sub"]}"#
+        ]
+    );
+    assert_eq!(
+        run(GUIDE, ".h | select(children | count > 1) | text"),
+        ["Title"]
+    );
+
+    // A child is a heading with nothing shallower between it and its
+    // parent, whatever its level, as `.children` and `>` have it.
+    let skipped = "# A\n### C\n## B\n#### D\n";
+    assert_eq!(run(skipped, ".h1 | children | text"), ["C", "B"]);
+    assert_eq!(run(skipped, ".h3 | siblings | text"), ["B"]);
+    assert_eq!(run(skipped, ".h3 | next | text"), ["B"]);
+    assert_eq!(run(skipped, ".h4 | parent | text"), ["B"]);
+
+    // The properties are what they were: an array, and a heading or null.
+    assert_eq!(run(GUIDE, ".h1[0] | .children | count"), ["3"]);
+    assert_eq!(json(GUIDE, ".h1[0] | .parent"), ["null"]);
+}
+
+/// The outline functions are for headings. Anything else is told so, and
+/// they take no arguments.
+#[test]
+fn outline_functions_refuse_what_is_not_a_heading() {
+    let message = |q: &str| {
+        let doc = parse_markdown(GUIDE);
+        query::execute(&doc, q).unwrap_err().to_string()
+    };
+    assert!(
+        message(".code | parent").starts_with("error: Type error: expected heading, found code"),
+        "{}",
+        message(".code | parent")
+    );
+    assert!(message("parent").contains("expected heading, found document"));
+    assert!(message(".fm | next").contains("expected heading, found frontmatter"));
+    assert!(message(".h | children(1)").contains("Function 'children' takes no arguments, got 1"));
+    // A typo is still an unknown function, with the real one suggested.
+    assert!(message(".h | childern").contains("did you mean 'children'"));
+}
+
+/// `.img | alt` was `Unknown function 'alt'`: of an element's properties
+/// only a few had a function of the same name. A bare name that is no
+/// function now reads the input's property of that name.
+#[test]
+fn a_bare_name_reads_a_property_the_input_has() {
+    assert_eq!(run(GUIDE, ".img | alt"), ["pic"]);
+    assert_eq!(run(GUIDE, ".h1 | level"), ["1", "1"]);
+    assert_eq!(run(GUIDE, ".h3 | slug"), ["prereqs"]);
+    assert_eq!(run(GUIDE, ".code | start_line"), ["12", "23"]);
+    assert_eq!(run(GUIDE, ".table | cols"), ["2"]);
+    assert_eq!(run(GUIDE, ".table[0] | headers | count"), ["2"]);
+    assert_eq!(run(GUIDE, ".fm | title"), ["Demo"]);
+    assert_eq!(run(GUIDE, "{a: 1} | a"), ["1"]);
+    assert_eq!(run(GUIDE, "heading_count"), ["7"]);
+    // In an expression like any other function.
+    assert_eq!(run(GUIDE, ".h | select(level == 3) | text"), ["Prereqs"]);
+
+    // Only a property the input has. Anything else is the error it was.
+    let message = |q: &str| {
+        let doc = parse_markdown(GUIDE);
+        query::execute(&doc, q).unwrap_err().to_string()
+    };
+    assert!(message(".img | atl").contains("Unknown function 'atl'"));
+    assert!(message(".h | alt").contains("Unknown function 'alt'"));
+    assert!(message(".fm | missing").contains("Unknown function 'missing'"));
+    assert!(message(".img | alt(1)").contains("Unknown function 'alt'"));
+    assert!(message(".h | coutn").contains("did you mean 'count'"));
+
+    // A function of that name comes first, as it always did.
+    assert_eq!(run(GUIDE, ".link[external] | url"), ["https://example.com"]);
+    assert_eq!(run(GUIDE, ".link[external] | type"), ["link"]);
+    assert_eq!(run(GUIDE, ".link[external] | .type"), ["external"]);
+}
+
+/// A function registered over an outline function's name is called.
+#[test]
+fn a_registered_function_replaces_an_outline_function() {
+    let doc = parse_markdown(GUIDE);
+    let mut registry = Registry::with_builtins();
+    registry.register_function(
+        "children",
+        Function::new(|_, _| Ok(vec![Value::String("mine".into())]), 0..=0),
+    );
+    let query = query::parse(".h1[0] | children").unwrap();
+    let out = query::engine_with_registry(&doc, registry)
+        .execute(&query)
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].to_text(), "mine");
+}

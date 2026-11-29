@@ -14,9 +14,10 @@ use super::eval::EvalContext;
 use super::registry::{Function, FunctionFn, Registry, StreamMode};
 use super::value::Value;
 
-/// A function the engine evaluates itself, because its argument is an
-/// expression to run against the input, or against each element of it,
-/// rather than a value to compute once.
+/// A function the engine evaluates itself. For the first five that is
+/// because the argument is an expression to run against the input, or
+/// against each element of it, rather than a value to compute once. The
+/// rest walk the heading outline, and yield a stream of headings from one.
 ///
 /// Each is registered like any other function, so that arity errors,
 /// suggestions, aliases and stream collection treat it the same. The engine
@@ -30,16 +31,37 @@ pub(crate) enum Form {
     All,
     SortBy,
     GroupBy,
+    Parent,
+    Children,
+    Siblings,
+    Next,
+    Prev,
+    Descendants,
 }
 
 impl Form {
-    const ALL: [Form; 5] = [
+    const ALL: [Form; 11] = [
         Form::Select,
         Form::Any,
         Form::All,
         Form::SortBy,
         Form::GroupBy,
+        Form::Parent,
+        Form::Children,
+        Form::Siblings,
+        Form::Next,
+        Form::Prev,
+        Form::Descendants,
     ];
+
+    /// Whether the form takes an expression as its one argument. The
+    /// others take none.
+    fn takes_expression(self) -> bool {
+        matches!(
+            self,
+            Form::Select | Form::Any | Form::All | Form::SortBy | Form::GroupBy
+        )
+    }
 
     /// The placeholder registered as this form's body. The engine never
     /// calls it. It knows the form by this pointer, which a function
@@ -64,9 +86,10 @@ impl Form {
 
     /// This form as a registry entry.
     fn function(self) -> Function {
+        let arity = if self.takes_expression() { 1 } else { 0 };
         Function {
             func: self.body(),
-            arity: 1..=1,
+            arity: arity..=arity,
             description: String::new(),
             takes_input: true,
             stream: StreamMode::PerValue,
@@ -147,6 +170,14 @@ pub fn register_all(registry: &mut Registry) {
     registry.register_function("debug", Function::new(fn_debug, 0..=0));
     registry.register_function("group_by", reduce(Form::GroupBy.function()));
     registry.register_function("sort_by", reorder(Form::SortBy.function()));
+
+    // Outline navigation, from a heading
+    registry.register_function("parent", Form::Parent.function());
+    registry.register_function("children", Form::Children.function());
+    registry.register_function("siblings", Form::Siblings.function());
+    registry.register_function("next", Form::Next.function());
+    registry.register_function("prev", Form::Prev.function());
+    registry.register_function("descendants", Form::Descendants.function());
 
     // Aliases - comprehensive for discoverability
     // Length/count
@@ -815,8 +846,8 @@ fn fn_debug(args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryError
 }
 
 /// Body for a [`Form`]. The engine evaluates the form itself, so this is
-/// never called: with one argument the engine takes over, and with any
-/// other count the arity check rejects the call first.
+/// never called: with the right number of arguments the engine takes over,
+/// and with any other the arity check rejects the call first.
 fn fn_form(_args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryError> {
     Ok(Vec::new())
 }

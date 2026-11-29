@@ -385,9 +385,13 @@ impl Engine {
                     }
                     _ => true,
                 },
-                _ => match self.stream_mode(expr) {
-                    StreamMode::PerValue | StreamMode::Reorder => input,
-                    StreamMode::Reduce => false,
+                _ => match self.registry.get_function(name).and_then(Form::of) {
+                    // Any number of headings from one.
+                    Some(Form::Children | Form::Siblings | Form::Descendants) => true,
+                    _ => match self.stream_mode(expr) {
+                        StreamMode::PerValue | StreamMode::Reorder => input,
+                        StreamMode::Reduce => false,
+                    },
                 },
             },
             // One result for each combination of the operands' values. An
@@ -633,28 +637,13 @@ impl Engine {
         let scope_end = end_heading.map_or(self.context.raw_content.len(), |h| h.offset);
 
         match kind {
-            ElementKind::Heading(level_filter) => {
-                // Walking the subtree with the lowest level seen so far: a
-                // heading is a direct child when nothing between it and the
-                // parent sits at a shallower level than it does.
-                let mut shallowest = u8::MAX;
-                let mut results = Vec::new();
-                for h in headings[parent_idx + 1..]
-                    .iter()
-                    .take_while(|h| h.level > parent_level)
-                {
-                    let is_child = h.level <= shallowest;
-                    shallowest = shallowest.min(h.level);
-                    if direct && !is_child {
-                        continue;
-                    }
-                    if level_filter.is_some_and(|level| h.level != level) {
-                        continue;
-                    }
-                    results.push(Value::Heading(h.clone()));
-                }
-                results
-            }
+            ElementKind::Heading(level_filter) => self
+                .headings_under(Some(parent), direct)
+                .into_iter()
+                .filter(|h| level_filter.is_none_or(|level| h.level == level))
+                .cloned()
+                .map(Value::Heading)
+                .collect(),
             ElementKind::Code => {
                 // A block's start_line is its opening fence's row in the
                 // document, so the global list scopes by line. Re-parsing
@@ -714,6 +703,89 @@ impl Engine {
         }
     }
 
+    /// The headings under `parent` in the outline, or under the document
+    /// itself for `None`: its children when `direct`, and otherwise every
+    /// heading down to the next one at its level or above.
+    fn headings_under(&self, parent: Option<&HeadingValue>, direct: bool) -> Vec<&HeadingValue> {
+        let headings = &self.context.headings;
+        let (after, level) = match parent {
+            Some(parent) => (parent.index + 1, parent.level),
+            None => (0, 0),
+        };
+        // Walking the subtree with the lowest level seen so far: a heading
+        // is a direct child when nothing between it and the parent sits at
+        // a shallower level than it does.
+        let mut shallowest = u8::MAX;
+        let mut found = Vec::new();
+        for h in headings
+            .get(after..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|h| h.level > level)
+        {
+            let is_child = h.level <= shallowest;
+            shallowest = shallowest.min(h.level);
+            if is_child || !direct {
+                found.push(h);
+            }
+        }
+        found
+    }
+
+    /// The heading `heading` sits under: the nearest one before it at a
+    /// shallower level.
+    fn parent_of(&self, heading: &HeadingValue) -> Option<&HeadingValue> {
+        self.context
+            .headings
+            .get(..heading.index)?
+            .iter()
+            .rev()
+            .find(|h| h.level < heading.level)
+    }
+
+    /// `parent`, `children`, `siblings`, `next`, `prev` and `descendants`:
+    /// the headings that stand in that relation to the input heading, as a
+    /// stream. Siblings are the other children of the same parent, in
+    /// document order, and `next` and `prev` the ones on either side. A
+    /// heading with no parent has none, and the document, which is the
+    /// root of the outline, has children and descendants.
+    fn eval_navigation(&self, form: Form, span: Span) -> Result<Vec<Value>, QueryError> {
+        let found = match (&self.context.current, form) {
+            (Value::Heading(h), Form::Children) => self.headings_under(Some(h), true),
+            (Value::Heading(h), Form::Descendants) => self.headings_under(Some(h), false),
+            (Value::Document(_), Form::Children) => self.headings_under(None, true),
+            (Value::Document(_), Form::Descendants) => self.headings_under(None, false),
+            (Value::Heading(h), Form::Parent) => self.parent_of(h).into_iter().collect(),
+            (Value::Heading(h), Form::Siblings) => {
+                let mut family = self.headings_under(self.parent_of(h), true);
+                family.retain(|sibling| sibling.index != h.index);
+                family
+            }
+            (Value::Heading(h), Form::Next | Form::Prev) => {
+                let family = self.headings_under(self.parent_of(h), true);
+                let at = family.iter().position(|sibling| sibling.index == h.index);
+                let beside = match form {
+                    Form::Next => at.map(|at| at + 1),
+                    _ => at.and_then(|at| at.checked_sub(1)),
+                };
+                beside
+                    .and_then(|i| family.get(i).copied())
+                    .into_iter()
+                    .collect()
+            }
+            (other, _) => {
+                return Err(self.error(
+                    QueryErrorKind::TypeError {
+                        expected: "heading",
+                        found: other.kind().to_string(),
+                    },
+                    span,
+                ));
+            }
+        };
+        Ok(found.into_iter().cloned().map(Value::Heading).collect())
+    }
+
     fn apply_filter(
         &self,
         elements: Vec<Value>,
@@ -749,10 +821,8 @@ impl Engine {
                     return Ok(vec![Value::Array(children)]);
                 }
                 "parent" => {
-                    let parent = self.context.headings[..heading.index]
-                        .iter()
-                        .rev()
-                        .find(|h| h.level < heading.level)
+                    let parent = self
+                        .parent_of(heading)
                         .map_or(Value::Null, |h| Value::Heading(h.clone()));
                     return Ok(vec![parent]);
                 }
@@ -800,18 +870,31 @@ impl Engine {
         let func = self.registry.get_function(name).cloned();
 
         if let Some(func) = func {
-            // A form's one argument is an expression the engine runs
-            // itself, so it is not evaluated here. With any other count
-            // the arity check below rejects the call.
-            if let (Some(form), [arg]) = (Form::of(&func), args) {
-                let values = match form {
-                    Form::Select => self.eval_select(arg),
-                    Form::Any => self.eval_any_all(false, arg),
-                    Form::All => self.eval_any_all(true, arg),
-                    Form::SortBy => self.eval_sort_by(arg),
-                    Form::GroupBy => self.eval_group_by(arg),
-                }?;
-                return bounded(values).map_err(|e| self.locate(e, span));
+            // A form is evaluated here, and an argument that is an
+            // expression for the engine to run is left unevaluated. With
+            // the wrong number of arguments the arity check below rejects
+            // the call.
+            if let Some(form) = Form::of(&func) {
+                let values = match (form, args) {
+                    (Form::Select, [cond]) => Some(self.eval_select(cond)),
+                    (Form::Any, [cond]) => Some(self.eval_any_all(false, cond)),
+                    (Form::All, [cond]) => Some(self.eval_any_all(true, cond)),
+                    (Form::SortBy, [key]) => Some(self.eval_sort_by(key)),
+                    (Form::GroupBy, [key]) => Some(self.eval_group_by(key)),
+                    (
+                        Form::Parent
+                        | Form::Children
+                        | Form::Siblings
+                        | Form::Next
+                        | Form::Prev
+                        | Form::Descendants,
+                        [],
+                    ) => Some(self.eval_navigation(form, span)),
+                    _ => None,
+                };
+                if let Some(values) = values {
+                    return values.and_then(bounded).map_err(|e| self.locate(e, span));
+                }
             }
 
             // Evaluate arguments
@@ -851,6 +934,14 @@ impl Engine {
             func.call(&eval_args, &self.context)
                 .and_then(bounded)
                 .map_err(|e| self.locate(e, span))
+        } else if args.is_empty()
+            && let Some(value) = self.context.current.get_property(name)
+        {
+            // A bare name that is no function reads the input's property
+            // of that name, so `.img | alt` is `.img | .alt`. Only when
+            // the input has it: anything else is still an unknown
+            // function, with its suggestions.
+            Ok(vec![value])
         } else {
             // Unknown function
             let suggestions = self.registry.suggest_function(name);
