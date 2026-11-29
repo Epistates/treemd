@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-11-29
+
 The mouse now reaches everything the keys do, the query language gains what its guide listed as not yet there, and an audit of the whole program fixed what it found. The fixes that change what is written to a file are first under Fixed. Some change behavior, queries among them, and are under Changed.
 
 ### Added
