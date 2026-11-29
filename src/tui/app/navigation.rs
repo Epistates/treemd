@@ -253,7 +253,7 @@ impl App {
         path: &std::path::Path,
         anchor: &Option<String>,
     ) -> Result<bool, String> {
-        let has_md_extension = Self::is_markdown_extension(path);
+        let has_md_extension = crate::input::is_markdown_path(path);
 
         if has_md_extension {
             self.load_file(path, anchor.as_deref())?;

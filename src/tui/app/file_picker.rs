@@ -17,17 +17,6 @@ pub struct FilePickerState {
 }
 
 impl App {
-    /// Check if a path has a markdown file extension
-    pub(super) fn is_markdown_extension(path: &std::path::Path) -> bool {
-        path.extension()
-            .and_then(|ext| ext.to_str())
-            .map(|ext| {
-                let ext_lower = ext.to_lowercase();
-                ext_lower == "md" || ext_lower == "markdown" || ext_lower == "mdown"
-            })
-            .unwrap_or(false)
-    }
-
     /// Get the effective file picker directory (custom or cwd)
     /// The directory the file picker lists: the one it was moved to, else
     /// the open file's own, else the working directory. It used to be the
@@ -70,7 +59,8 @@ impl App {
                 if !is_visible {
                     continue;
                 }
-                if ft.map(|t| t.is_file()).unwrap_or(false) && Self::is_markdown_extension(&path) {
+                if ft.map(|t| t.is_file()).unwrap_or(false) && crate::input::is_markdown_path(&path)
+                {
                     files.push(path);
                 } else if ft.map(|t| t.is_dir()).unwrap_or(false) {
                     dirs.push(path);

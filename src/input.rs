@@ -69,6 +69,32 @@ impl From<io::Error> for InputError {
 /// The path the TUI gives a document read from stdin, which has none.
 pub const STDIN_PATH: &str = "<stdin>";
 
+/// Whether `path` is named as a markdown file: `.md`, `.markdown` or
+/// `.mdown`, in any case.
+pub fn is_markdown_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["md", "markdown", "mdown"]
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+}
+
+/// Whether the file picker has anything to list for `dir`: a markdown
+/// file, or a folder to look in. Hidden entries are not listed.
+pub fn has_markdown_or_folders(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+        .any(|entry| {
+            let path = entry.path();
+            path.is_dir() || (path.is_file() && is_markdown_path(&path))
+        })
+}
+
 /// Whether `spec` names a remote document rather than a path: an http(s)
 /// URL, scheme in any case as URLs allow, or `github:owner/repo`.
 pub fn is_remote_spec(spec: &str) -> bool {
@@ -264,5 +290,31 @@ mod tests {
         let source = InputSource::Stdin(md.to_string());
         let result = process_input(source).unwrap();
         assert!(result.starts_with("# Input\n\n"));
+    }
+
+    /// What the picker has to list decides whether `treemd`, with no file
+    /// named, opens it: documents under `docs/` count, as does `README.MD`.
+    #[test]
+    fn a_directory_of_folders_or_of_markdown_in_any_case_has_something_to_pick() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!has_markdown_or_folders(dir.path()));
+
+        std::fs::write(dir.path().join("notes.txt"), "x").unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        assert!(
+            !has_markdown_or_folders(dir.path()),
+            "nothing the picker lists"
+        );
+
+        std::fs::write(dir.path().join("README.MD"), "# x").unwrap();
+        assert!(has_markdown_or_folders(dir.path()));
+        std::fs::remove_file(dir.path().join("README.MD")).unwrap();
+
+        std::fs::create_dir(dir.path().join("docs")).unwrap();
+        assert!(has_markdown_or_folders(dir.path()));
+
+        assert!(is_markdown_path(Path::new("a.mdown")));
+        assert!(!is_markdown_path(Path::new("a.md.bak")));
+        assert!(!is_markdown_path(Path::new("md")));
     }
 }

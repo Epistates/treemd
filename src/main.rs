@@ -157,21 +157,15 @@ fn main() -> Result<()> {
                 process::exit(2);
             }
             None => {
+                // The picker lists the directory's markdown files and its
+                // folders. Only files named `.md` or `.markdown`, in that
+                // case, were looked for here, so a project whose documents
+                // are all under `docs/` was "no markdown files", as was a
+                // directory holding `README.MD`, though `treemd .` opened
+                // the picker on both.
                 let cwd = std::env::current_dir().unwrap_or_default();
-                let has_markdown = std::fs::read_dir(&cwd)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|entry| entry.ok())
-                    .any(|entry| {
-                        let path = entry.path();
-                        path.is_file()
-                            && path
-                                .extension()
-                                .and_then(|ext| ext.to_str())
-                                .is_some_and(|ext| ext == "md" || ext == "markdown")
-                    });
-                if !has_markdown {
-                    eprintln!("No markdown files found in current directory.");
+                if !treemd::input::has_markdown_or_folders(&cwd) {
+                    eprintln!("No markdown files or folders in the current directory.");
                     print_usage_hint();
                     process::exit(2);
                 }
@@ -353,31 +347,10 @@ fn main() -> Result<()> {
             treemd::tui::tty::restore();
         })?;
 
-        // Get filename and path (use placeholders for stdin)
-        let (filename, file_path) = if !args.file.is_empty() && !args.file[0].is_dir() {
-            let file = &args.file[0];
-            let name = file
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("stdin")
-                .to_string();
-            // A URL or `github:` spec is kept as given: canonicalized, it
-            // resolved against a directory named `http:` in the working
-            // directory, if there was one, and the fetched page was then
-            // treated as a local file, its links and images included.
-            let path = if remote_spec.is_some() {
-                file.clone()
-            } else {
-                file.canonicalize().unwrap_or_else(|_| file.clone())
-            };
-            (name, path)
-        } else {
-            // Stdin input or directory
-            (
-                "stdin".to_string(),
-                std::path::PathBuf::from(treemd::input::STDIN_PATH),
-            )
-        };
+        let (filename, file_path) = document_identity(
+            args.file.first().map(|file| file.as_path()),
+            remote_spec.is_some(),
+        );
 
         // Determine if images are enabled
         // Priority: CLI flags > config file > default (true)
@@ -422,6 +395,38 @@ fn print_usage_hint() {
     eprintln!("Tip: Navigate to a directory with .md files, or specify a file path.");
     eprintln!("\nFor shell completion setup, use:");
     eprintln!("  treemd --setup-completions");
+}
+
+/// The name the document is shown under, and the path it is known by.
+///
+/// A document read from stdin is known by a placeholder, and that is what
+/// marks it as piped in: its links stay in the working directory and it
+/// cannot name an image by an absolute path. `treemd -` reads stdin too, but
+/// was known by the path `-`, a file like any other, so `curl ... | treemd -`
+/// had none of those limits.
+fn document_identity(file: Option<&std::path::Path>, remote: bool) -> (String, std::path::PathBuf) {
+    let named = |file: &std::path::Path| {
+        file.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("stdin")
+            .to_string()
+    };
+    match file {
+        // A URL or `github:` spec is kept as given: canonicalized, it
+        // resolved against a directory named `http:` in the working
+        // directory, if there was one, and the fetched page was then
+        // treated as a local file, its links and images included.
+        Some(file) if remote => (named(file), file.to_path_buf()),
+        Some(file) if file != std::path::Path::new("-") && !file.is_dir() => (
+            named(file),
+            file.canonicalize().unwrap_or_else(|_| file.to_path_buf()),
+        ),
+        // Stdin, or a directory to pick a file from.
+        _ => (
+            "stdin".to_string(),
+            std::path::PathBuf::from(treemd::input::STDIN_PATH),
+        ),
+    }
 }
 
 /// Whether these arguments open the TUI rather than printing and exiting.
@@ -937,4 +942,32 @@ OUTPUT FORMATS (--query-output)
 For more details, see: https://github.com/epistates/treemd
 "#;
     println!("{}", help.trim());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    /// `treemd -` reads stdin, so the document is a piped one, with a piped
+    /// document's limits. It was known by the path `-`, a file like any
+    /// other.
+    #[test]
+    fn a_dash_is_stdin_and_not_a_file_named_dash() {
+        let stdin = PathBuf::from(treemd::input::STDIN_PATH);
+        assert_eq!(document_identity(Some(Path::new("-")), false).1, stdin);
+        assert_eq!(document_identity(None, false).1, stdin);
+
+        // A file is known by where it is, and a URL as it was given.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("doc.md");
+        std::fs::write(&file, "# x").unwrap();
+        let (name, path) = document_identity(Some(&file), false);
+        assert_eq!(name, "doc.md");
+        assert_eq!(path, file.canonicalize().unwrap());
+        assert_eq!(document_identity(Some(dir.path()), false).1, stdin);
+
+        let url = Path::new("https://example.com/a.md");
+        assert_eq!(document_identity(Some(url), true).1, url);
+    }
 }
