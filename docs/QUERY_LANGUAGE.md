@@ -325,7 +325,8 @@ Comma generates multiple outputs:
 A comma separates whole queries, so it binds more loosely than `|`:
 `.h1 | text, .h2` is `(.h1 | text)` then `.h2`. Inside parentheses a comma
 yields what each side does, in turn, so the rest of the pipeline applies to
-all of it: `(.h1, .h2) | text`, `(.h3, .h4) | count`.
+all of it: `(.h1, .h2) | text`, `(.h3, .h4) | count`. Selectors listed this
+way can lead a hierarchy too: `(.h1, .h2) > .code`.
 
 ---
 

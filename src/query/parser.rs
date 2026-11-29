@@ -210,6 +210,18 @@ fn is_element_selector(expr: &Expr) -> bool {
     match expr {
         Expr::Element { .. } | Expr::Hierarchy { .. } => true,
         Expr::Group { expr, .. } => is_element_selector(expr),
+        // Selectors listed in parentheses, `(.h1, .h2) > .code`, which are
+        // written as the array of them, iterated.
+        Expr::Function { name, args, .. } if name == "_index" => matches!(
+            &args[..],
+            [
+                Expr::Array { elements, .. },
+                Expr::Literal {
+                    value: Literal::Null,
+                    ..
+                }
+            ] if elements.iter().all(is_element_selector)
+        ),
         _ => false,
     }
 }

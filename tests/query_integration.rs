@@ -1399,6 +1399,13 @@ fn a_comma_inside_parentheses_yields_each_side_in_turn() {
         run(GUIDE, r#".h3 | select((.text, .level) == 3) | text"#),
         ["Prereqs"]
     );
+    // Selectors listed this way are still selectors to `>` and `>>`.
+    assert_eq!(
+        run(GUIDE, "(.h2[Install], .h2[Usage]) > .h3 | text"),
+        ["Prereqs"]
+    );
+    assert_eq!(run(GUIDE, "(.h1, .h3) > .code | lang"), ["sh"]);
+    assert_eq!(run(GUIDE, "(.h1[Second], .h3) >> .code | lang"), ["sh"]);
     // Parentheses around one expression are grouping, as before.
     assert_eq!(run("", "(1 + 2) * 3"), ["9"]);
 }
