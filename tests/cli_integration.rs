@@ -214,6 +214,21 @@ fn a_document_without_headings_reports_none() {
     assert_eq!(stdout, "just text more text\n");
 }
 
+/// A heading ending in `{...}` lost that text to the parser's attribute
+/// syntax, so an API reference listed `## GET /users/` and `-s` could not
+/// find the heading by the name it has.
+#[test]
+fn a_heading_ending_in_braces_is_listed_and_found() {
+    let input = "## GET /users/{id}\nbody\n\n## Install {#install .wide}\n";
+    let (stdout, _, code) = run_with_stdin(&["-l", "-"], input);
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "## GET /users/{id}\n## Install\n");
+
+    let (stdout, stderr, code) = run_with_stdin(&["-s", "GET /users/{id}", "-"], input);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, "## GET /users/{id}\nbody\n");
+}
+
 /// A byte order mark in front of the first `#` hid that heading.
 #[test]
 fn a_byte_order_mark_does_not_hide_the_first_heading() {

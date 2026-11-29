@@ -96,17 +96,112 @@ pub fn parse_markdown(content: &str) -> Document {
     let body = content.strip_prefix('\u{feff}').unwrap_or(content);
     let bom_len = content.len() - body.len();
 
-    let headings = turbovault_parser::parse_headings(body)
+    let mut headings: Vec<Heading> = turbovault_parser::parse_headings(body)
         .into_iter()
         .map(|h| Heading {
             level: h.level as usize,
             text: h.text,
-            offset: h.position.offset + bom_len,
+            offset: h.position.offset,
             source_len: h.position.length,
         })
         .collect();
 
+    // The parser reads any `{...}` that ends a heading as an attribute
+    // block and drops it, so `## GET /users/{id}` came back as `GET /users/`
+    // and `## JSON {"a": 1}` as `JSON`. Where the block is text, the
+    // headings are read again with its closing brace escaped, which is how
+    // CommonMark writes a brace that is only a brace. Only the text is taken
+    // from that second reading: the offsets stay those of the document.
+    if let Some(literal) = with_literal_heading_braces(body, &headings) {
+        let reread = turbovault_parser::parse_headings(&literal);
+        if reread.len() == headings.len() {
+            for (heading, reread) in headings.iter_mut().zip(reread) {
+                heading.text = reread.text;
+            }
+        }
+    }
+
+    for heading in &mut headings {
+        heading.offset += bom_len;
+    }
+
     Document::new(content.to_string(), headings)
+}
+
+/// `body` with a backslash before the `}` that ends each heading whose
+/// trailing `{...}` block is text, or `None` when no heading has one.
+fn with_literal_heading_braces(body: &str, headings: &[Heading]) -> Option<String> {
+    let mut closers = headings
+        .iter()
+        .filter_map(|heading| literal_block_close(body, heading))
+        .peekable();
+    closers.peek()?;
+
+    let mut literal = String::with_capacity(body.len() + headings.len());
+    let mut copied = 0;
+    for close in closers {
+        literal.push_str(&body[copied..close]);
+        literal.push('\\');
+        copied = close;
+    }
+    literal.push_str(&body[copied..]);
+    Some(literal)
+}
+
+/// Where in `body` the `}` is that closes a trailing `{...}` block the
+/// parser takes for attributes though it is text, if `heading` ends in one.
+///
+/// The block is found the way pulldown-cmark finds it: the heading's text
+/// ends in `}` (before any trailing whitespace), and the nearest `{`, `}`,
+/// `<`, `>`, backslash or line break before that is a `{`. So `{{name}}`,
+/// `{:>8}` and a block followed by more text were never attribute blocks.
+fn literal_block_close(body: &str, heading: &Heading) -> Option<usize> {
+    let source = &body[heading.offset..heading.offset + heading.source_len];
+    // An ATX heading is one line. A setext heading ends with its underline,
+    // and its text is the lines before that.
+    let source = source.trim_end_matches(['\n', '\r']);
+    let text = source.rsplit_once('\n').map_or(source, |(text, _)| text);
+    let text = text.trim_end_matches([' ', '\t', '\r']);
+
+    let close = text.strip_suffix('}')?.len();
+    let open = text[..close].rfind(['{', '}', '<', '>', '\\', '\n', '\r'])?;
+    if !text[open..].starts_with('{') {
+        return None;
+    }
+    // `\{#id}` is the author saying the brace is text. The parser took the
+    // block anyway and left the backslash behind as the heading's last
+    // character.
+    let escaped = text[..open]
+        .bytes()
+        .rev()
+        .take_while(|&b| b == b'\\')
+        .count()
+        % 2
+        == 1;
+    (escaped || !is_attribute_block(&text[open + 1..close])).then_some(heading.offset + close)
+}
+
+/// Whether the inside of a `{...}` block is heading attributes and nothing
+/// else, as Pandoc reads them: `#id`, `.class`, `key=value`, and `-` for an
+/// unnumbered heading. pulldown-cmark also takes a bare word for an
+/// attribute, which is what made `{id}` and `{"a": 1}` disappear.
+fn is_attribute_block(inside: &str) -> bool {
+    fn is_name(name: &str) -> bool {
+        name.chars().any(char::is_alphanumeric)
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+    }
+
+    let mut tokens = inside.split_ascii_whitespace().peekable();
+    tokens.peek().is_some()
+        && tokens.all(|token| {
+            token == "-"
+                || token.strip_prefix(['#', '.']).is_some_and(is_name)
+                || token
+                    .split_once('=')
+                    .is_some_and(|(key, value)| is_name(key) && !value.is_empty())
+        })
 }
 
 /// `content` with each `\r` that is not part of a `\r\n` made a `\n`.

@@ -131,6 +131,19 @@ no language
 | Column A | B |
 |----------|---|
 | 1        | 2 |
+
+## Braces
+
+### GET /users/{id}
+
+### JSON {"a": 1}
+
+### Install {#install .wide}
+
+### Escaped \{#literal}
+
+Setext with a placeholder {name}
+--------------------------------
 "#;
 
 /// One line per extracted value, in a fixed order, so a change shows up as a
@@ -249,6 +262,82 @@ fn the_extracted_shape_of_every_construct_is_unchanged() {
     }
 }
 
+/// The parser reads a `{...}` block that ends a heading as attributes and
+/// drops it, whatever is inside: `## GET /users/{id}` was listed as
+/// `GET /users/` and `-s 'GET /users/{id}'` found nothing. Only a block of
+/// `#id`, `.class` and `key=value` tokens (or Pandoc's `-`) is attributes;
+/// anything else is the heading's text.
+#[test]
+fn a_heading_keeps_a_trailing_brace_block_that_is_not_attributes() {
+    for (source, text) in [
+        // Text: a bare word, JSON, an empty block, punctuation.
+        ("## GET /users/{id}\n", "GET /users/{id}"),
+        ("## JSON {\"a\": 1}\n", "JSON {\"a\": 1}"),
+        ("## Placeholder {}\n", "Placeholder {}"),
+        ("## Spread {...}\n", "Spread {...}"),
+        ("## Shell ${HOME}\n", "Shell ${HOME}"),
+        ("## Set {a, b}\n", "Set {a, b}"),
+        ("## Mixed {#id word}\n", "Mixed {#id word}"),
+        ("## Call {.map(f)}\n", "Call {.map(f)}"),
+        ("## Trailing spaces {id}   \n", "Trailing spaces {id}"),
+        ("## Windows {id}\r\nbody\r\n", "Windows {id}"),
+        ("## No newline {id}", "No newline {id}"),
+        ("## After a closer ## {id}\n", "After a closer ## {id}"),
+        ("> ## Quoted {id}\n> body\n", "Quoted {id}"),
+        ("- ## Listed {id}\n", "Listed {id}"),
+        ("Setext {id}\n===========\n", "Setext {id}"),
+        ("Two\nlines {id}\n----------\n", "Two lines {id}"),
+        ("> Quoted setext {id}\n> ---\n", "Quoted setext {id}"),
+        // Inline markup in and around the block is still read as markup.
+        ("## An *emphasized {word*}\n", "An emphasized {word}"),
+        (
+            "## A [link][r] {id}\n\n[r]: https://example.com\n",
+            "A link {id}",
+        ),
+        // An escaped brace is how to write one that is text.
+        ("## Escaped \\{#literal}\n", "Escaped {#literal}"),
+        // Attributes, stripped as before.
+        ("## Install {#install .wide}\n", "Install"),
+        ("## Only an id {#only}\n", "Only an id"),
+        ("## A class {.wide}\n", "A class"),
+        ("## Numbered id {#1-intro}\n", "Numbered id"),
+        ("## Pandoc {-}\n", "Pandoc"),
+        ("## Pandoc {#sec:intro .unnumbered}\n", "Pandoc"),
+        ("## Quarto {background-color=\"aqua\"}\n", "Quarto"),
+        ("## Mixed {#id data-level=2}\n", "Mixed"),
+        ("Setext {#id}\n============\n", "Setext"),
+        // Never an attribute block, and untouched.
+        ("## Mid {id} sentence\n", "Mid {id} sentence"),
+        ("## Closed {id} ##\n", "Closed {id}"),
+        ("## Template {{name}}\n", "Template {{name}}"),
+        ("## Format {:>8}\n", "Format {:>8}"),
+    ] {
+        let doc = parse_markdown(source);
+        assert_eq!(doc.headings.len(), 1, "{source:?}");
+        assert_eq!(doc.headings[0].text, text, "{source:?}");
+    }
+}
+
+/// Putting the text back must not move anything: offsets and lengths are
+/// still those of the document as written.
+#[test]
+fn a_restored_brace_block_leaves_offsets_alone() {
+    let source = "# A {x}\none\n\n## GET /users/{id}\ntwo\n\n## Last {#id}\nthree\n";
+    let doc = parse_markdown(source);
+    let texts: Vec<&str> = doc.headings.iter().map(|h| h.text.as_str()).collect();
+    assert_eq!(texts, ["A {x}", "GET /users/{id}", "Last"]);
+    assert_eq!(doc.content, source);
+    assert_eq!(
+        doc.extract_section("GET /users/{id}").as_deref(),
+        Some("two")
+    );
+    assert_eq!(
+        doc.extract_section("A {x}").as_deref(),
+        Some("one\n\n## GET /users/{id}\ntwo\n\n## Last {#id}\nthree")
+    );
+    assert_eq!(doc.heading_lines(), [1, 4, 7]);
+}
+
 /// Generated output, not hand-written. Verified against turbovault-parser
 /// 2.1.0, which fixed quoted images and links, quoted fences after a list,
 /// and code block line numbers. The `start`/`end` pairs are the opening and
@@ -257,6 +346,10 @@ fn the_extracted_shape_of_every_construct_is_unchanged() {
 /// Since 3.3 the first heading reads `Heading with an image`. It used to end
 /// in its image's alt, `heading-img`, copied into the heading text as well as
 /// onto the image (Epistates/turbovault#78).
+///
+/// The headings under `Braces` are as treemd reports them, not the parser:
+/// it drops every trailing `{...}` block, and treemd puts back the ones that
+/// are text. See `a_heading_keeps_a_trailing_brace_block_that_is_not_attributes`.
 const EXPECTED: &str = r#"== headings ==
 h1 "Heading with an image"
 h2 "Lists"
@@ -264,6 +357,12 @@ h2 "Blockquotes"
 h2 "Callouts"
 h2 "Code"
 h2 "Table"
+h2 "Braces"
+h3 "GET /users/{id}"
+h3 "JSON {\"a\": 1}"
+h3 "Install"
+h3 "Escaped {#literal}"
+h2 "Setext with a placeholder {name}"
 == images ==
 alt="heading-img" src="heading.png" title=None
 alt="inline" src="inline.png" title=None
