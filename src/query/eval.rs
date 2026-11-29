@@ -239,12 +239,15 @@ impl Engine {
             Expr::Hierarchy { .. } => true,
             Expr::Group { expr, .. } => self.yields_stream(expr, input),
             Expr::Conditional {
+                condition,
                 then_branch,
                 else_branch,
                 ..
             } => {
-                // With no `else` the input passes through unchanged.
-                self.yields_stream(then_branch, input)
+                // Each value of the condition picks a branch. With no
+                // `else` the input passes through unchanged.
+                self.yields_stream(condition, input)
+                    || self.yields_stream(then_branch, input)
                     || else_branch
                         .as_deref()
                         .map_or(input, |e| self.yields_stream(e, input))
@@ -267,6 +270,11 @@ impl Engine {
                 },
             },
             Expr::Binary { .. } if self.stream_mode(expr) == StreamMode::Reduce => false,
+            // One result for each combination of the operands' values.
+            Expr::Binary { left, right, .. } => {
+                self.yields_stream(left, input) || self.yields_stream(right, input)
+            }
+            Expr::Unary { expr, .. } => self.yields_stream(expr, input),
             _ => input,
         }
     }
@@ -939,40 +947,43 @@ impl Engine {
         right: &Expr,
         _span: Span,
     ) -> Result<Vec<Value>, QueryError> {
-        let left_vals = self.eval_expr(left)?;
-        let right_vals = self.eval_expr(right)?;
+        let lefts = operand(self.eval_expr(left)?);
+        let rights = operand(self.eval_expr(right)?);
 
-        let left_val = left_vals.into_iter().next().unwrap_or(Value::Null);
-        let right_val = right_vals.into_iter().next().unwrap_or(Value::Null);
-
-        let result = match op {
-            BinaryOp::Eq => Value::Bool(values_equal(&left_val, &right_val)),
-            BinaryOp::Ne => Value::Bool(!values_equal(&left_val, &right_val)),
-            // jq's order across types, the one `sort` uses: null, booleans,
-            // numbers, strings, arrays, objects. Values of different types
-            // used to compare as equal, so `<` and `>` were false while `<=`
-            // and `>=` were true for the same pair.
-            BinaryOp::Lt => Value::Bool(left_val.sort_cmp(&right_val).is_lt()),
-            BinaryOp::Le => Value::Bool(left_val.sort_cmp(&right_val).is_le()),
-            BinaryOp::Gt => Value::Bool(left_val.sort_cmp(&right_val).is_gt()),
-            BinaryOp::Ge => Value::Bool(left_val.sort_cmp(&right_val).is_ge()),
-            BinaryOp::And => Value::Bool(left_val.is_truthy() && right_val.is_truthy()),
-            BinaryOp::Or => Value::Bool(left_val.is_truthy() || right_val.is_truthy()),
-            BinaryOp::Add => add_values(&left_val, &right_val)?,
-            BinaryOp::Sub => sub_values(&left_val, &right_val)?,
-            BinaryOp::Mul => mul_values(&left_val, &right_val)?,
-            BinaryOp::Div => div_values(&left_val, &right_val)?,
-            BinaryOp::Mod => mod_values(&left_val, &right_val)?,
-            BinaryOp::Alt => {
-                if left_val.is_truthy() {
-                    left_val
-                } else {
-                    right_val
+        // One result for each combination of the operands' values, as in
+        // jq. Only the first value of each used to count, so
+        // `.h2.text + "!"` gave one line however many h2s there were, and
+        // `select(.children[].text == "Usage")` tested the first child.
+        let mut results = Vec::with_capacity(lefts.len() * rights.len());
+        match op {
+            // jq runs through the left operand's values for these two.
+            BinaryOp::And | BinaryOp::Or => {
+                for left in &lefts {
+                    for right in &rights {
+                        results.push(apply_binary(op, left, right)?);
+                    }
                 }
             }
-        };
+            // The left operand's truthy values, or failing any, the
+            // right operand's.
+            BinaryOp::Alt => {
+                results.extend(lefts.into_iter().filter(Value::is_truthy));
+                if results.is_empty() {
+                    results = rights;
+                }
+            }
+            // And through the right operand's for the rest, so
+            // `(1, 2) + (10, 20)` is 11, 12, 21, 22.
+            _ => {
+                for right in &rights {
+                    for left in &lefts {
+                        results.push(apply_binary(op, left, right)?);
+                    }
+                }
+            }
+        }
 
-        Ok(vec![result])
+        Ok(results)
     }
 
     fn eval_unary(
@@ -981,27 +992,23 @@ impl Engine {
         expr: &Expr,
         _span: Span,
     ) -> Result<Vec<Value>, QueryError> {
-        let vals = self.eval_expr(expr)?;
-        let val = vals.into_iter().next().unwrap_or(Value::Null);
-
-        let result = match op {
-            UnaryOp::Not => Value::Bool(!val.is_truthy()),
-            UnaryOp::Neg => match val {
-                Value::Number(n) => Value::Number(-n),
-                other => {
-                    return Err(QueryError::new(
+        operand(self.eval_expr(expr)?)
+            .into_iter()
+            .map(|val| match op {
+                UnaryOp::Not => Ok(Value::Bool(!val.is_truthy())),
+                UnaryOp::Neg => match val {
+                    Value::Number(n) => Ok(Value::Number(-n)),
+                    other => Err(QueryError::new(
                         QueryErrorKind::InvalidOperation(format!(
                             "{} cannot be negated",
                             other.kind()
                         )),
                         Span::default(),
                         String::new(),
-                    ));
-                }
-            },
-        };
-
-        Ok(vec![result])
+                    )),
+                },
+            })
+            .collect()
     }
 
     fn eval_object(
@@ -1040,19 +1047,21 @@ impl Engine {
         then_branch: &Expr,
         else_branch: Option<&Expr>,
     ) -> Result<Vec<Value>, QueryError> {
-        let cond_vals = self.eval_expr(condition)?;
-        let cond = cond_vals.into_iter().next().unwrap_or(Value::Null);
-
-        if cond.is_truthy() {
-            self.eval_expr(then_branch)
-        } else if let Some(else_expr) = else_branch {
-            self.eval_expr(else_expr)
-        } else {
-            // No `else` passes the input through, as in jq 1.7, so
-            // `if .level == 1 then upper end` leaves other headings alone
-            // rather than turning them into null.
-            Ok(vec![self.context.current.clone()])
+        // Each value of the condition picks a branch, as in jq.
+        let mut results = Vec::new();
+        for cond in operand(self.eval_expr(condition)?) {
+            if cond.is_truthy() {
+                results.extend(self.eval_expr(then_branch)?);
+            } else if let Some(else_expr) = else_branch {
+                results.extend(self.eval_expr(else_expr)?);
+            } else {
+                // No `else` passes the input through, as in jq 1.7, so
+                // `if .level == 1 then upper end` leaves other headings
+                // alone rather than turning them into null.
+                results.push(self.context.current.clone());
+            }
         }
+        Ok(results)
     }
 }
 
@@ -1463,6 +1472,51 @@ fn code_matches_language(code: &CodeValue, language: &str) -> bool {
     code.language
         .as_deref()
         .is_some_and(|lang| lang.eq_ignore_ascii_case(language))
+}
+
+/// The values of an operator's operand or a condition, with `null`
+/// standing in when there are none. That is not jq, where nothing in gives
+/// nothing out, but a selector that matches nothing is common here: it
+/// keeps `.fm.draft != true` true of a document with no front matter and
+/// `.h2[Missing] // "none"` falling back, as they always have.
+fn operand(values: Vec<Value>) -> Vec<Value> {
+    if values.is_empty() {
+        vec![Value::Null]
+    } else {
+        values
+    }
+}
+
+/// `left op right` for one pair of values. For `//` that is the left value
+/// when it is truthy; over whole streams `Engine::eval_binary` chooses
+/// between the operands itself.
+fn apply_binary(op: BinaryOp, left: &Value, right: &Value) -> Result<Value, QueryError> {
+    Ok(match op {
+        BinaryOp::Eq => Value::Bool(values_equal(left, right)),
+        BinaryOp::Ne => Value::Bool(!values_equal(left, right)),
+        // jq's order across types, the one `sort` uses: null, booleans,
+        // numbers, strings, arrays, objects. Values of different types
+        // used to compare as equal, so `<` and `>` were false while `<=`
+        // and `>=` were true for the same pair.
+        BinaryOp::Lt => Value::Bool(left.sort_cmp(right).is_lt()),
+        BinaryOp::Le => Value::Bool(left.sort_cmp(right).is_le()),
+        BinaryOp::Gt => Value::Bool(left.sort_cmp(right).is_gt()),
+        BinaryOp::Ge => Value::Bool(left.sort_cmp(right).is_ge()),
+        BinaryOp::And => Value::Bool(left.is_truthy() && right.is_truthy()),
+        BinaryOp::Or => Value::Bool(left.is_truthy() || right.is_truthy()),
+        BinaryOp::Add => add_values(left, right)?,
+        BinaryOp::Sub => sub_values(left, right)?,
+        BinaryOp::Mul => mul_values(left, right)?,
+        BinaryOp::Div => div_values(left, right)?,
+        BinaryOp::Mod => mod_values(left, right)?,
+        BinaryOp::Alt => {
+            if left.is_truthy() {
+                left.clone()
+            } else {
+                right.clone()
+            }
+        }
+    })
 }
 
 /// `==` as jq has it: values of different types are never equal, so

@@ -333,6 +333,75 @@ fn a_stage_led_by_count_reduces() {
 }
 
 // ---------------------------------------------------------------------------
+// Operands and conditions that yield several values
+// ---------------------------------------------------------------------------
+
+/// An operator took the first value of each operand and dropped the rest
+/// without a word: `.h2.text + "!"` printed `Install!` alone, and
+/// `select(.children[].text == "Usage")` tested each heading's first child.
+#[test]
+fn an_operator_gives_one_result_for_each_combination_of_its_operands_values() {
+    assert_eq!(
+        run(GUIDE, r#".h2.text + "!""#),
+        ["Install!", "Usage!", "API!", "Sub!"]
+    );
+    assert_eq!(
+        run(GUIDE, r#".h | select(.children[].text == "Usage") | text"#),
+        ["Title"]
+    );
+    // jq's order: the right operand's values change slowest.
+    assert_eq!(run("", "[1, 2][] + [10, 20][]"), ["11", "12", "21", "22"]);
+    assert_eq!(run("", "-[1, 2][]"), ["-1", "-2"]);
+    assert_eq!(run("", "not [true, false][]"), ["false", "true"]);
+    // The results are a stream, so a collection function takes them all.
+    assert_eq!(run(GUIDE, r#".h2.text + "!" | count"#), ["4"]);
+}
+
+/// `if` read the first value of its condition only.
+#[test]
+fn each_value_of_a_condition_picks_a_branch() {
+    assert_eq!(
+        run("", r#"if [true, false][] then "y" else "n" end"#),
+        ["y", "n"]
+    );
+    assert_eq!(
+        run(GUIDE, r#"if .h1.text == "Title" then "first" end"#).len(),
+        2
+    );
+}
+
+/// `a // b` is the truthy values of `a`, or failing any, the values of `b`.
+#[test]
+fn alternative_keeps_every_truthy_value_of_its_left_side() {
+    assert_eq!(
+        run("", r#"[null, "a", false, "b"][] // "none""#),
+        ["a", "b"]
+    );
+    assert_eq!(run("", r#"[null, false][] // "none""#), ["none"]);
+    assert_eq!(run(GUIDE, r#"(.code | .lang) // "none""#), ["rust", "sh"]);
+    assert_eq!(run(GUIDE, r#".code | .lang // "none""#), ["rust", "sh"]);
+}
+
+/// An operand that yields nothing still counts as `null`, as it did when
+/// only first values counted, so a selector that matches nothing does not
+/// make the whole expression vanish.
+#[test]
+fn an_operand_that_yields_nothing_counts_as_null() {
+    assert_eq!(run(GUIDE, ".h3[Missing].level + 1"), ["1"]);
+    assert_eq!(run(GUIDE, r#".h2[9] // "none""#), ["none"]);
+    assert_eq!(run(GUIDE, r#"if .h2[9] then "y" else "n" end"#), ["n"]);
+    assert_eq!(run(GUIDE, "not .h2[9]"), ["true"]);
+    assert_eq!(run("# No front matter\n", ".fm.draft != true"), ["true"]);
+    assert_eq!(
+        run(
+            "# No front matter\n",
+            ".h | select(.fm.draft != true) | text"
+        ),
+        ["No front matter"]
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Conditionals (item 4b)
 // ---------------------------------------------------------------------------
 
