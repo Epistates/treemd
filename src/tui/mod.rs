@@ -192,11 +192,10 @@ pub fn run(terminal: &mut DefaultTerminal, app: App) -> Result<()> {
                 continue;
             }
 
-            // If mermaid image dims arrived during this frame, schedule an immediate
-            // second draw so the corrected placeholder sizes take effect without
-            // requiring a keypress.
-            #[cfg(all(feature = "mermaid", unix))]
-            if app.mermaid_needs_reindex {
+            // If what is drawn as pictures changed during this frame (a
+            // diagram's size arrived), draw again at once, so the rows it
+            // is given are right without waiting for a key.
+            if app.pictures_stale {
                 needs_redraw = true;
                 continue;
             }

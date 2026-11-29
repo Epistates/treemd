@@ -252,6 +252,8 @@ impl App {
             }
             Some(Err(_)) => {
                 self.image_failures.insert(path, stamp);
+                // It is not going to be drawn, so its rows are given back.
+                self.pictures_stale = true;
                 return;
             }
             Some(Ok(image)) => image,
@@ -427,7 +429,8 @@ impl App {
             // dropped when it arrives.
             self.mermaid_pending.clear();
             self.mermaid_placeholder_rows.clear();
-            self.mermaid_needs_reindex = false;
+            // The rows measured at the old width are gone with it.
+            self.pictures_stale = true;
             self.mermaid_last_render_width = target_px;
             self.mermaid_last_dark = dark;
         }
@@ -482,7 +485,10 @@ impl App {
             let protocol = match result.diagram {
                 Ok(protocol) => protocol,
                 Err(e) => {
+                    // Shown as its source from the next frame, with why.
+                    self.set_status_message(&format!("⚠ mermaid diagram not drawn: {e}"));
                     self.mermaid_render_errors.insert(result.hash, e);
+                    self.pictures_stale = true;
                     continue;
                 }
             };
@@ -490,7 +496,7 @@ impl App {
             self.mermaid_protocol_cache.insert(result.hash, protocol);
             self.mermaid_placeholder_rows
                 .insert(result.hash, rows.max(1));
-            self.mermaid_needs_reindex = true;
+            self.pictures_stale = true;
 
             // Up to 64 MB each, and kept for the whole session at one
             // width, so bounded like the image cache: the oldest go first,
@@ -503,24 +509,6 @@ impl App {
             }
         }
         arrived
-    }
-
-    /// Re-index interactive elements using pixel-accurate placeholder rows if new dims arrived.
-    ///
-    /// Called once per frame (before rendering). On the frame after a mermaid diagram is first
-    /// rendered, this replaces the heuristic placeholder sizes with the real image heights so
-    /// the blank-line reservation matches the displayed image.
-    #[cfg(all(feature = "mermaid", unix))]
-    pub fn reindex_mermaid_if_needed(&mut self) {
-        if !self.mermaid_needs_reindex {
-            return;
-        }
-        self.mermaid_needs_reindex = false;
-        let content_text = self.displayed_section_content().to_string();
-        use crate::parser::content::parse_content;
-        let blocks = parse_content(&content_text, 0);
-        let rows = self.mermaid_placeholder_rows.clone();
-        self.interactive_state.index_elements(&blocks, &rows);
     }
 
     /// Get the hash for a mermaid source string.

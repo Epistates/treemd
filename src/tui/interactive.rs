@@ -8,7 +8,7 @@
 //! - Tables (navigate cells)
 //! - Images (view info)
 
-use crate::parser::output::{Block, InlineElement, ListItem};
+use crate::parser::output::{Block, InlineElement};
 use crate::parser::{Link, LinkTarget};
 use std::collections::HashMap;
 
@@ -43,17 +43,123 @@ pub const BLOCK_IMAGE_TOTAL_LINES: usize = 1 + IMAGE_PLACEHOLDER_LINES; // 17
 pub const PARAGRAPH_IMAGE_PLACEHOLDER_LINES: usize = 13;
 pub const PARAGRAPH_WITH_IMAGE_TOTAL_LINES: usize = 1 + PARAGRAPH_IMAGE_PLACEHOLDER_LINES; // 14
 
-/// Does this list item carry an image anywhere in it?
+/// What of a section the terminal is shown as pictures. The element index
+/// and the renderer are both given it, so they reserve the same rows.
 ///
-/// A list item's `inline` is the complete run for the item: the parser lifts
-/// the inline elements of its nested blocks into it too, so this one check
-/// covers `- item ![a](a.png)` and an image in an indented continuation alike.
-/// The counter, the renderer and the element index all ask this, so they
-/// reserve, draw and address the same rows.
-pub(crate) fn list_item_has_image(item: &ListItem) -> bool {
-    item.inline
+/// Rows were reserved for every image and every mermaid block, drawn or
+/// not. An image that cannot be drawn (a badge fetched from the web, any
+/// image with `--no-images` or in a terminal without graphics) left thirteen
+/// blank rows under its paragraph, and a diagram left its header and up to
+/// a hundred and twenty, with its source nowhere to be read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pictures {
+    /// The sources, as written, of the images that are drawn. Any other
+    /// image is named by its alt text, on the line it is written in.
+    pub images: std::collections::HashSet<String>,
+    /// Whether mermaid diagrams are drawn. Where they are not, a diagram is
+    /// shown as its source, the code it is.
+    pub diagrams: bool,
+    /// The rows of each diagram drawn so far, by the hash of its source.
+    pub diagram_rows: HashMap<u64, usize>,
+    /// The diagrams that could not be drawn, which are shown as source too.
+    pub failed_diagrams: std::collections::HashSet<u64>,
+}
+
+impl Pictures {
+    /// Every image and diagram of `blocks` drawn, for a test of the rows
+    /// they are given.
+    #[cfg(test)]
+    pub fn all_of(blocks: &[Block]) -> Self {
+        Self {
+            images: image_sources(blocks).map(str::to_string).collect(),
+            diagrams: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the image written as `src` is drawn.
+    pub fn shows(&self, src: &str) -> bool {
+        self.images.contains(src)
+    }
+
+    /// Whether any image among `inline` is drawn, which is what gives a
+    /// paragraph or a list item rows to draw into.
+    ///
+    /// A list item's `inline` is the complete run for the item: the parser
+    /// lifts the inline elements of its nested blocks into it too, so this
+    /// covers `- item ![a](a.png)` and an image in an indented continuation
+    /// alike.
+    pub fn shows_any(&self, inline: &[InlineElement]) -> bool {
+        inline
+            .iter()
+            .any(|e| matches!(e, InlineElement::Image { src, .. } if self.shows(src)))
+    }
+
+    /// The rows a fenced block is given for its diagram, when it is a
+    /// mermaid block that is drawn as one: its measured height once it has
+    /// been drawn, an estimate from its source until then.
+    pub fn diagram_rows(&self, language: Option<&str>, source: &str) -> Option<usize> {
+        #[cfg(all(feature = "mermaid", unix))]
+        if self.diagrams && language == Some("mermaid") {
+            let hash = mermaid_hash(source);
+            if !self.failed_diagrams.contains(&hash) {
+                return Some(
+                    self.diagram_rows
+                        .get(&hash)
+                        .copied()
+                        .unwrap_or_else(|| mermaid_placeholder_lines(source)),
+                );
+            }
+        }
+        let _ = (language, source);
+        None
+    }
+
+    /// The lines a fenced block is drawn on: a diagram's header and its
+    /// rows, or the code between its two fences.
+    pub fn code_lines(&self, language: Option<&str>, content: &str) -> usize {
+        match self.diagram_rows(language, content) {
+            Some(rows) => 1 + rows,
+            None => 2 + content.lines().count(),
+        }
+    }
+
+    /// A number that changes when what is drawn does, for a cache key.
+    pub fn key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut images: Vec<&String> = self.images.iter().collect();
+        images.sort_unstable();
+        let mut rows: Vec<(&u64, &usize)> = self.diagram_rows.iter().collect();
+        rows.sort_unstable();
+        let mut failed: Vec<&u64> = self.failed_diagrams.iter().collect();
+        failed.sort_unstable();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (images, self.diagrams, rows, failed).hash(&mut hasher);
+        hasher.finish()
+    }
+}
+
+/// The source of each image that may be given rows of its own: one in a
+/// top-level paragraph or list item, or a top-level image block.
+pub(crate) fn image_sources(blocks: &[Block]) -> impl Iterator<Item = &str> {
+    fn of(inline: &[InlineElement]) -> impl Iterator<Item = &str> {
+        inline.iter().filter_map(|e| match e {
+            InlineElement::Image { src, .. } => Some(src.as_str()),
+            _ => None,
+        })
+    }
+    blocks
         .iter()
-        .any(|e| matches!(e, InlineElement::Image { .. }))
+        .flat_map(|block| -> Box<dyn Iterator<Item = &str>> {
+            match block {
+                Block::Paragraph { inline, .. } => Box::new(of(inline)),
+                Block::List { items, .. } => {
+                    Box::new(items.iter().flat_map(|item| of(&item.inline)))
+                }
+                Block::Image { src, .. } => Box::new(std::iter::once(src.as_str())),
+                _ => Box::new(std::iter::empty()),
+            }
+        })
 }
 
 /// Compute the hash key for a mermaid source string (mirrors App::mermaid_source_hash).
@@ -70,6 +176,7 @@ fn mermaid_hash(source: &str) -> u64 {
 /// Counts significant lines (nodes, edges, labels) and multiplies by a per-line
 /// row estimate. Clamped to a sensible min/max so simple diagrams don't waste
 /// space and very complex ones still fit.
+#[cfg(all(feature = "mermaid", unix))]
 pub fn mermaid_placeholder_lines(source: &str) -> usize {
     let node_lines = source
         .lines()
@@ -234,24 +341,10 @@ impl InteractiveState {
     ///
     /// WikiLinks are preprocessed into standard markdown links with `wikilink:` URL prefix,
     /// so they are detected during Block parsing along with regular links.
-    pub fn index_elements(
-        &mut self,
-        blocks: &[Block],
-        mermaid_rows: &std::collections::HashMap<u64, usize>,
-    ) {
+    pub fn index_elements(&mut self, blocks: &[Block], pictures: &Pictures) {
         self.elements.clear();
         self.block_lines.clear();
         let mut current_line = 0;
-
-        // Resolve placeholder rows: use cached pixel-based value if available, else heuristic.
-        #[cfg(all(feature = "mermaid", unix))]
-        let mermaid_rows_for = |source: &str| -> usize {
-            let hash = mermaid_hash(source);
-            mermaid_rows
-                .get(&hash)
-                .copied()
-                .unwrap_or_else(|| mermaid_placeholder_lines(source))
-        };
 
         for (block_idx, block) in blocks.iter().enumerate() {
             let start_line = current_line;
@@ -273,7 +366,7 @@ impl InteractiveState {
 
                     // Count lines for this details block
                     let lines = 1 + if is_expanded {
-                        count_block_lines(nested, mermaid_rows)
+                        count_block_lines(nested, pictures)
                     } else {
                         0
                     };
@@ -355,13 +448,8 @@ impl InteractiveState {
                                         sub_idx: Some(nested_base + CODE_BLOCK_OFFSET),
                                     };
 
-                                    #[cfg(all(feature = "mermaid", unix))]
-                                    let code_lines = if language.as_deref() == Some("mermaid") {
-                                        1 + mermaid_rows_for(content)
-                                    } else {
-                                        2 + content.lines().count()
-                                    };
-                                    #[cfg(not(all(feature = "mermaid", unix)))]
+                                    // The code it is: only a top-level mermaid block
+                                    // is drawn as a diagram.
                                     let code_lines = 2 + content.lines().count();
 
                                     self.elements.push(InteractiveElement {
@@ -428,15 +516,20 @@ impl InteractiveState {
                                 _ => {
                                     // Other block types - just count lines
                                     current_line +=
-                                        count_single_block_lines(nested_block, mermaid_rows);
+                                        count_single_block_lines(nested_block, pictures);
                                 }
                             }
                         }
                     }
                 }
                 Block::Paragraph { inline, .. } => {
-                    // Extract links and images from inline elements
-                    let mut paragraph_has_image = false;
+                    // Extract links and images from inline elements. An
+                    // image that is drawn is given rows under the text.
+                    let lines = if pictures.shows_any(inline) {
+                        PARAGRAPH_WITH_IMAGE_TOTAL_LINES
+                    } else {
+                        1
+                    };
                     for (inline_idx, inline_elem) in inline.iter().enumerate() {
                         if let InlineElement::Link { text, url, .. } = inline_elem {
                             let id = ElementId {
@@ -456,7 +549,6 @@ impl InteractiveState {
                                 line_range: (current_line, current_line + 1),
                             });
                         } else if let InlineElement::Image { alt, src, .. } = inline_elem {
-                            paragraph_has_image = true;
                             let id = ElementId {
                                 block_idx,
                                 sub_idx: Some(inline_idx),
@@ -469,18 +561,11 @@ impl InteractiveState {
                                     src: src.clone(),
                                     block_idx,
                                 },
-                                line_range: (
-                                    current_line,
-                                    current_line + PARAGRAPH_WITH_IMAGE_TOTAL_LINES,
-                                ),
+                                line_range: (current_line, current_line + lines),
                             });
                         }
                     }
-                    if paragraph_has_image {
-                        current_line += PARAGRAPH_WITH_IMAGE_TOTAL_LINES;
-                    } else {
-                        current_line += 1;
-                    }
+                    current_line += lines;
                 }
                 Block::List { items, .. } => {
                     // Extract checkboxes and links from list items
@@ -548,34 +633,40 @@ impl InteractiveState {
                         // Images in the item's own inline run. `render_inline_images`
                         // positions from this range and skips anything shorter than
                         // three rows, so the range has to span the placeholder the
-                        // renderer reserves or the image is silently dropped.
-                        if list_item_has_image(item) {
-                            let image_start = current_line;
-                            for (inline_idx, inline_elem) in item.inline.iter().enumerate() {
-                                let InlineElement::Image { alt, src, .. } = inline_elem else {
-                                    continue;
-                                };
-                                let id = ElementId {
+                        // renderer reserves or the image is silently dropped. One
+                        // that is not drawn is on the item's own row, by its name.
+                        let shown = pictures.shows_any(&item.inline);
+                        let image_rows = if shown {
+                            (
+                                current_line,
+                                current_line + PARAGRAPH_IMAGE_PLACEHOLDER_LINES,
+                            )
+                        } else {
+                            (item_start_line, item_start_line + 1)
+                        };
+                        for (inline_idx, inline_elem) in item.inline.iter().enumerate() {
+                            let InlineElement::Image { alt, src, .. } = inline_elem else {
+                                continue;
+                            };
+                            let id = ElementId {
+                                block_idx,
+                                sub_idx: Some(
+                                    item_idx * ITEM_MULTIPLIER
+                                        + inline_idx * NESTED_MULTIPLIER
+                                        + INLINE_IMAGE_OFFSET,
+                                ),
+                            };
+                            self.elements.push(InteractiveElement {
+                                id,
+                                element_type: ElementType::Image {
+                                    alt: alt.clone(),
+                                    src: src.clone(),
                                     block_idx,
-                                    sub_idx: Some(
-                                        item_idx * ITEM_MULTIPLIER
-                                            + inline_idx * NESTED_MULTIPLIER
-                                            + INLINE_IMAGE_OFFSET,
-                                    ),
-                                };
-                                self.elements.push(InteractiveElement {
-                                    id,
-                                    element_type: ElementType::Image {
-                                        alt: alt.clone(),
-                                        src: src.clone(),
-                                        block_idx,
-                                    },
-                                    line_range: (
-                                        image_start,
-                                        image_start + PARAGRAPH_IMAGE_PLACEHOLDER_LINES,
-                                    ),
-                                });
-                            }
+                                },
+                                line_range: image_rows,
+                            });
+                        }
+                        if shown {
                             current_line += PARAGRAPH_IMAGE_PLACEHOLDER_LINES;
                         }
 
@@ -593,13 +684,8 @@ impl InteractiveState {
                                         sub_idx: Some(nested_base + CODE_BLOCK_OFFSET),
                                     };
 
-                                    #[cfg(all(feature = "mermaid", unix))]
-                                    let lines = if language.as_deref() == Some("mermaid") {
-                                        1 + mermaid_rows_for(content)
-                                    } else {
-                                        2 + content.lines().count()
-                                    };
-                                    #[cfg(not(all(feature = "mermaid", unix)))]
+                                    // The code it is: only a top-level mermaid block
+                                    // is drawn as a diagram.
                                     let lines = 2 + content.lines().count();
 
                                     self.elements.push(InteractiveElement {
@@ -660,7 +746,7 @@ impl InteractiveState {
                                 _ => {
                                     // Non-interactive nested blocks
                                     current_line +=
-                                        count_single_block_lines(nested_block, mermaid_rows);
+                                        count_single_block_lines(nested_block, pictures);
                                 }
                             }
                         }
@@ -675,14 +761,7 @@ impl InteractiveState {
                     };
 
                     // Mermaid blocks use placeholder lines; regular code uses fences + content
-                    #[cfg(all(feature = "mermaid", unix))]
-                    let lines = if language.as_deref() == Some("mermaid") {
-                        1 + mermaid_rows_for(content) // header + blank lines
-                    } else {
-                        2 + content.lines().count() // +2 for fences
-                    };
-                    #[cfg(not(all(feature = "mermaid", unix)))]
-                    let lines = 2 + content.lines().count();
+                    let lines = pictures.code_lines(language.as_deref(), content);
 
                     self.elements.push(InteractiveElement {
                         id,
@@ -735,6 +814,12 @@ impl InteractiveState {
                         block_idx,
                         sub_idx: None,
                     };
+                    // Its label, and under it the rows it is drawn in.
+                    let lines = if pictures.shows(src) {
+                        BLOCK_IMAGE_TOTAL_LINES
+                    } else {
+                        1
+                    };
 
                     self.elements.push(InteractiveElement {
                         id,
@@ -743,14 +828,14 @@ impl InteractiveState {
                             src: src.clone(),
                             block_idx,
                         },
-                        line_range: (current_line, current_line + BLOCK_IMAGE_TOTAL_LINES),
+                        line_range: (current_line, current_line + lines),
                     });
 
-                    current_line += BLOCK_IMAGE_TOTAL_LINES;
+                    current_line += lines;
                 }
                 _ => {
                     // Non-interactive blocks (still count lines)
-                    current_line += count_single_block_lines(block, mermaid_rows);
+                    current_line += count_single_block_lines(block, pictures);
                 }
             }
 
@@ -1145,13 +1230,10 @@ impl Default for InteractiveState {
 }
 
 /// Count lines for nested blocks
-pub(crate) fn count_block_lines(
-    blocks: &[Block],
-    mermaid_rows: &std::collections::HashMap<u64, usize>,
-) -> usize {
+pub(crate) fn count_block_lines(blocks: &[Block], pictures: &Pictures) -> usize {
     blocks
         .iter()
-        .map(|b| count_single_block_lines(b, mermaid_rows))
+        .map(|b| count_single_block_lines(b, pictures))
         .sum()
 }
 
@@ -1161,10 +1243,7 @@ pub(crate) fn count_block_lines(
 /// ranges are built from it, so wherever it disagrees the viewport scrolls to
 /// the wrong offset, and the error accumulates down the document. `ui` has a
 /// test that holds the two together, which is why this is reachable from there.
-pub(crate) fn count_single_block_lines(
-    block: &Block,
-    mermaid_rows: &std::collections::HashMap<u64, usize>,
-) -> usize {
+pub(crate) fn count_single_block_lines(block: &Block, pictures: &Pictures) -> usize {
     match block {
         Block::Heading { .. } => 1,
         // A nested paragraph draws one row whether or not it carries an image:
@@ -1172,21 +1251,12 @@ pub(crate) fn count_single_block_lines(
         // indexes a nested image to draw into one. A top-level paragraph does
         // reserve, and `index_elements` measures that one itself.
         Block::Paragraph { .. } => 1,
-        Block::Code {
-            language, content, ..
-        } => {
-            #[cfg(all(feature = "mermaid", unix))]
-            if language.as_deref() == Some("mermaid") {
-                let hash = mermaid_hash(content);
-                let rows = mermaid_rows
-                    .get(&hash)
-                    .copied()
-                    .unwrap_or_else(|| mermaid_placeholder_lines(content));
-                return 1 + rows;
-            }
-            let _ = language;
-            2 + content.lines().count()
-        }
+        // A block nested in another is drawn as code, a mermaid block too:
+        // only a top-level one is given rows for a diagram. It was counted
+        // as a diagram all the same, so a mermaid block in a list item was
+        // measured at twenty-five rows and more where four were drawn, and
+        // its diagram was drawn over the text that followed.
+        Block::Code { content, .. } => 2 + content.lines().count(),
         // An item is not one row. Its content carries a line per nested item,
         // and the renderer draws its nested blocks underneath it, so a step
         // holding a fenced block is four rows rather than one. Mirrors what
@@ -1200,7 +1270,7 @@ pub(crate) fn count_single_block_lines(
         Block::List { items, .. } => items
             .iter()
             .map(|item| {
-                item.content.lines().count().max(1) + count_block_lines(&item.blocks, mermaid_rows)
+                item.content.lines().count().max(1) + count_block_lines(&item.blocks, pictures)
             })
             .sum(),
         // A callout draws one row per line of `content` and ignores its nested
@@ -1212,14 +1282,18 @@ pub(crate) fn count_single_block_lines(
                     // Drawn from its raw content, a row a line.
                     content.lines().count()
                 } else {
-                    count_block_lines(blocks, mermaid_rows)
+                    count_block_lines(blocks, pictures)
                 }
             })
         }
         Block::Table { rows, .. } => 4 + rows.len(),
-        Block::Image { .. } => BLOCK_IMAGE_TOTAL_LINES,
+        // One row, its label: an image nested in another block is given
+        // none to be drawn in. It was counted as a top-level one is, label
+        // and rows, so what followed an image in a quote sat sixteen rows
+        // from where it was drawn.
+        Block::Image { .. } => 1,
         Block::HorizontalRule => 1,
-        Block::Details { blocks, .. } => 1 + count_block_lines(blocks, mermaid_rows),
+        Block::Details { blocks, .. } => 1 + count_block_lines(blocks, pictures),
     }
 }
 
@@ -1240,7 +1314,7 @@ mod interactive_tests {
             "> [!NOTE] Hi\n> Text.\n>\n> ```rust\n> fn main() {}\n> ```\n",
             0,
         );
-        let mermaid_rows = std::collections::HashMap::new();
+        let pictures = Pictures::default();
 
         let Some(block) = blocks.first() else {
             panic!("expected a blockquote, got {:?}", blocks);
@@ -1253,8 +1327,8 @@ mod interactive_tests {
         // blank separator, and the three rows of the fence. Counting the
         // nested blocks instead gives four, one for the paragraph and three
         // for the code block, which is the undercount this guards.
-        assert_eq!(count_single_block_lines(block, &mermaid_rows), 6);
-        assert_eq!(count_block_lines(nested, &mermaid_rows), 4);
+        assert_eq!(count_single_block_lines(block, &pictures), 6);
+        assert_eq!(count_block_lines(nested, &pictures), 4);
     }
 
     /// A list item is not one row. `1. step` holding a fenced block draws four,
@@ -1265,10 +1339,10 @@ mod interactive_tests {
     /// `count_single_block_lines` is the one doing the measuring.
     #[test]
     fn a_list_item_is_counted_by_its_content_and_its_nested_blocks() {
-        let mermaid_rows = std::collections::HashMap::new();
+        let pictures = Pictures::default();
         let count = |md: &str| -> usize {
             let blocks = parse_content(md, 0);
-            count_block_lines(&blocks, &mermaid_rows)
+            count_block_lines(&blocks, &pictures)
         };
 
         // One row for `step`, then 2 + 1 for the fence and its single line.
@@ -1290,10 +1364,10 @@ mod interactive_tests {
     /// the image simply never appeared.
     #[test]
     fn a_list_item_image_is_indexed_with_room_to_draw() {
-        let rows = std::collections::HashMap::new();
         let images = |md: &str| -> Vec<(String, usize)> {
             let mut state = InteractiveState::new();
-            state.index_elements(&parse_content(md, 0), &rows);
+            let blocks = parse_content(md, 0);
+            state.index_elements(&blocks, &Pictures::all_of(&blocks));
             state
                 .elements
                 .iter()
@@ -1331,15 +1405,15 @@ mod interactive_tests {
     #[test]
     fn a_plain_blockquote_is_still_counted_from_its_nested_blocks() {
         let blocks = parse_content("> just a quote\n", 0);
-        let mermaid_rows = std::collections::HashMap::new();
+        let pictures = Pictures::default();
 
         let Some(block @ Block::Blockquote { blocks: nested, .. }) = blocks.first() else {
             panic!("expected a blockquote, got {:?}", blocks);
         };
 
         assert_eq!(
-            count_single_block_lines(block, &mermaid_rows),
-            count_block_lines(nested, &mermaid_rows)
+            count_single_block_lines(block, &pictures),
+            count_block_lines(nested, &pictures)
         );
     }
 
@@ -1365,7 +1439,7 @@ mod interactive_tests {
 
         let blocks = parse_content(markdown, 0);
         let mut state = InteractiveState::new();
-        state.index_elements(&blocks, &std::collections::HashMap::new());
+        state.index_elements(&blocks, &Pictures::default());
 
         // Should find: 2 nested code blocks + 1 table = 3 interactive elements
         assert_eq!(
@@ -1410,7 +1484,7 @@ fn main() {}
 
         let blocks = parse_content(markdown, 0);
         let mut state = InteractiveState::new();
-        state.index_elements(&blocks, &std::collections::HashMap::new());
+        state.index_elements(&blocks, &Pictures::default());
 
         // Should find: 1 link + 2 checkboxes + 1 code block + 1 table = 5 elements
         assert!(
@@ -1433,7 +1507,7 @@ fn main() {}
 
         let blocks = parse_content(markdown, 0);
         let mut state = InteractiveState::new();
-        state.index_elements(&blocks, &std::collections::HashMap::new());
+        state.index_elements(&blocks, &Pictures::default());
 
         // Count link elements
         let link_count = state
@@ -1462,10 +1536,7 @@ fn main() {}
 
         // Section A: a table at block_idx 0.
         let table_md = "| a | b |\n|---|---|\n| 1 | 2 |\n";
-        state.index_elements(
-            &parse_content(table_md, 0),
-            &std::collections::HashMap::new(),
-        );
+        state.index_elements(&parse_content(table_md, 0), &Pictures::default());
         let table_id = ElementId {
             block_idx: 0,
             sub_idx: None,
@@ -1477,10 +1548,7 @@ fn main() {}
 
         // Section B: a Details at the same block_idx.
         let details_md = "<details>\n<summary>S</summary>\n\nbody\n\n</details>\n";
-        state.index_elements(
-            &parse_content(details_md, 0),
-            &std::collections::HashMap::new(),
-        );
+        state.index_elements(&parse_content(details_md, 0), &Pictures::default());
 
         assert!(
             matches!(

@@ -1,17 +1,52 @@
 //! Interactive mode: selecting, activating and copying elements.
 
 use super::*;
+use crate::tui::interactive::Pictures;
 
 impl App {
-    /// Index interactive elements, passing the mermaid placeholder-rows cache when available.
-    ///
-    /// Centralises the cfg-gated map extraction so callers don't repeat the pattern.
-    pub(crate) fn index_interactive_elements(&mut self, blocks: &[crate::parser::output::Block]) {
+    /// What of `blocks` is drawn as pictures here: the images that can be
+    /// read from this machine and have not failed to decode, and mermaid
+    /// diagrams, when the terminal is drawn pictures at all.
+    fn pictures_for(&self, blocks: &[crate::parser::output::Block]) -> Pictures {
+        let drawing = self.images_enabled && self.picker.is_some();
+        let images = crate::tui::interactive::image_sources(blocks)
+            .filter(|src| {
+                drawing
+                    && self.resolve_image_path(src).is_ok_and(|path| {
+                        path.is_file() && !self.image_failures.contains_key(&path)
+                    })
+            })
+            .map(str::to_string)
+            .collect();
         #[cfg(all(feature = "mermaid", unix))]
-        let rows = self.mermaid_placeholder_rows.clone();
+        return Pictures {
+            images,
+            diagrams: drawing,
+            diagram_rows: self.mermaid_placeholder_rows.clone(),
+            failed_diagrams: self.mermaid_render_errors.keys().copied().collect(),
+        };
         #[cfg(not(all(feature = "mermaid", unix)))]
-        let rows: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
-        self.interactive_state.index_elements(blocks, &rows);
+        Pictures {
+            images,
+            ..Pictures::default()
+        }
+    }
+
+    /// Index the interactive elements of `blocks`, the section on screen,
+    /// with the rows its pictures are given.
+    pub(crate) fn index_interactive_elements(&mut self, blocks: &[crate::parser::output::Block]) {
+        self.pictures = self.pictures_for(blocks);
+        self.pictures_stale = false;
+        self.interactive_state
+            .index_elements(blocks, &self.pictures);
+    }
+
+    /// Index the section again if what is drawn as pictures has changed
+    /// since it was laid out.
+    pub(crate) fn reindex_if_pictures_changed(&mut self) {
+        if std::mem::take(&mut self.pictures_stale) {
+            self.reindex_interactive_elements();
+        }
     }
 
     /// Select the first or the last interactive element, and show it.

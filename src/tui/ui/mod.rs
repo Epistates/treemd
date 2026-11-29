@@ -8,7 +8,7 @@ use crate::config::CodeFences;
 use crate::keybindings::{Action, KeybindingMode};
 use crate::tui::app::{App, AppMode, Focus, OutlineSearch, Overlay, Target, Targets};
 use crate::tui::content_view::{ContentView, Region, Rendered};
-use crate::tui::interactive::ElementId;
+use crate::tui::interactive::{ElementId, Pictures};
 use crate::tui::theme::Theme;
 use popups::{
     render_cell_edit_overlay, render_command_palette, render_file_create_confirm,
@@ -32,9 +32,9 @@ pub(crate) const MIN_OUTLINE_WIDTH: u16 = 20;
 pub(crate) const MIN_CONTENT_WIDTH: u16 = 40;
 
 pub fn render(frame: &mut Frame, app: &mut App) {
-    // Re-index interactive elements if mermaid image dimensions arrived last frame.
-    #[cfg(all(feature = "mermaid", unix))]
-    app.reindex_mermaid_if_needed();
+    // Lay the section out again if what is drawn as pictures has changed:
+    // a diagram's size arrived, or one could not be drawn.
+    app.reindex_if_pictures_changed();
 
     // Update content metrics before rendering to ensure content height and scroll are correct
     app.update_content_metrics();
@@ -601,12 +601,7 @@ fn content_view(app: &mut App, theme: &Theme, width: u16) -> std::sync::Arc<Cont
     } else {
         None
     };
-    #[cfg(all(feature = "mermaid", unix))]
-    let mermaid_rows = app.mermaid_placeholder_rows.clone();
-    #[cfg(not(all(feature = "mermaid", unix)))]
-    let mermaid_rows = std::collections::HashMap::new();
-    let mut mermaid_key: Vec<_> = mermaid_rows.iter().collect();
-    mermaid_key.sort_unstable();
+    let pictures = app.pictures.clone();
 
     let render_key = key_of((
         displayed_key,
@@ -619,7 +614,7 @@ fn content_view(app: &mut App, theme: &Theme, width: u16) -> std::sync::Arc<Cont
             "{:?}{:?}",
             app.interactive_state.element_states, app.interactive_state.detail_mode
         ),
-        &mermaid_key,
+        pictures.key(),
     ));
     let rendered = match &app.content_cache.rendered {
         Some((key, rendered)) if *key == render_key => Arc::clone(rendered),
@@ -637,7 +632,7 @@ fn content_view(app: &mut App, theme: &Theme, width: u16) -> std::sync::Arc<Cont
                     selected_element_id,
                     Some(&app.interactive_state),
                     Some(width),
-                    &mermaid_rows,
+                    &pictures,
                     app.code_fences,
                 )
             });
@@ -833,7 +828,7 @@ fn render_mermaid_images(frame: &mut Frame, app: &mut App, area: Rect) {
     use crate::tui::interactive::ElementType;
     use ratatui_image::sliced::{SignedPosition, SlicedImage};
 
-    if app.image_modal.path.is_some() || !app.images_enabled {
+    if app.image_modal.path.is_some() || !app.pictures.diagrams {
         return;
     }
 
@@ -863,10 +858,17 @@ fn render_mermaid_images(frame: &mut Frame, app: &mut App, area: Rect) {
         .elements
         .iter()
         .filter_map(|elem| {
+            // Those given rows to be drawn in. One nested in another block,
+            // or that could not be drawn, is shown as its source, which is
+            // not to be drawn over.
             if let ElementType::CodeBlock {
                 language, content, ..
             } = &elem.element_type
-                && language.as_deref() == Some("mermaid")
+                && elem.id.sub_idx.is_none()
+                && app
+                    .pictures
+                    .diagram_rows(language.as_deref(), content)
+                    .is_some()
             {
                 return app
                     .element_rows(elem)
@@ -940,21 +942,7 @@ fn render_mermaid_images(frame: &mut Frame, app: &mut App, area: Rect) {
             width: inner.width,
             height: 1,
         };
-        if let Some(error) = app.mermaid_render_errors.get(&hash) {
-            let prefix = "⚠ mermaid render failed: ";
-            let max_msg_len = (inner.width as usize).saturating_sub(prefix.len());
-            let truncated = util::truncate_with_ellipsis(error, max_msg_len);
-            let error_line = Line::from(vec![
-                // In the theme's colors: a fixed yellow and gray ignored the
-                // theme, and `NO_COLOR`.
-                Span::styled("⚠ ", Style::default().fg(theme.heading_4)),
-                Span::styled(
-                    format!("mermaid render failed: {}", truncated),
-                    Style::default().fg(theme.help_desc_fg),
-                ),
-            ]);
-            frame.render_widget(Paragraph::new(error_line), line_area);
-        } else if app.mermaid_pending.contains(&hash) {
+        if app.mermaid_pending.contains(&hash) {
             let pending_line = Line::from(Span::styled(
                 "⧗ rendering mermaid diagram…",
                 Style::default().fg(theme.help_desc_fg),
@@ -1576,7 +1564,7 @@ fn render_markdown_enhanced(
     selected_element_id: Option<crate::tui::interactive::ElementId>,
     interactive_state: Option<&crate::tui::interactive::InteractiveState>,
     available_width: Option<u16>,
-    mermaid_placeholder_rows: &std::collections::HashMap<u64, usize>,
+    pictures: &Pictures,
     fences: CodeFences,
 ) -> Text<'static> {
     Text::from(
@@ -1587,7 +1575,7 @@ fn render_markdown_enhanced(
             selected_element_id,
             interactive_state,
             available_width,
-            mermaid_placeholder_rows,
+            pictures,
             fences,
         )
         .lines,
@@ -1633,7 +1621,7 @@ fn render_markdown_with_blocks(
     selected_element_id: Option<crate::tui::interactive::ElementId>,
     interactive_state: Option<&crate::tui::interactive::InteractiveState>,
     available_width: Option<u16>,
-    _mermaid_placeholder_rows: &std::collections::HashMap<u64, usize>,
+    pictures: &Pictures,
     fences: CodeFences,
 ) -> Rendered {
     let mut lines = Vec::new();
@@ -1688,8 +1676,8 @@ fn render_markdown_with_blocks(
                 lines.push(Line::from(formatted));
             }
             ContentBlock::Paragraph { content, inline } => {
-                let (mut formatted, links) = if !inline.is_empty() {
-                    inline_spans(inline, theme, selected_inline_idx)
+                let (mut formatted, marks) = if !inline.is_empty() {
+                    inline_spans(inline, theme, selected_inline_idx, pictures)
                 } else {
                     (format_inline_markdown(content, theme), Vec::new())
                 };
@@ -1698,8 +1686,9 @@ fn render_markdown_with_blocks(
                 if is_block_selected {
                     formatted.insert(0, Span::styled("→ ", theme.marker_style()));
                 }
+                // Each link, and each image named where it is not drawn.
                 let shift = usize::from(is_block_selected);
-                for (inline_idx, span) in links {
+                for (inline_idx, span) in marks {
                     regions.push(Region::bytes(
                         ElementId::new(block_idx, Some(inline_idx)),
                         lines.len(),
@@ -1709,12 +1698,10 @@ fn render_markdown_with_blocks(
 
                 lines.push(Line::from(formatted));
 
-                // If paragraph contains images, add blank lines to reserve space for them
-                // Images will be rendered on top at this position, so we need to push text below down
-                let has_images = inline
-                    .iter()
-                    .any(|elem| matches!(elem, InlineElement::Image { .. }));
-                if has_images {
+                // If the paragraph has an image that is drawn, add blank lines
+                // to reserve space for it. Images are rendered on top at this
+                // position, so the text below has to be pushed down
+                if pictures.shows_any(inline) {
                     // Reserve space for image rendering overlay
                     use crate::tui::interactive::PARAGRAPH_IMAGE_PLACEHOLDER_LINES;
                     let first = lines.len();
@@ -1722,7 +1709,7 @@ fn render_markdown_with_blocks(
                         lines.push(Line::from(vec![]));
                     }
                     for (inline_idx, elem) in inline.iter().enumerate() {
-                        if matches!(elem, InlineElement::Image { .. }) {
+                        if matches!(elem, InlineElement::Image { src, .. } if pictures.shows(src)) {
                             regions.push(Region::lines(
                                 ElementId::new(block_idx, Some(inline_idx)),
                                 first..lines.len(),
@@ -1734,40 +1721,19 @@ fn render_markdown_with_blocks(
             ContentBlock::Code {
                 language, content, ..
             } => {
-                #[cfg(all(feature = "mermaid", unix))]
-                let is_mermaid = language.as_deref() == Some("mermaid");
-                #[cfg(not(all(feature = "mermaid", unix)))]
-                let is_mermaid = false;
                 let first = lines.len();
 
-                if is_mermaid {
-                    // Mermaid diagram: render header + placeholder lines for image overlay
+                // A mermaid block that is drawn as a diagram: its header,
+                // and the rows the diagram is drawn over. One that is not,
+                // or could not be, is the code it is.
+                if let Some(rows) = pictures.diagram_rows(language.as_deref(), content) {
                     let mut header_spans = vec![];
                     if is_block_selected {
                         header_spans.push(Span::styled("→ ", theme.marker_style()));
                     }
                     header_spans.push(Span::styled("▸ mermaid diagram", theme.code_fence_style()));
                     lines.push(Line::from(header_spans));
-
-                    // Reserve blank lines for the image overlay.
-                    // Use pixel-accurate row count once the image has been rendered;
-                    // fall back to the source-line heuristic on first load.
-                    #[cfg(all(feature = "mermaid", unix))]
-                    use crate::tui::app::App as MermaidApp;
-                    use crate::tui::interactive::mermaid_placeholder_lines;
-                    let placeholder_rows = {
-                        #[cfg(all(feature = "mermaid", unix))]
-                        {
-                            let hash = MermaidApp::mermaid_source_hash(content);
-                            _mermaid_placeholder_rows
-                                .get(&hash)
-                                .copied()
-                                .unwrap_or_else(|| mermaid_placeholder_lines(content))
-                        }
-                        #[cfg(not(all(feature = "mermaid", unix)))]
-                        mermaid_placeholder_lines(content)
-                    };
-                    for _ in 0..placeholder_rows {
+                    for _ in 0..rows {
                         lines.push(Line::from(vec![]));
                     }
                 } else {
@@ -1936,8 +1902,8 @@ fn render_markdown_with_blocks(
                         // Only the item's own run: the rest of `inline` is its
                         // nested blocks, which are drawn below it.
                         let own = crate::parser::content::own_inline(item);
-                        let (formatted, links) = if !own.is_empty() {
-                            inline_spans(own, theme, selected_link_inline_idx)
+                        let (formatted, marks) = if !own.is_empty() {
+                            inline_spans(own, theme, selected_link_inline_idx, pictures)
                         } else {
                             (format_inline_markdown(&item.content, theme), Vec::new())
                         };
@@ -1969,13 +1935,19 @@ fn render_markdown_with_blocks(
                                 Region::bytes(id, lines.len(), span_bytes(&spans, 1)).activating(),
                             );
                         }
-                        for (inline_idx, span) in links {
-                            placed_links.push(inline_idx);
+                        for (inline_idx, span) in marks {
+                            // A link, or an image named where it is not
+                            // drawn: each is found by its own number.
+                            let sub_idx = if matches!(own[inline_idx], InlineElement::Link { .. }) {
+                                placed_links.push(inline_idx);
+                                idx * LINK_ITEM_MULTIPLIER + inline_idx + LINK_OFFSET
+                            } else {
+                                idx * crate::tui::interactive::ITEM_MULTIPLIER
+                                    + inline_idx * crate::tui::interactive::NESTED_MULTIPLIER
+                                    + crate::tui::interactive::INLINE_IMAGE_OFFSET
+                            };
                             regions.push(Region::bytes(
-                                ElementId::new(
-                                    block_idx,
-                                    Some(idx * LINK_ITEM_MULTIPLIER + inline_idx + LINK_OFFSET),
-                                ),
+                                ElementId::new(block_idx, Some(sub_idx)),
                                 lines.len(),
                                 span_bytes(&spans, span + before),
                             ));
@@ -1994,14 +1966,15 @@ fn render_markdown_with_blocks(
                         CODE_BLOCK_OFFSET, IMAGE_OFFSET, INLINE_IMAGE_OFFSET, ITEM_MULTIPLIER,
                         NESTED_MULTIPLIER, TABLE_OFFSET,
                     };
-                    if crate::tui::interactive::list_item_has_image(item) {
+                    if pictures.shows_any(&item.inline) {
                         use crate::tui::interactive::PARAGRAPH_IMAGE_PLACEHOLDER_LINES;
                         let first = lines.len();
                         for _ in 0..PARAGRAPH_IMAGE_PLACEHOLDER_LINES {
                             lines.push(Line::from(vec![]));
                         }
                         for (inline_idx, elem) in item.inline.iter().enumerate() {
-                            if matches!(elem, InlineElement::Image { .. }) {
+                            if matches!(elem, InlineElement::Image { src, .. } if pictures.shows(src))
+                            {
                                 regions.push(Region::lines(
                                     ElementId::new(
                                         block_idx,
@@ -2240,10 +2213,12 @@ fn render_markdown_with_blocks(
                 let first = lines.len();
                 lines.push(Line::from(img_line));
 
-                // Add empty lines as placeholder for image rendering overlay
-                use crate::tui::interactive::IMAGE_PLACEHOLDER_LINES;
-                for _ in 0..IMAGE_PLACEHOLDER_LINES {
-                    lines.push(Line::from(""));
+                // Empty lines for the image to be drawn over, when it is
+                if pictures.shows(src) {
+                    use crate::tui::interactive::IMAGE_PLACEHOLDER_LINES;
+                    for _ in 0..IMAGE_PLACEHOLDER_LINES {
+                        lines.push(Line::from(""));
+                    }
                 }
                 regions.push(Region::lines(
                     ElementId::new(block_idx, None),
@@ -3002,20 +2977,24 @@ fn render_block_to_lines(
     lines
 }
 
+/// The spans of text inside another block, where no image is given rows to
+/// be drawn in: each is named by its alt text.
 fn render_inline_elements(
     elements: &[InlineElement],
     theme: &Theme,
     selected_inline_idx: Option<usize>,
 ) -> Vec<Span<'static>> {
-    inline_spans(elements, theme, selected_inline_idx).0
+    inline_spans(elements, theme, selected_inline_idx, &Pictures::default()).0
 }
 
-/// The spans `elements` are drawn as, and for each link its index in
-/// `elements` and the span holding its text.
+/// The spans `elements` are drawn as, and for each link, and each image
+/// that is named because it is not drawn, its index in `elements` and the
+/// span holding its text.
 fn inline_spans(
     elements: &[InlineElement],
     theme: &Theme,
     selected_inline_idx: Option<usize>,
+    pictures: &Pictures,
 ) -> (Vec<Span<'static>>, Vec<(usize, usize)>) {
     let mut spans = Vec::new();
     let mut links = Vec::new();
@@ -3060,9 +3039,21 @@ fn inline_spans(
                         .add_modifier(Modifier::CROSSED_OUT),
                 ));
             }
-            InlineElement::Image { .. } => {
-                // Images are rendered separately, not as placeholder text
-                // This allows them to appear in-place without text alongside
+            // An image that is drawn is drawn in rows of its own, under
+            // the text, and leaves nothing in it.
+            InlineElement::Image { src, .. } if pictures.shows(src) => {}
+            // One that is not is named, as an image block is. It was left
+            // out all the same, so a paragraph that was only a badge was
+            // an empty line.
+            InlineElement::Image { alt, .. } => {
+                let name = if alt.is_empty() { "image" } else { alt };
+                links.push((idx, spans.len()));
+                spans.push(Span::styled(
+                    format!("🖼 {name}"),
+                    Style::default()
+                        .fg(theme.link_fg)
+                        .add_modifier(Modifier::ITALIC),
+                ));
             }
         }
     }
@@ -3663,7 +3654,6 @@ mod tests {
             ColorMode::Rgb,
         );
         let theme = Theme::from_name(crate::tui::theme::ThemeName::OceanDark);
-        let rows = std::collections::HashMap::new();
 
         let cases = [
             "a paragraph\n",
@@ -3703,6 +3693,9 @@ mod tests {
             "- item\n\n  ![a](a.png)\n",
             "- item ![a](a.png)\n\n  ```rust\n  code\n  ```\n",
             "> - quoted ![a](a.png)\n",
+            "> ![in a quote](a.png)\n",
+            "```mermaid\ngraph TD\n  A --> B\n```\n",
+            "- item\n\n  ```mermaid\n  graph TD\n    A --> B\n  ```\n",
             "# h\n\npara\n\n- list\n\n```rust\nfn x() {}\n```\n\n> quote\n",
         ];
 
@@ -3714,23 +3707,32 @@ mod tests {
             // measured by the indexer's own arms, so comparing against that
             // function instead would be checking one the live path never calls
             // for those blocks.
-            let mut state = crate::tui::interactive::InteractiveState::new();
-            state.index_elements(&parse_content(md, 0), &rows);
-            let counted = state.total_lines;
-            let drawn = render_markdown_enhanced(
-                md,
-                &hl,
-                &theme,
-                None,
-                None,
-                Some(80),
-                &rows,
-                CodeFences::Full,
-            )
-            .lines
-            .len();
-            if counted != drawn {
-                wrong.push(format!("  counted={counted:<3} drawn={drawn:<3} {md:?}"));
+            //
+            // Both with every picture drawn, which is given rows, and with
+            // none, where an image is named on the line it is written in.
+            let blocks = parse_content(md, 0);
+            for pictures in [Pictures::all_of(&blocks), Pictures::default()] {
+                let mut state = crate::tui::interactive::InteractiveState::new();
+                state.index_elements(&blocks, &pictures);
+                let counted = state.total_lines;
+                let drawn = render_markdown_enhanced(
+                    md,
+                    &hl,
+                    &theme,
+                    None,
+                    None,
+                    Some(80),
+                    &pictures,
+                    CodeFences::Full,
+                )
+                .lines
+                .len();
+                if counted != drawn {
+                    let pictures = if pictures.diagrams { "drawn" } else { "named" };
+                    wrong.push(format!(
+                        "  counted={counted:<3} drawn={drawn:<3} pictures {pictures}: {md:?}"
+                    ));
+                }
             }
         }
 
@@ -3757,7 +3759,7 @@ mod tests {
             selected,
             None,
             Some(80),
-            &std::collections::HashMap::new(),
+            &Pictures::default(),
             CodeFences::Full,
         )
         .lines
@@ -4167,6 +4169,29 @@ mod screen_tests {
                 .any(|row| row.contains('▶') && row.contains("last one")),
             "{screen:#?}"
         );
+    }
+
+    /// Rows were reserved for every image and diagram, drawn or not. A
+    /// paragraph that was only a badge left thirteen blank rows, and with
+    /// no pictures a mermaid block was a header over a hundred more, its
+    /// source nowhere to be read.
+    #[test]
+    fn a_picture_that_is_not_drawn_takes_no_rows_and_is_named() {
+        let mut app = app_with(
+            "# A\n\n![build status](https://img.shields.io/x.svg)\n\nafter the badge\n\n\
+             text ![inline](missing.png) more\n\n```mermaid\ngraph TD\n  A --> B\n```\n",
+        );
+        let screen = draw(&mut app, 80, 24);
+        let row = |text: &str| {
+            screen
+                .iter()
+                .position(|row| row.contains(text))
+                .unwrap_or_else(|| panic!("{text:?} is not on screen:\n{}", screen.join("\n")))
+        };
+        assert_eq!(row("after the badge"), row("build status") + 2);
+        assert_eq!(row("inline"), row("after the badge") + 2);
+        assert_eq!(row("```mermaid"), row("inline") + 2);
+        assert_eq!(row("graph TD"), row("```mermaid") + 1);
     }
 
     /// In a terminal too narrow for the outline, the keys still moved

@@ -410,9 +410,12 @@ pub struct App {
     /// Terminal row count for each rendered mermaid image, derived from pixel height / font height.
     #[cfg(all(feature = "mermaid", unix))]
     pub mermaid_placeholder_rows: HashMap<u64, usize>,
-    /// Set when new mermaid dims are stored; triggers a re-index on the next frame.
-    #[cfg(all(feature = "mermaid", unix))]
-    pub mermaid_needs_reindex: bool,
+    /// What of the section on screen is drawn as pictures, which decides
+    /// the rows its images and diagrams are given.
+    pub(crate) pictures: crate::tui::interactive::Pictures,
+    /// Set when that has changed since the section was laid out: a diagram's
+    /// size arrived, or an image or a diagram could not be drawn.
+    pub(crate) pictures_stale: bool,
 
     // LaTeX detection state
     pub latex_detected: bool,
@@ -676,8 +679,8 @@ impl App {
             mermaid_last_dark: false,
             #[cfg(all(feature = "mermaid", unix))]
             mermaid_placeholder_rows: HashMap::new(),
-            #[cfg(all(feature = "mermaid", unix))]
-            mermaid_needs_reindex: false,
+            pictures: Default::default(),
+            pictures_stale: false,
 
             // LaTeX detection
             latex_detected,
