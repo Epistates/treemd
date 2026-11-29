@@ -2,11 +2,73 @@
 //!
 //! This module provides all the standard functions available in queries.
 
+use std::sync::{Arc, OnceLock};
+
 use super::ast::Span;
 use super::error::{QueryError, QueryErrorKind};
 use super::eval::EvalContext;
-use super::registry::{Function, Registry, StreamMode};
+use super::registry::{Function, FunctionFn, Registry, StreamMode};
 use super::value::Value;
+
+/// A function the engine evaluates itself, because its argument is an
+/// expression to run against the input, or against each element of it,
+/// rather than a value to compute once.
+///
+/// Each is registered like any other function, so that arity errors,
+/// suggestions, aliases and stream collection treat it the same. The engine
+/// used to pick these out by name before it looked in the registry, so a
+/// function registered over `any` was never called, and the alias `group`
+/// reached the registry's placeholder and failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Form {
+    Select,
+    Any,
+    All,
+    SortBy,
+    GroupBy,
+}
+
+impl Form {
+    const ALL: [Form; 5] = [
+        Form::Select,
+        Form::Any,
+        Form::All,
+        Form::SortBy,
+        Form::GroupBy,
+    ];
+
+    /// The placeholder registered as this form's body. The engine never
+    /// calls it. It knows the form by this pointer, which a function
+    /// registered over the name does not share.
+    fn body(self) -> FunctionFn {
+        static BODIES: OnceLock<Vec<FunctionFn>> = OnceLock::new();
+        let bodies = BODIES.get_or_init(|| {
+            Form::ALL
+                .iter()
+                .map(|_| Arc::new(fn_form) as FunctionFn)
+                .collect()
+        });
+        bodies[self as usize].clone()
+    }
+
+    /// The form `func` is, when it is the built-in and not a replacement.
+    pub(crate) fn of(func: &Function) -> Option<Form> {
+        Form::ALL
+            .into_iter()
+            .find(|form| Arc::ptr_eq(&func.func, &form.body()))
+    }
+
+    /// This form as a registry entry.
+    fn function(self) -> Function {
+        Function {
+            func: self.body(),
+            arity: 1..=1,
+            description: String::new(),
+            takes_input: true,
+            stream: StreamMode::PerValue,
+        }
+    }
+}
 
 /// A function that sees a piped stream whole and returns one value.
 fn reduce(func: Function) -> Function {
@@ -47,10 +109,7 @@ pub fn register_all(registry: &mut Registry) {
     registry.register_function("slugify", Function::new(fn_slugify, 0..=0));
 
     // Boolean/filter functions
-    registry.register_function(
-        "select",
-        Function::new(fn_select, 1..=1).with_takes_input(true),
-    );
+    registry.register_function("select", Form::Select.function());
     registry.register_function("contains", Function::new(fn_contains, 1..=1));
     registry.register_function("startswith", Function::new(fn_startswith, 1..=1));
     registry.register_function("endswith", Function::new(fn_endswith, 1..=1));
@@ -74,16 +133,16 @@ pub fn register_all(registry: &mut Registry) {
     registry.register_function("limit", reorder(Function::new(fn_limit, 1..=1)));
     registry.register_function("skip", reorder(Function::new(fn_skip, 1..=1)));
     registry.register_function("nth", reduce(Function::new(fn_nth, 1..=1)));
-    registry.register_function("any", reduce(Function::new(fn_special_form, 1..=1)));
-    registry.register_function("all", reduce(Function::new(fn_special_form, 1..=1)));
+    registry.register_function("any", reduce(Form::Any.function()));
+    registry.register_function("all", reduce(Form::All.function()));
     registry.register_function("min", reduce(Function::new(fn_min, 0..=0)));
     registry.register_function("max", reduce(Function::new(fn_max, 0..=0)));
     registry.register_function("add", reduce(Function::new(fn_add, 0..=0)));
     registry.register_function("not", Function::new(fn_not, 0..=0));
     registry.register_function("null", Function::new(fn_null, 0..=0));
     registry.register_function("debug", Function::new(fn_debug, 0..=0));
-    registry.register_function("group_by", reduce(Function::new(fn_special_form, 1..=1)));
-    registry.register_function("sort_by", reorder(Function::new(fn_special_form, 1..=1)));
+    registry.register_function("group_by", reduce(Form::GroupBy.function()));
+    registry.register_function("sort_by", reorder(Form::SortBy.function()));
 
     // Aliases - comprehensive for discoverability
     // Length/count
@@ -340,18 +399,6 @@ fn fn_slugify(args: &[Value], ctx: &EvalContext) -> Result<Vec<Value>, QueryErro
 // ============================================================================
 // Boolean/filter functions
 // ============================================================================
-
-fn fn_select(args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryError> {
-    // args[0] is the input, args[1] is the condition result
-    let input = args.first().unwrap_or(&Value::Null);
-    let condition = args.get(1).unwrap_or(&Value::Bool(false));
-
-    if condition.is_truthy() {
-        Ok(vec![input.clone()])
-    } else {
-        Ok(vec![])
-    }
-}
 
 fn fn_contains(args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryError> {
     let input = args.first().unwrap_or(&Value::Null);
@@ -736,14 +783,9 @@ fn fn_debug(args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryError
     Ok(vec![input.clone()])
 }
 
-/// Body for `any`, `all`, `sort_by` and `group_by`.
-///
-/// `Engine::eval_function` evaluates these itself, because their argument
-/// is an expression to run against each element rather than a value to
-/// compute once. They are registered so that arity errors, suggestions and
-/// stream collection treat them like any other function; with one argument
-/// the engine never calls this, and with any other count the arity check
-/// rejects the call first.
-fn fn_special_form(_args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryError> {
+/// Body for a [`Form`]. The engine evaluates the form itself, so this is
+/// never called: with one argument the engine takes over, and with any
+/// other count the arity check rejects the call first.
+fn fn_form(_args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryError> {
     Ok(Vec::new())
 }

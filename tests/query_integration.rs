@@ -2,7 +2,19 @@
 //! `parse_markdown`, exercising the correctness fixes end-to-end.
 
 use treemd::parse_markdown;
-use treemd::query::{self, Value};
+use treemd::query::{self, Function, Registry, Value};
+
+/// A document with front matter, two top-level sections, code under two
+/// headings, a table, a quote, two links and an image.
+const GUIDE: &str = "---\ntitle: Demo\ntags: [rust, cli]\ndraft: false\n---\n# Title\n\n\
+    Intro para with [ext](https://example.com) and ![pic](a.png).\n\n## Install\n\n\
+    ```rust\nfn main() {}\n```\n\nSome text.\n\n### Prereqs\n\n- one\n- two\n\n\
+    ```sh\necho hi\n```\n\n## Usage\n\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n\n\
+    > quote here\n\n## API\n\nMore text with [anchor](#install).\n\n# Second\n\n## Sub\n\n\
+    para two\n";
+
+/// What a query that matches nothing returns.
+const NOTHING: [&str; 0] = [];
 
 /// Run a query and return the result values' plain-text representations.
 fn run(md: &str, q: &str) -> Vec<String> {
@@ -618,6 +630,73 @@ fn a_one_value_stream_is_still_collected() {
     assert_eq!(run(md, ".h2 | count"), vec!["0"]);
     assert_eq!(run(md, ".h1[0].text | count"), vec!["4"]);
     assert_eq!(run(md, "[.h] | count"), vec!["1"]);
+}
+
+// ---------------------------------------------------------------------------
+// Forms the engine evaluates itself: select, any, all, sort_by, group_by
+// ---------------------------------------------------------------------------
+
+/// A condition that yields several values holds when any of them is truthy.
+/// `select` was handed two or more values as an array, which is truthy
+/// whatever it holds, so the first query kept `Title` and `Install`, the
+/// two headings with two code blocks under them, though neither is Python.
+#[test]
+fn select_keeps_its_input_when_any_value_of_the_condition_is_truthy() {
+    assert_eq!(
+        run(GUIDE, r#".h | select(.code | .lang == "python") | text"#),
+        NOTHING
+    );
+    assert_eq!(
+        run(GUIDE, r#".h | select(.code | .lang == "sh") | text"#),
+        ["Title", "Install", "Prereqs"]
+    );
+    // Once, however many values are truthy.
+    assert_eq!(
+        run(GUIDE, ".h1 | select(.code | .lang != null) | text"),
+        ["Title"]
+    );
+    // The aliases are the same function.
+    assert_eq!(
+        run(GUIDE, r#".h | where(.code | .lang == "python") | text"#),
+        NOTHING
+    );
+    assert_eq!(
+        run(GUIDE, r#".h | filter(.code | .lang == "sh") | count"#),
+        ["3"]
+    );
+    // `any` and `all` read a condition the same way. They looked at its
+    // first value only.
+    assert_eq!(run(GUIDE, r#".h1 | any(.code | .lang == "sh")"#), ["true"]);
+    assert_eq!(run(GUIDE, r#".h1 | all(.code | .lang == "sh")"#), ["false"]);
+}
+
+/// `any`, `all`, `sort_by` and `group_by` were matched by name before the
+/// registry was asked, so a function registered over one was never called,
+/// and the alias `group` reached the registry's placeholder and failed with
+/// `Property 'level' not found on array`.
+#[test]
+fn a_registered_function_replaces_a_built_in_form() {
+    let doc = parse_markdown("# A\n## B\n## C\n");
+    let mut registry = Registry::with_builtins();
+    registry.register_function(
+        "any",
+        Function::new(|_, _| Ok(vec![Value::String("mine".into())]), 1..=1),
+    );
+    let query = query::parse("any(true), (.h | all(.level > 0))").unwrap();
+    let out = query::engine_with_registry(&doc, registry)
+        .execute(&query)
+        .unwrap();
+    let texts: Vec<String> = out.iter().map(Value::to_text).collect();
+    assert_eq!(texts, ["mine", "true"]);
+
+    assert_eq!(
+        run("# A\n## B\n## C\n", ".h | group(.level) | keys"),
+        ["1\n2"]
+    );
+    assert_eq!(
+        run("# A\n## B\n## C\n", ".h | group_by(.level) | keys"),
+        ["1\n2"]
+    );
 }
 
 /// A collecting function inside a nested pipe sees that pipe's stream.

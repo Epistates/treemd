@@ -6,6 +6,7 @@ use indexmap::IndexMap;
 use std::sync::Arc;
 
 use super::ast::*;
+use super::builtins::Form;
 use super::error::{QueryError, QueryErrorKind};
 use super::registry::{Registry, StreamMode};
 use super::value::*;
@@ -635,18 +636,6 @@ impl Engine {
             "_index" if args.len() >= 2 => {
                 return self.eval_index(&args[0], &args[1]);
             }
-            // Higher-order forms whose single argument is an expression to be
-            // evaluated *per element* (with `current` bound to each element),
-            // not once against the whole input.
-            "any" | "all" if args.len() == 1 => {
-                return self.eval_any_all(name == "all", &args[0]);
-            }
-            "sort_by" if args.len() == 1 => {
-                return self.eval_sort_by(&args[0]);
-            }
-            "group_by" if args.len() == 1 => {
-                return self.eval_group_by(&args[0]);
-            }
             _ => {}
         }
 
@@ -654,6 +643,19 @@ impl Engine {
         let func = self.registry.get_function(name).cloned();
 
         if let Some(func) = func {
+            // A form's one argument is an expression the engine runs
+            // itself, so it is not evaluated here. With any other count
+            // the arity check below rejects the call.
+            if let (Some(form), [arg]) = (Form::of(&func), args) {
+                return match form {
+                    Form::Select => self.eval_select(arg),
+                    Form::Any => self.eval_any_all(false, arg),
+                    Form::All => self.eval_any_all(true, arg),
+                    Form::SortBy => self.eval_sort_by(arg),
+                    Form::GroupBy => self.eval_group_by(arg),
+                };
+            }
+
             // Evaluate arguments
             let mut eval_args = Vec::new();
 
@@ -771,14 +773,34 @@ impl Engine {
         }
     }
 
-    /// Evaluate `cond` against `element` (with `current` bound to it) and return
-    /// its truthiness. Restores `current` afterward.
+    /// Whether `cond` holds for the current value: whether any value it
+    /// yields is truthy.
+    ///
+    /// `select` used to be handed its condition's values wrapped in an
+    /// array when there were two or more, and a non-empty array is truthy,
+    /// so `select(.code | .lang == "python")` kept every heading with two
+    /// code blocks whatever their languages. `any` and `all` looked at the
+    /// first value only.
+    fn holds(&mut self, cond: &Expr) -> Result<bool, QueryError> {
+        Ok(self.eval_expr(cond)?.iter().any(Value::is_truthy))
+    }
+
+    /// `select(cond)`: the input, once, when `cond` holds for it.
+    fn eval_select(&mut self, cond: &Expr) -> Result<Vec<Value>, QueryError> {
+        Ok(if self.holds(cond)? {
+            vec![self.context.current.clone()]
+        } else {
+            Vec::new()
+        })
+    }
+
+    /// Whether `cond` holds for `element` (with `current` bound to it).
+    /// Restores `current` afterward.
     fn eval_predicate(&mut self, element: &Value, cond: &Expr) -> Result<bool, QueryError> {
         let saved = std::mem::replace(&mut self.context.current, element.clone());
-        let result = self.eval_expr(cond);
+        let result = self.holds(cond);
         self.context.current = saved;
-        let vals = result?;
-        Ok(vals.into_iter().next().unwrap_or(Value::Null).is_truthy())
+        result
     }
 
     /// Evaluate `key_expr` against `element` (with `current` bound to it) and
