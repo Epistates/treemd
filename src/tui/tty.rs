@@ -26,12 +26,6 @@ fn stdin_is_tty() -> bool {
     unsafe { libc::isatty(stdin_fd) == 1 }
 }
 
-#[cfg(not(unix))]
-fn stdin_is_tty() -> bool {
-    use std::io::IsTerminal;
-    io::stdin().is_terminal()
-}
-
 /// Saved original termios for full restoration when stdin is piped.
 #[cfg(unix)]
 static SAVED_TERMIOS: OnceLock<libc::termios> = OnceLock::new();
