@@ -75,6 +75,7 @@ eval (E:COMPLETE=elvish treemd | slurp)
 
 ```sh
 treemd README.md              # open a file
+treemd                        # open the only .md here, or pick with README selected
 treemd .                      # pick a file in this directory
 treemd github:rust-lang/rust  # a GitHub repo's README, whatever it's named
 treemd -l -n README.md        # list headings with their line ranges

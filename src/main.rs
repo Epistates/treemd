@@ -111,7 +111,10 @@ fn main() -> Result<()> {
         .map(|p| p.to_string_lossy().to_string())
         .filter(|s| treemd::input::is_remote_spec(s));
 
-    // Determine input source - check for remote and file picker cases first
+    // Determine input source - check for remote and file picker cases first.
+    // A bare `treemd` can resolve to the directory's only markdown file, so
+    // remember the path the document really came from.
+    let mut opened_file = args.file.first().cloned();
     let (input_source, needs_file_picker, file_picker_dir) = if let Some(ref spec) = remote_spec {
         match fetch_remote(spec) {
             Ok(content) => (treemd::input::InputSource::Stdin(content), false, None),
@@ -157,19 +160,25 @@ fn main() -> Result<()> {
                 process::exit(2);
             }
             None => {
-                // The picker lists the directory's markdown files and its
-                // folders. Only files named `.md` or `.markdown`, in that
-                // case, were looked for here, so a project whose documents
-                // are all under `docs/` was "no markdown files", as was a
-                // directory holding `README.MD`, though `treemd .` opened
-                // the picker on both.
                 let cwd = std::env::current_dir().unwrap_or_default();
-                if !treemd::input::has_markdown_or_folders(&cwd) {
-                    eprintln!("No markdown files or folders in the current directory.");
-                    print_usage_hint();
-                    process::exit(2);
+                match startup_target(&cwd) {
+                    StartupTarget::Open(path) => {
+                        opened_file = Some(path.clone());
+                        match treemd::input::determine_input_source(Some(path.as_path())) {
+                            Ok(source) => (source, false, None),
+                            Err(e) => {
+                                eprintln!("Error reading {}: {}", path.display(), e);
+                                process::exit(1);
+                            }
+                        }
+                    }
+                    StartupTarget::Empty => {
+                        eprintln!("No markdown files or folders in the current directory.");
+                        print_usage_hint();
+                        process::exit(2);
+                    }
+                    StartupTarget::Pick => (picker_placeholder(), true, None),
                 }
-                (picker_placeholder(), true, None)
             }
             Some(path) if path.is_dir() => {
                 if cli_mode {
@@ -347,10 +356,8 @@ fn main() -> Result<()> {
             treemd::tui::tty::restore();
         })?;
 
-        let (filename, file_path) = document_identity(
-            args.file.first().map(|file| file.as_path()),
-            remote_spec.is_some(),
-        );
+        let (filename, file_path) =
+            document_identity(opened_file.as_deref(), remote_spec.is_some());
 
         // Determine if images are enabled
         // Priority: CLI flags > config file > default (true)
@@ -390,6 +397,7 @@ fn main() -> Result<()> {
 fn print_usage_hint() {
     eprintln!("\nUsage: treemd [OPTIONS] <FILE>");
     eprintln!("       treemd [OPTIONS] -");
+    eprintln!("       treemd [OPTIONS]             # Open README.md, or the only .md file");
     eprintln!("       treemd [OPTIONS] .           # Open file picker");
     eprintln!("       tree | treemd [OPTIONS]\n");
     eprintln!("Tip: Navigate to a directory with .md files, or specify a file path.");
@@ -437,6 +445,28 @@ fn launches_tui(args: &Cli) -> bool {
         && !args.count
         && args.section.is_none()
         && args.at_line.is_none()
+}
+
+/// What a bare `treemd` should do in a directory.
+#[derive(Debug, PartialEq, Eq)]
+enum StartupTarget {
+    /// Exactly one markdown file: it is the document.
+    Open(std::path::PathBuf),
+    /// Several documents, or folders to look through: offer the picker.
+    Pick,
+    /// Nothing the picker could list.
+    Empty,
+}
+
+/// Resolve a bare `treemd` in `dir`. A lone markdown file opens directly;
+/// otherwise the picker starts, with README selected by `enter_file_picker`.
+fn startup_target(dir: &std::path::Path) -> StartupTarget {
+    let files = treemd::input::markdown_files_in(dir);
+    match files.as_slice() {
+        [only] => StartupTarget::Open(only.clone()),
+        [] if !treemd::input::has_markdown_or_folders(dir) => StartupTarget::Empty,
+        _ => StartupTarget::Pick,
+    }
 }
 
 fn fetch_remote(spec: &str) -> Result<String, String> {
@@ -1020,5 +1050,42 @@ mod tests {
 
         let url = Path::new("https://example.com/a.md");
         assert_eq!(document_identity(Some(url), true).1, url);
+    }
+
+    #[test]
+    fn a_bare_treemd_opens_a_lone_markdown_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let only = root.join("notes.md");
+        std::fs::write(&only, "# notes").unwrap();
+
+        assert_eq!(startup_target(&root), StartupTarget::Open(only));
+    }
+
+    #[test]
+    fn a_bare_treemd_picks_when_there_is_more_than_one_markdown_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("CHANGELOG.md"), "# changes").unwrap();
+        std::fs::write(root.join("README.md"), "# readme").unwrap();
+
+        assert_eq!(startup_target(&root), StartupTarget::Pick);
+    }
+
+    #[test]
+    fn a_bare_treemd_picks_a_folder_when_there_is_no_markdown_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("docs")).unwrap();
+
+        assert_eq!(startup_target(&root), StartupTarget::Pick);
+    }
+
+    #[test]
+    fn a_bare_treemd_has_nothing_to_open_in_an_empty_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+
+        assert_eq!(startup_target(&root), StartupTarget::Empty);
     }
 }

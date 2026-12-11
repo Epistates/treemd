@@ -81,6 +81,31 @@ pub fn is_markdown_path(path: &Path) -> bool {
         })
 }
 
+/// Whether `path` is a README a markdown picker would list: `README.md`,
+/// `readme.markdown`, `README.MDOWN`, and so on.
+pub fn is_readme_path(path: &Path) -> bool {
+    is_markdown_path(path)
+        && path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem.eq_ignore_ascii_case("readme"))
+}
+
+/// The visible markdown files directly in `dir`, sorted, the set a bare
+/// `treemd` chooses a startup document from.
+pub fn markdown_files_in(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && is_markdown_path(path))
+        .collect();
+    files.sort();
+    files
+}
+
 /// Whether the file picker has anything to list for `dir`: a markdown
 /// file, or a folder to look in. Hidden entries are not listed.
 pub fn has_markdown_or_folders(dir: &Path) -> bool {
@@ -316,5 +341,24 @@ mod tests {
         assert!(is_markdown_path(Path::new("a.mdown")));
         assert!(!is_markdown_path(Path::new("a.md.bak")));
         assert!(!is_markdown_path(Path::new("md")));
+    }
+
+    #[test]
+    fn startup_markdown_files_are_visible_sorted_and_readme_is_recognized() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["guide.mdown", "README.MD", "notes.txt", ".hidden.md"] {
+            std::fs::write(dir.path().join(name), "# x").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("docs")).unwrap();
+
+        let files = markdown_files_in(dir.path());
+        assert_eq!(
+            files,
+            [dir.path().join("README.MD"), dir.path().join("guide.mdown")]
+        );
+        assert!(is_readme_path(Path::new("README.md")));
+        assert!(is_readme_path(Path::new("readme.markdown")));
+        assert!(!is_readme_path(Path::new("README.txt")));
+        assert!(!is_readme_path(Path::new("README2.md")));
     }
 }

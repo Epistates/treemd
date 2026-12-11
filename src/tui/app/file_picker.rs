@@ -134,17 +134,30 @@ impl App {
     pub fn enter_file_picker(&mut self) {
         self.scan_markdown_files();
 
-        // Highlight current file if present
-        if let Some(current_idx) = self
+        // `selected` indexes the filtered files first and the filtered
+        // directories after them, not the unfiltered `files` vector. A query
+        // left in the picker used to turn the current file's raw index into a
+        // different row, and Enter opened that file.
+        self.file_picker.selected = self
             .file_picker
-            .files
+            .filtered_file_indices
             .iter()
-            .position(|p| p == &self.current_file_path)
-        {
-            self.file_picker.selected = Some(current_idx);
-        } else if !self.file_picker.filtered_file_indices.is_empty() {
-            self.file_picker.selected = Some(0);
-        }
+            .position(|&index| self.file_picker.files.get(index) == Some(&self.current_file_path))
+            // Starting on no file, as bare `treemd` and `treemd .` do, the
+            // first row is otherwise whichever name sorts first. README is
+            // the document a reader means to start with.
+            .or_else(|| {
+                self.file_picker
+                    .filtered_file_indices
+                    .iter()
+                    .position(|&index| {
+                        self.file_picker
+                            .files
+                            .get(index)
+                            .is_some_and(|path| crate::input::is_readme_path(path))
+                    })
+            })
+            .or_else(|| (self.file_picker_item_count() > 0).then_some(0));
 
         self.mode = AppMode::FilePicker;
     }
@@ -260,5 +273,90 @@ impl App {
                 None => 0,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `selected` is a row in the filtered files followed by the filtered
+    /// directories. It used to be assigned the current file's index in the
+    /// unfiltered `files` vector, so a retained query selected another row.
+    #[test]
+    fn entering_with_a_filter_selects_the_current_files_filtered_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for name in ["a.md", "b.md", "target.md"] {
+            std::fs::write(root.join(name), "# note\n").unwrap();
+        }
+        let current = root.join("target.md");
+        let mut app = App::new(
+            crate::parser::parse_markdown("# note\n"),
+            "target.md".into(),
+            current.clone(),
+            Config::default(),
+            ColorMode::Rgb,
+            false,
+        );
+        app.file_picker.query = "target".to_string();
+
+        app.enter_file_picker();
+
+        assert_eq!(app.file_picker.filtered_file_indices, [2]);
+        assert_eq!(app.file_picker.selected, Some(0));
+        assert_eq!(app.mode, AppMode::FilePicker);
+        app.select_file_from_picker().unwrap();
+        assert_eq!(app.current_file_path, current);
+        assert_eq!(app.mode, AppMode::Normal);
+    }
+
+    #[test]
+    fn entering_on_a_directory_selects_readme_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for name in ["aaa.md", "README.md", "zzz.md"] {
+            std::fs::write(root.join(name), "# note\n").unwrap();
+        }
+        let mut app = App::new(
+            crate::parser::parse_markdown("# select a file\n"),
+            "stdin".into(),
+            root.join(crate::input::STDIN_PATH),
+            Config::default(),
+            ColorMode::Rgb,
+            false,
+        );
+        app.file_picker_dir = Some(root.clone());
+
+        app.enter_file_picker();
+
+        let selected = app.file_picker.selected.unwrap();
+        let real = app.file_picker.filtered_file_indices[selected];
+        assert_eq!(app.file_picker.files[real], root.join("README.md"));
+    }
+
+    #[test]
+    fn entering_on_an_open_file_keeps_it_selected_over_readme() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for name in ["guide.md", "README.md"] {
+            std::fs::write(root.join(name), "# note\n").unwrap();
+        }
+        let current = root.join("guide.md");
+        let mut app = App::new(
+            crate::parser::parse_markdown("# note\n"),
+            "guide.md".into(),
+            current.clone(),
+            Config::default(),
+            ColorMode::Rgb,
+            false,
+        );
+        app.file_picker_dir = Some(root);
+
+        app.enter_file_picker();
+
+        let selected = app.file_picker.selected.unwrap();
+        let real = app.file_picker.filtered_file_indices[selected];
+        assert_eq!(app.file_picker.files[real], current);
     }
 }
