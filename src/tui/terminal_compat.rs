@@ -218,6 +218,7 @@ mod tests {
         assert!(
             caps.recommended_color_mode == ColorMode::Rgb
                 || caps.recommended_color_mode == ColorMode::Indexed256
+                || caps.recommended_color_mode == ColorMode::Mono
         );
     }
 

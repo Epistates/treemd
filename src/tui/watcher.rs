@@ -215,7 +215,12 @@ mod tests {
         std::fs::write(&other, "b").unwrap();
 
         let mut watcher = FileWatcher::new().unwrap();
-        watcher.watch(&note).unwrap();
+        // This tests event matching, not the platform's watcher backend.
+        // Starting an FSEvent stream here fails in sandboxed test runners
+        // even though the matching logic is entirely platform-independent.
+        watcher.current_path = Some(note.clone());
+        watcher.canonical_path = note.canonicalize().ok();
+        watcher.canonical_dir = dir.path().canonicalize().ok();
 
         assert!(watcher.is_relevant_event(&modified(&note)));
         assert!(!watcher.is_relevant_event(&modified(&other)));
