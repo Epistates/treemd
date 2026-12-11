@@ -22,6 +22,9 @@ const MAX_SOURCE_BYTES: usize = 32 * 1024;
 pub struct MermaidResult {
     pub hash: u64,
     pub width: u32,
+    /// The request generation this belongs to. A theme change can change a
+    /// diagram without changing its source or width.
+    pub generation: u64,
     /// Encoded for the terminal once, here on the worker, so the UI thread
     /// only places it.
     pub diagram: Result<ratatui_image::sliced::SlicedProtocol, String>,
@@ -30,6 +33,8 @@ pub struct MermaidResult {
 /// How a diagram is drawn: the pane it is for and the theme it sits in.
 pub struct MermaidRequest<'a> {
     pub hash: u64,
+    /// Identifies the width/theme epoch this request belongs to.
+    pub generation: u64,
     pub source: &'a str,
     /// The pane's width in pixels.
     pub width: u32,
@@ -42,6 +47,7 @@ pub struct MermaidRequest<'a> {
 
 struct MermaidJob {
     hash: u64,
+    generation: u64,
     width: u32,
     max_rows: u16,
     dark: bool,
@@ -62,6 +68,10 @@ pub struct MermaidWorker {
     /// skipped: resizing the pane queued a job per width it passed through,
     /// and each one ran to completion before the diagram at the final width.
     width: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// The latest width/theme epoch. Jobs queued for an older one are
+    /// skipped, so a theme change does not wait behind stale same-width
+    /// renders.
+    generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl MermaidWorker {
@@ -69,13 +79,18 @@ impl MermaidWorker {
         let (jobs, job_rx) = std::sync::mpsc::channel::<MermaidJob>();
         let (result_tx, results) = std::sync::mpsc::channel();
         let width = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let current_width = std::sync::Arc::clone(&width);
+        let current_generation = std::sync::Arc::clone(&generation);
         // The thread ends when the worker, and with it the job sender, drops.
         let _ = std::thread::Builder::new()
             .name("treemd-mermaid".to_string())
             .spawn(move || {
                 while let Ok(job) = job_rx.recv() {
-                    if job.width != current_width.load(std::sync::atomic::Ordering::Relaxed) {
+                    if job.width != current_width.load(std::sync::atomic::Ordering::Relaxed)
+                        || job.generation
+                            != current_generation.load(std::sync::atomic::Ordering::Relaxed)
+                    {
                         continue;
                     }
                     let diagram = render_mermaid_to_image(&job.source, job.width, job.dark)
@@ -83,6 +98,7 @@ impl MermaidWorker {
                     let result = MermaidResult {
                         hash: job.hash,
                         width: job.width,
+                        generation: job.generation,
                         diagram,
                     };
                     if result_tx.send(result).is_err() {
@@ -94,6 +110,7 @@ impl MermaidWorker {
             jobs,
             results,
             width,
+            generation,
         }
     }
 
@@ -101,8 +118,11 @@ impl MermaidWorker {
     pub fn request(&self, request: MermaidRequest) {
         self.width
             .store(request.width, std::sync::atomic::Ordering::Relaxed);
+        self.generation
+            .store(request.generation, std::sync::atomic::Ordering::Relaxed);
         let _ = self.jobs.send(MermaidJob {
             hash: request.hash,
+            generation: request.generation,
             width: request.width,
             max_rows: request.max_rows,
             dark: request.dark,
@@ -328,6 +348,7 @@ mod tests {
         let picker = ratatui_image::picker::Picker::halfblocks();
         let request = |hash, source| MermaidRequest {
             hash,
+            generation: 3,
             source,
             width: 400,
             max_rows: 40,
@@ -346,7 +367,10 @@ mod tests {
         results.sort_by_key(|r| r.hash);
 
         assert_eq!(results.len(), 2);
-        assert_eq!((results[0].hash, results[0].width), (7, 400));
+        assert_eq!(
+            (results[0].hash, results[0].width, results[0].generation),
+            (7, 400, 3)
+        );
         assert!(results[0].diagram.is_ok());
         // Too large to lay out, refused rather than attempted.
         let Err(error) = &results[1].diagram else {

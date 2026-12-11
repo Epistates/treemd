@@ -425,10 +425,12 @@ impl App {
         if target_px != self.mermaid_last_render_width || dark != self.mermaid_last_dark {
             self.mermaid_protocol_cache.clear();
             self.mermaid_render_errors.clear();
-            // Anything still queued was for the old width, and its result is
-            // dropped when it arrives.
+            // Anything still queued belongs to the previous width/theme.
+            // Results carry the generation, so one arriving late cannot
+            // remove the new request's pending marker or enter the cache.
             self.mermaid_pending.clear();
             self.mermaid_placeholder_rows.clear();
+            self.mermaid_generation = self.mermaid_generation.wrapping_add(1);
             // The rows measured at the old width are gone with it.
             self.pictures_stale = true;
             self.mermaid_last_render_width = target_px;
@@ -455,6 +457,7 @@ impl App {
             .get_or_insert_with(crate::tui::mermaid::MermaidWorker::new)
             .request(crate::tui::mermaid::MermaidRequest {
                 hash,
+                generation: self.mermaid_generation,
                 source,
                 width: target_px,
                 max_rows: self.content_viewport_height,
@@ -472,43 +475,51 @@ impl App {
         let Some(results) = self.mermaid_worker.as_ref().map(|w| w.drain()) else {
             return false;
         };
-        let arrived = !results.is_empty();
+        let mut changed = false;
 
         for result in results {
-            // Drawn for a width the pane no longer has; the current width's
-            // request is already queued behind it.
-            if result.width != self.mermaid_last_render_width
-                || !self.mermaid_pending.remove(&result.hash)
-            {
-                continue;
-            }
-            let protocol = match result.diagram {
-                Ok(protocol) => protocol,
-                Err(e) => {
-                    // Shown as its source from the next frame, with why.
-                    self.set_status_message(&format!("⚠ mermaid diagram not drawn: {e}"));
-                    self.mermaid_render_errors.insert(result.hash, e);
-                    self.pictures_stale = true;
-                    continue;
-                }
-            };
-            let rows = usize::from(protocol.size().height);
-            self.mermaid_protocol_cache.insert(result.hash, protocol);
-            self.mermaid_placeholder_rows
-                .insert(result.hash, rows.max(1));
-            self.pictures_stale = true;
+            changed |= self.accept_mermaid_result(result);
+        }
+        changed
+    }
 
-            // Up to 64 MB each, and kept for the whole session at one
-            // width, so bounded like the image cache: the oldest go first,
-            // and a diagram still on screen is drawn again if it was one.
-            const MERMAID_CACHE_LIMIT: usize = 32;
-            while self.mermaid_protocol_cache.len() > MERMAID_CACHE_LIMIT {
-                if let Some((evicted, _)) = self.mermaid_protocol_cache.shift_remove_index(0) {
-                    self.mermaid_placeholder_rows.remove(&evicted);
-                }
+    /// Take one finished diagram if it still belongs to the current
+    /// width/theme epoch and was requested. Returns whether anything the
+    /// frame draws changed.
+    #[cfg(all(feature = "mermaid", unix))]
+    fn accept_mermaid_result(&mut self, result: crate::tui::mermaid::MermaidResult) -> bool {
+        if result.generation != self.mermaid_generation
+            || result.width != self.mermaid_last_render_width
+            || !self.mermaid_pending.remove(&result.hash)
+        {
+            return false;
+        }
+        let protocol = match result.diagram {
+            Ok(protocol) => protocol,
+            Err(e) => {
+                // Shown as its source from the next frame, with why.
+                self.set_status_message(&format!("⚠ mermaid diagram not drawn: {e}"));
+                self.mermaid_render_errors.insert(result.hash, e);
+                self.pictures_stale = true;
+                return true;
+            }
+        };
+        let rows = usize::from(protocol.size().height);
+        self.mermaid_protocol_cache.insert(result.hash, protocol);
+        self.mermaid_placeholder_rows
+            .insert(result.hash, rows.max(1));
+        self.pictures_stale = true;
+
+        // Up to 64 MB each, and kept for the whole session at one width, so
+        // bounded like the image cache: the oldest go first, and a diagram
+        // still on screen is drawn again if it was one.
+        const MERMAID_CACHE_LIMIT: usize = 32;
+        while self.mermaid_protocol_cache.len() > MERMAID_CACHE_LIMIT {
+            if let Some((evicted, _)) = self.mermaid_protocol_cache.shift_remove_index(0) {
+                self.mermaid_placeholder_rows.remove(&evicted);
             }
         }
-        arrived
+        true
     }
 
     /// Get the hash for a mermaid source string.
@@ -1244,5 +1255,46 @@ mod image_modal_tests {
             ActionResult::Continue
         ));
         assert!(!app.is_image_modal_open());
+    }
+
+    /// A theme change keeps the source hash and pane width. Without the
+    /// generation, the old theme's finished diagram removed the new theme's
+    /// pending marker and was cached in its place.
+    #[test]
+    fn a_stale_mermaid_result_does_not_satisfy_the_current_request() {
+        let mut app = App::new(
+            crate::parser::parse_markdown("# t\n"),
+            "t.md".into(),
+            PathBuf::from("/tmp/treemd-mermaid-test.md"),
+            Config::default(),
+            ColorMode::Rgb,
+            false,
+        );
+        app.mermaid_generation = 7;
+        app.mermaid_last_render_width = 400;
+        app.mermaid_pending.insert(42);
+
+        let stale = crate::tui::mermaid::MermaidResult {
+            hash: 42,
+            width: 400,
+            generation: 6,
+            diagram: Err("old theme".to_string()),
+        };
+        assert!(!app.accept_mermaid_result(stale));
+        assert!(app.mermaid_pending.contains(&42));
+        assert!(!app.mermaid_render_errors.contains_key(&42));
+
+        let current = crate::tui::mermaid::MermaidResult {
+            hash: 42,
+            width: 400,
+            generation: 7,
+            diagram: Err("current theme".to_string()),
+        };
+        assert!(app.accept_mermaid_result(current));
+        assert!(!app.mermaid_pending.contains(&42));
+        assert_eq!(
+            app.mermaid_render_errors.get(&42).map(String::as_str),
+            Some("current theme")
+        );
     }
 }

@@ -427,6 +427,10 @@ pub struct App {
     /// Whether diagrams were last drawn for a dark theme.
     #[cfg(all(feature = "mermaid", unix))]
     pub mermaid_last_dark: bool,
+    /// Width/theme epoch for diagram requests. Results from an older epoch
+    /// are stale even when their source hash and width still match.
+    #[cfg(all(feature = "mermaid", unix))]
+    pub mermaid_generation: u64,
     /// Terminal row count for each rendered mermaid image, derived from pixel height / font height.
     #[cfg(all(feature = "mermaid", unix))]
     pub mermaid_placeholder_rows: HashMap<u64, usize>,
@@ -703,6 +707,8 @@ impl App {
             mermaid_last_render_width: 0,
             #[cfg(all(feature = "mermaid", unix))]
             mermaid_last_dark: false,
+            #[cfg(all(feature = "mermaid", unix))]
+            mermaid_generation: 0,
             #[cfg(all(feature = "mermaid", unix))]
             mermaid_placeholder_rows: HashMap::new(),
             pictures: Default::default(),
