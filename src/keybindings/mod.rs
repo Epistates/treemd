@@ -472,6 +472,23 @@ mod tests {
         assert!(!keys.is_empty()); // j and/or Down should be bound
     }
 
+    /// `0` is a motion on its own, as in vim; after a count it is another
+    /// digit (`10j`).
+    #[test]
+    fn zero_goes_to_the_first_item() {
+        let mut kb = Keybindings::default();
+        let zero = make_key_event(KeyCode::Char('0'), KeyModifiers::NONE);
+
+        assert_eq!(
+            kb.dispatch(KeybindingMode::Normal, zero),
+            Some(Action::First)
+        );
+        assert_eq!(
+            kb.dispatch(KeybindingMode::Interactive, zero),
+            Some(Action::First)
+        );
+    }
+
     #[test]
     fn test_user_config_overrides_defaults() {
         let mut config_map = HashMap::new();

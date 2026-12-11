@@ -76,6 +76,7 @@ fn add_normal_mode(kb: &mut Keybindings) {
     bind(kb, Normal, "k", Previous);
     bind(kb, Normal, "Up", Previous);
     bind(kb, Normal, "g", First);
+    bind(kb, Normal, "0", First);
     bind(kb, Normal, "G", Last);
     bind(kb, Normal, "d", PageDown);
     bind(kb, Normal, "PageDown", PageDown);
@@ -251,6 +252,7 @@ fn add_interactive_mode(kb: &mut Keybindings) {
     bind(kb, Interactive, "Ctrl+d", PageDown);
     bind(kb, Interactive, "Ctrl+u", PageUp);
     bind(kb, Interactive, "g", First);
+    bind(kb, Interactive, "0", First);
     bind(kb, Interactive, "G", Last);
     bind(kb, Interactive, "Home", First);
     bind(kb, Interactive, "End", Last);
