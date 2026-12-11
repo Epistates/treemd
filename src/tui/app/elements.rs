@@ -174,6 +174,10 @@ impl App {
     }
 
     pub fn copy_content(&mut self) {
+        // A persistent text selection is the most specific thing to copy.
+        if self.copy_text_selection() {
+            return;
+        }
         // In interactive mode `y` copies the selected element, as the help
         // and the status line say. It copied the whole section.
         if self.mode == AppMode::Interactive

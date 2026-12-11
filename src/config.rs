@@ -169,7 +169,7 @@ pub struct ContentConfig {
 /// The fence rows are decoration, not content, so they can be dropped
 /// entirely. They are removed rather than hidden, so they take no vertical
 /// space either way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum CodeFences {
     /// Both fence rows, as written in the source: ```lang and ```

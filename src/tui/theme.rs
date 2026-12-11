@@ -106,7 +106,7 @@ impl ThemeName {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Hash)]
 pub struct Theme {
     pub name: &'static str,
     pub background: Color,
@@ -499,6 +499,12 @@ impl Theme {
                 .fg(self.selection_fg)
                 .add_modifier(Modifier::BOLD),
         )
+    }
+
+    /// A range of text selected in the content pane. Unlike the list
+    /// selection, it leaves the text's weight alone.
+    pub fn text_selection_style(&self) -> Style {
+        self.or_reversed(Style::default().bg(self.selection_bg).fg(self.selection_fg))
     }
 
     pub fn status_bar_style(&self) -> Style {

@@ -34,6 +34,7 @@ impl App {
                     KeybindingMode::Interactive
                 }
             }
+            AppMode::TextSelection => KeybindingMode::TextSelection,
             AppMode::LinkFollow => {
                 if self.link_picker.active {
                     KeybindingMode::LinkSearch
@@ -215,11 +216,22 @@ impl App {
 
             // === Mode Transitions ===
             EnterInteractiveMode => self.enter_interactive_mode(),
-            ExitInteractiveMode => self.exit_interactive_mode(),
+            ExitInteractiveMode => {
+                if self.mode == AppMode::TextSelection {
+                    self.cancel_text_selection();
+                } else if self.text_selection.is_some() {
+                    // Keep the mode; only let go of the persistent selection.
+                    self.clear_text_selection();
+                } else {
+                    self.exit_interactive_mode();
+                }
+            }
             EnterLinkFollowMode => self.enter_link_follow_mode(),
             EnterSearchMode => self.toggle_search(),
             EnterDocSearch => self.enter_doc_search(),
             ToggleSearchMode => self.toggle_search_mode(),
+            StartTextSelection => self.start_text_selection(false),
+            StartLineSelection => self.start_text_selection(true),
             ExitMode => self.exit_current_mode(),
             OpenCommandPalette => self.open_command_palette(),
 
@@ -342,6 +354,21 @@ impl App {
                     self.set_status_message(&format!("✗ {}", e));
                 }
             }
+
+            // === Text Selection ===
+            TextSelectionLeft => self.move_text_selection(SelectionMotion::Left),
+            TextSelectionRight => self.move_text_selection(SelectionMotion::Right),
+            TextSelectionUp => self.move_text_selection(SelectionMotion::Up),
+            TextSelectionDown => self.move_text_selection(SelectionMotion::Down),
+            TextSelectionLineStart => self.move_text_selection(SelectionMotion::LineStart),
+            TextSelectionLineEnd => self.move_text_selection(SelectionMotion::LineEnd),
+            TextSelectionFirst => self.move_text_selection(SelectionMotion::First),
+            TextSelectionLast => self.move_text_selection(SelectionMotion::Last),
+            TextSelectionPageUp => self.move_text_selection(SelectionMotion::PageUp),
+            TextSelectionPageDown => self.move_text_selection(SelectionMotion::PageDown),
+            SwapTextSelectionEnds => self.swap_text_selection_ends(),
+            CopyTextSelection => self.yank_text_selection(),
+            CancelTextSelection => self.cancel_text_selection(),
 
             // === View ===
             ToggleRawSource => self.toggle_raw_source(),
@@ -523,6 +550,14 @@ impl App {
             return;
         }
 
+        // A selection is the most recent thing Esc can dismiss. It is
+        // persistent after a copy, so this comes before search, popups and
+        // the mode's own escape behavior.
+        if self.mode == AppMode::TextSelection || self.text_selection.is_some() {
+            self.cancel_text_selection();
+            return;
+        }
+
         // Handle outline search - clear everything
         if self.outline_search.is_on() {
             self.clear_outline_search();
@@ -579,6 +614,7 @@ impl App {
             }
             // Esc backs out of the todo filter, as it does a search.
             AppMode::Normal if self.filter_by_todos => self.toggle_todo_filter(),
+            AppMode::TextSelection => self.cancel_text_selection(),
             AppMode::Normal
             | AppMode::ConfirmFileCreate
             | AppMode::ConfirmSaveWidth

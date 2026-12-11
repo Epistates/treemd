@@ -145,6 +145,16 @@ pub(crate) struct Selecting {
     hit: Hit,
 }
 
+/// The left button held over the content's text. A plain click is resolved
+/// on release, so the same press can become a selection drag.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TextPress {
+    pub(crate) at: Position,
+    pub(crate) area: Rect,
+    pub(crate) origin: SelectionOrigin,
+    pub(crate) can_select: bool,
+}
+
 /// Lines the wheel scrolls the text a notch, as most terminals do.
 const WHEEL_LINES: usize = 3;
 
@@ -161,6 +171,10 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) -> (Option<Action>,
         }
         MouseEventKind::Moved => (None, app.hover_at(at)),
         MouseEventKind::Down(MouseButton::Left) => {
+            // A click can open and close a mode without a key ever being
+            // dispatched there, so mode tracking alone would leave a custom
+            // sequence pending across the round trip.
+            app.keybindings.reset_sequences();
             app.dismiss_sticky_status_message();
             let eager = mouse
                 .modifiers
@@ -168,7 +182,7 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) -> (Option<Action>,
             (press(app, at, eager), true)
         }
         MouseEventKind::Drag(MouseButton::Left) => (None, drag(app, at)),
-        MouseEventKind::Up(MouseButton::Left) => (None, release(app)),
+        MouseEventKind::Up(MouseButton::Left) => release(app),
         _ => (None, false),
     }
 }
@@ -196,7 +210,8 @@ fn wheel(app: &mut App, at: Position, down: bool) {
             | KeybindingMode::Search
             | KeybindingMode::DocSearch
             | KeybindingMode::Interactive
-            | KeybindingMode::InteractiveTable,
+            | KeybindingMode::InteractiveTable
+            | KeybindingMode::TextSelection,
             Some(Focus::Content),
         ) => {
             for _ in 0..WHEEL_LINES {
@@ -225,6 +240,8 @@ fn wheel(app: &mut App, at: Position, down: bool) {
 fn press(app: &mut App, at: Position, eager: bool) -> Option<Action> {
     // A button released outside the window is never reported as released.
     app.drag = None;
+    app.text_press = None;
+    app.text_dragging = false;
     // The image viewer covers everything, and a click anywhere closes it.
     if app.is_image_modal_open() {
         return app.get_action_for_key(KeyCode::Esc, KeyModifiers::NONE);
@@ -251,7 +268,10 @@ fn press(app: &mut App, at: Position, eager: bool) -> Option<Action> {
     // The panes take clicks while the keys go to them, or to an element in
     // the text.
     match app.current_keybinding_mode() {
-        KeybindingMode::Normal | KeybindingMode::Search | KeybindingMode::DocSearch => {}
+        KeybindingMode::Normal
+        | KeybindingMode::Search
+        | KeybindingMode::DocSearch
+        | KeybindingMode::TextSelection => {}
         KeybindingMode::Interactive | KeybindingMode::InteractiveTable => {
             // Anything in the outline is another section, with other
             // elements, so the selected one is let go of first.
@@ -271,7 +291,32 @@ fn press(app: &mut App, at: Position, eager: bool) -> Option<Action> {
             app.click_fold(index);
             None
         }
-        Target::Text => app.click_text(area, at, eager),
+        Target::Text => {
+            if !eager {
+                let mode = app.current_keybinding_mode();
+                let can_select = matches!(
+                    mode,
+                    KeybindingMode::Normal
+                        | KeybindingMode::Interactive
+                        | KeybindingMode::InteractiveTable
+                        | KeybindingMode::TextSelection
+                );
+                let origin = if app.mode == AppMode::TextSelection {
+                    app.selection_origin
+                        .unwrap_or_else(|| app.selection_origin_now())
+                } else {
+                    app.selection_origin_now()
+                };
+                app.text_press = Some(TextPress {
+                    at,
+                    area,
+                    origin,
+                    can_select,
+                });
+                return None;
+            }
+            app.click_text(area, at, true)
+        }
         Target::Scrollbar(pane) => {
             app.drag = Some((target, area));
             app.drag_scrollbar(pane, area, at.y);
@@ -290,6 +335,21 @@ fn press(app: &mut App, at: Position, eager: bool) -> Option<Action> {
 /// The pointer moving with the left button held. Returns whether anything
 /// was being dragged.
 fn drag(app: &mut App, at: Position) -> bool {
+    if let Some(press) = app.text_press
+        && press.can_select
+    {
+        if !app.text_dragging {
+            if press.at == at {
+                return false;
+            }
+            app.begin_mouse_text_selection(press.origin, press.area, press.at);
+        }
+        let changed = app.drag_mouse_text_selection(press.area, at);
+        if let Some(stored) = &mut app.text_press {
+            stored.at = at;
+        }
+        return changed;
+    }
     match app.drag {
         Some((Target::Scrollbar(pane), area)) => app.drag_scrollbar(pane, area, at.y),
         Some((Target::Divider, _)) => app.drag_divider(at.x),
@@ -298,15 +358,25 @@ fn drag(app: &mut App, at: Position) -> bool {
     true
 }
 
-/// The left button coming up. Returns whether a drag ended.
-fn release(app: &mut App) -> bool {
+/// The left button coming up. Returns the click it resolved to, if any, and
+/// whether the screen changed.
+fn release(app: &mut App) -> (Option<Action>, bool) {
+    if app.text_dragging {
+        app.copy_text_selection();
+        app.finish_text_selection();
+        return (None, true);
+    }
+    if let Some(press) = app.text_press.take() {
+        let action = app.click_text(press.area, press.at, false);
+        return (action, true);
+    }
     match app.drag.take() {
         Some((Target::Divider, _)) => {
             app.set_status_message(&format!("Width: {}% | :sw to save", app.outline_width));
-            true
+            (None, true)
         }
-        Some(_) => true,
-        None => false,
+        Some(_) => (None, true),
+        None => (None, false),
     }
 }
 
@@ -617,7 +687,33 @@ mod tests {
         if let Some(action) = action {
             let _ = app.execute_action(action);
         }
-        handle_mouse(app, event(MouseEventKind::Up(MouseButton::Left), x, y));
+        let (action, _) = handle_mouse(app, event(MouseEventKind::Up(MouseButton::Left), x, y));
+        if let Some(action) = action {
+            let _ = app.execute_action(action);
+        }
+    }
+
+    /// Press on one cell, drag to another, and release.
+    fn drag_at(app: &mut App, from: (u16, u16), to: (u16, u16)) {
+        draw(app);
+        let (action, _) = handle_mouse(
+            app,
+            event(MouseEventKind::Down(MouseButton::Left), from.0, from.1),
+        );
+        if let Some(action) = action {
+            let _ = app.execute_action(action);
+        }
+        handle_mouse(
+            app,
+            event(MouseEventKind::Drag(MouseButton::Left), to.0, to.1),
+        );
+        let (action, _) = handle_mouse(
+            app,
+            event(MouseEventKind::Up(MouseButton::Left), to.0, to.1),
+        );
+        if let Some(action) = action {
+            let _ = app.execute_action(action);
+        }
     }
 
     /// The wheel was mapped to Normal mode's Next whatever was open, so it
@@ -753,6 +849,121 @@ mod tests {
         assert_ne!(find(&screen, "b now"), (x, y), "the link has moved");
         click_at(&mut app, x, y);
         assert_eq!(app.selected_heading_text(), Some("B"));
+    }
+
+    /// A drag selects the text under it. It is not a click, so it neither
+    /// enters interactive mode nor copies an element on the way.
+    #[test]
+    fn dragging_text_selects_it_without_a_click_action() {
+        let mut app = app_with("# A\n\nalpha beta gamma\n");
+        let screen = draw(&mut app);
+        let start = find(&screen, "alpha");
+        let end = find(&screen, "gamma");
+        drag_at(&mut app, start, (end.0 + 4, end.1));
+
+        assert_eq!(app.mode, AppMode::Normal);
+        assert_eq!(app.selected_text().as_deref(), Some("alpha beta gamma"));
+        assert!(app.interactive_state.current_element().is_none());
+    }
+
+    /// The pointer is clamped to the content's text area: the outline is not
+    /// part of the selection, and going below the pane scrolls it.
+    #[test]
+    fn dragging_past_the_content_edges_clamps_and_scrolls() {
+        let body: String = (0..100).map(|i| format!("line {i}\n\n")).collect();
+        let mut app = app_with(&format!("# A\n\n{body}"));
+        let screen = draw(&mut app);
+        let start = find(&screen, "line 0");
+        let text = app.targets.area(Target::Text).unwrap();
+
+        handle_mouse(
+            &mut app,
+            event(MouseEventKind::Down(MouseButton::Left), start.0, start.1),
+        );
+        // Left into the outline: the selection stops at the text's first cell.
+        handle_mouse(
+            &mut app,
+            event(MouseEventKind::Drag(MouseButton::Left), 0, start.1),
+        );
+        assert_eq!(
+            app.text_selection.map(|selection| selection.cursor.column),
+            Some(0)
+        );
+
+        // Below the text: the document scrolls under the held pointer.
+        for _ in 0..5 {
+            handle_mouse(
+                &mut app,
+                event(
+                    MouseEventKind::Drag(MouseButton::Left),
+                    0,
+                    text.bottom() + 4,
+                ),
+            );
+        }
+        assert!(app.content_scroll > 0, "the content auto-scrolled");
+        let (action, _) = handle_mouse(
+            &mut app,
+            event(MouseEventKind::Up(MouseButton::Left), 0, text.bottom() + 4),
+        );
+        if let Some(action) = action {
+            let _ = app.execute_action(action);
+        }
+        assert!(app.text_selection.is_some());
+        assert_eq!(app.mode, AppMode::Normal);
+    }
+
+    /// Selecting across a code block copies only the chosen text; a second
+    /// click is still the convenient "copy the whole block" gesture.
+    #[test]
+    fn dragging_code_selects_part_of_it_and_a_second_click_copies_all() {
+        let md = "# A\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n";
+        let mut app = app_with(md);
+        let screen = draw(&mut app);
+        let start = find(&screen, "fn main");
+        let end = find(&screen, "println");
+
+        handle_mouse(
+            &mut app,
+            event(MouseEventKind::Down(MouseButton::Left), start.0, start.1),
+        );
+        handle_mouse(
+            &mut app,
+            event(MouseEventKind::Drag(MouseButton::Left), end.0 + 14, end.1),
+        );
+        assert_eq!(app.mode, AppMode::TextSelection);
+        assert!(
+            !app.status_message
+                .as_deref()
+                .is_some_and(|message| message.contains("Code copied")),
+            "the drag has not activated the block"
+        );
+        let (action, _) = handle_mouse(
+            &mut app,
+            event(MouseEventKind::Up(MouseButton::Left), end.0 + 14, end.1),
+        );
+        if let Some(action) = action {
+            let _ = app.execute_action(action);
+        }
+        let selected = app.selected_text().unwrap_or_default();
+        assert!(selected.contains("fn main()"));
+        assert!(selected.contains("println!"));
+        assert!(!selected.contains("```"));
+
+        let mut app = app_with(md);
+        let screen = draw(&mut app);
+        let (x, y) = find(&screen, "fn main");
+        click_at(&mut app, x, y);
+        assert_eq!(app.mode, AppMode::Interactive);
+        let _ = draw(&mut app);
+        click_at(&mut app, x, y);
+        assert!(
+            app.status_message
+                .as_deref()
+                .is_some_and(|message| message.contains("Code") || message.contains("Clipboard")),
+            "{:?}",
+            app.status_message
+        );
     }
 
     /// Ctrl with the click does both at once.

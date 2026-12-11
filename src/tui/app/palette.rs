@@ -229,6 +229,18 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         CommandAction::Dispatch(Action::EnterInteractiveMode),
     ),
     PaletteCommand::new(
+        "Select text",
+        &["v", "visual", "select"],
+        "Select text with the keyboard, then copy it",
+        CommandAction::Dispatch(Action::StartTextSelection),
+    ),
+    PaletteCommand::new(
+        "Select lines",
+        &["V", "line select"],
+        "Select whole lines with the keyboard, then copy them",
+        CommandAction::Dispatch(Action::StartLineSelection),
+    ),
+    PaletteCommand::new(
         "Link mode",
         &["f", "links", "follow"],
         "Follow links in the current section",

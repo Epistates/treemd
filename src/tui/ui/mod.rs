@@ -523,6 +523,8 @@ fn render_content(frame: &mut Frame, app: &mut App, area: Rect, targets: &mut Ta
     // The section, wrapped to the pane: built only when something it depends
     // on changed, so a frame that only scrolls slices rows out of it.
     let view = content_view(app, &theme, text_area.width);
+    // The selection is tied to the document and layout it was made in.
+    app.validate_text_selection();
     app.content_height = view.rows.len();
     app.apply_scroll_restore();
     app.apply_element_scroll();
@@ -555,6 +557,24 @@ fn render_content(frame: &mut Frame, app: &mut App, area: Rect, targets: &mut Ta
             frame
                 .buffer_mut()
                 .set_style(line, theme.section_highlight_style());
+        }
+    }
+
+    // The selection is painted over the finished rows, so it works the same
+    // for prose, code and tables. Code's background fill is outside its text.
+    if let Some(selection) = app.text_selection {
+        for (row, columns) in
+            view.selection_segments(&selection, start..end, usize::from(text_area.width))
+        {
+            let line = Rect {
+                x: text_area.x.saturating_add(columns.start as u16),
+                y: text_area.y + (row - start) as u16,
+                width: columns.len() as u16,
+                height: 1,
+            };
+            frame
+                .buffer_mut()
+                .set_style(line, theme.text_selection_style());
         }
     }
 
@@ -597,26 +617,19 @@ fn content_view(app: &mut App, theme: &Theme, width: u16) -> std::sync::Arc<Cont
 
     let (displayed_key, displayed) = app.displayed_section();
 
-    let selected_element_id = if app.mode == AppMode::Interactive {
-        app.interactive_state.current_element().map(|elem| elem.id)
-    } else {
-        None
-    };
-    let pictures = app.pictures.clone();
-
-    let render_key = key_of((
+    let selected_element_id = app.selected_interactive_element_id();
+    // The content's identity, for a selection to be anchored to. The
+    // selected element's marker only paints a glyph and must not be part of
+    // it: entering or leaving interactive mode would otherwise drop a
+    // selection made in the same text.
+    let content_key = key_of((
         displayed_key,
         width,
-        format!("{theme:?}"),
-        app.show_raw_source,
-        format!("{:?}", app.code_fences),
-        selected_element_id,
-        format!(
-            "{:?}{:?}",
-            app.interactive_state.element_states, app.interactive_state.detail_mode
-        ),
-        pictures.key(),
+        app.code_fences,
+        app.interactive_state.render_state_key(),
+        app.pictures.key(),
     ));
+    let render_key = key_of((content_key, theme, selected_element_id));
     let rendered = match &app.content_cache.rendered {
         Some((key, rendered)) if *key == render_key => Arc::clone(rendered),
         _ => {
@@ -633,7 +646,7 @@ fn content_view(app: &mut App, theme: &Theme, width: u16) -> std::sync::Arc<Cont
                     selected_element_id,
                     Some(&app.interactive_state),
                     Some(width),
-                    &pictures,
+                    &app.pictures,
                     app.code_fences,
                 )
             });
@@ -671,7 +684,9 @@ fn content_view(app: &mut App, theme: &Theme, width: u16) -> std::sync::Arc<Cont
         )
         .lines;
     }
-    let view = Arc::new(ContentView::laid_out(rendered, width));
+    let mut view = ContentView::laid_out(rendered, width);
+    view.content_key = content_key;
+    let view = Arc::new(view);
     app.content_cache.view = Some((view_key, Arc::clone(&view)));
     app.content_view = Arc::clone(&view);
     view
@@ -697,17 +712,11 @@ fn render_inline_images(frame: &mut Frame, app: &mut App, area: Rect) {
     let max_image_height = crate::tui::interactive::IMAGE_PLACEHOLDER_LINES as u16;
 
     // Get currently selected image if in interactive mode
-    let selected_image_id = if app.mode == crate::tui::app::AppMode::Interactive {
-        app.interactive_state.current_element().and_then(|elem| {
-            if matches!(elem.element_type, ElementType::Image { .. }) {
-                Some(elem.id)
-            } else {
-                None
-            }
+    let selected_image_id = app.selected_interactive_element_id().filter(|id| {
+        app.interactive_state.elements.iter().any(|element| {
+            element.id == *id && matches!(element.element_type, ElementType::Image { .. })
         })
-    } else {
-        None
-    };
+    });
 
     // Clone the small amount of layout metadata needed below. Rendering marks
     // animations visible and mutates protocol state, which intentionally must
@@ -852,18 +861,16 @@ fn render_mermaid_images(frame: &mut Frame, app: &mut App, area: Rect) {
     // Use full content width for mermaid diagrams (block-level elements)
     let image_width = inner.width.max(20);
 
-    let selected_code_id = if app.mode == crate::tui::app::AppMode::Interactive {
-        app.interactive_state.current_element().and_then(|elem| {
-            if let ElementType::CodeBlock { language, .. } = &elem.element_type
-                && language.as_deref() == Some("mermaid")
-            {
-                return Some(elem.id);
-            }
-            None
+    let selected_code_id = app.selected_interactive_element_id().filter(|id| {
+        app.interactive_state.elements.iter().any(|element| {
+            element.id == *id
+                && matches!(
+                    &element.element_type,
+                    ElementType::CodeBlock { language, .. }
+                        if language.as_deref() == Some("mermaid")
+                )
         })
-    } else {
-        None
-    };
+    });
 
     // Collect mermaid elements info before mutable borrow
     let mermaid_elements: Vec<_> = app
@@ -1089,6 +1096,7 @@ fn mode_chip(app: &App) -> (&'static str, Color) {
     match app.current_keybinding_mode() {
         M::Interactive => (" INTERACTIVE ", theme.heading_2),
         M::InteractiveTable => (" TABLE ", theme.heading_2),
+        M::TextSelection => (" SELECT ", theme.selection_bg),
         M::LinkFollow | M::LinkSearch => (" LINKS ", theme.heading_3),
         M::DocSearch => (" SEARCH ", theme.heading_4),
         M::CellEdit => (" EDIT ", theme.heading_5),
@@ -1131,6 +1139,9 @@ fn position(app: &App) -> String {
             let current = app.interactive_state.current_index.map_or(0, |i| i + 1);
             format!("{current}/{total}")
         }
+        AppMode::TextSelection => app
+            .selection_summary()
+            .unwrap_or_else(|| "selecting".to_string()),
         AppMode::LinkFollow => {
             let total = app.links_in_view.len();
             let current = app.link_picker.selected.map_or(0, |i| i + 1);
@@ -1193,6 +1204,10 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         let context = match app.mode {
             AppMode::Interactive => app.interactive_state.get_status_hint(),
+            AppMode::TextSelection => app
+                .selection_summary()
+                .map(|summary| format!("{summary} · y copy · Esc clear"))
+                .unwrap_or_else(|| "Select text".to_string()),
             AppMode::LinkFollow => app
                 .link_picker
                 .selected
@@ -1241,6 +1256,11 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
             format!("← {}  ", app.file_history.len()),
             muted,
         ));
+    }
+    if app.mode != AppMode::TextSelection
+        && let Some(summary) = app.selection_summary()
+    {
+        right.push(Span::styled(format!("{summary}  "), muted));
     }
     right.push(Span::styled(format!("{} ", position(app)), bar));
 
@@ -1373,6 +1393,26 @@ fn footer_hints(app: &App) -> Vec<Hint> {
             Keys(M::InteractiveTable, &[InteractiveActivate], "edit"),
             Keys(M::InteractiveTable, &[CopyTableCell], "copy"),
             Keys(M::InteractiveTable, &[ExitMode], "done"),
+        ],
+        M::TextSelection => vec![
+            Keys(
+                M::TextSelection,
+                &[
+                    TextSelectionLeft,
+                    TextSelectionDown,
+                    TextSelectionUp,
+                    TextSelectionRight,
+                ],
+                "move",
+            ),
+            Keys(
+                M::TextSelection,
+                &[StartTextSelection, StartLineSelection],
+                "char/line",
+            ),
+            Keys(M::TextSelection, &[SwapTextSelectionEnds], "swap ends"),
+            Keys(M::TextSelection, &[CopyTextSelection], "copy"),
+            Keys(M::TextSelection, &[CancelTextSelection], "clear"),
         ],
         M::LinkFollow => vec![
             Keys(M::LinkFollow, &[NextLink, PreviousLink], "move"),
@@ -2691,7 +2731,9 @@ fn fill_block_background(lines: &mut [Line<'static>], bg: Color, width: usize) {
         if used < width {
             line.spans.push(Span::styled(
                 " ".repeat(width - used),
-                Style::default().bg(bg),
+                // Hidden, so the content view can tell this paint from the
+                // code's own trailing spaces and leave it out of a copy.
+                Style::default().bg(bg).add_modifier(Modifier::HIDDEN),
             ));
         }
     }

@@ -14,10 +14,91 @@
 
 use crate::tui::interactive::ElementId;
 use ratatui::buffer::CellWidth;
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
+
+/// Whether a text selection takes whole rows or the cells between its ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionMode {
+    Character,
+    Line,
+}
+
+/// A cell of the content pane: the row it is on and its column in that row.
+///
+/// Columns are cells, not bytes, so a wide grapheme is one column wide as
+/// the terminal draws it. An empty row has only column 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextPoint {
+    pub row: usize,
+    pub column: usize,
+}
+
+/// The view a selection was made in.
+///
+/// These fields change independently: the document can be revised, the pane
+/// can be resized, and the section can change with the same row count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionLayout {
+    pub revision: u64,
+    pub width: u16,
+    pub rows: usize,
+    /// Identity of the displayed content and layout.
+    pub content_key: u64,
+    /// The interactive marker drawn with the text, which moves it.
+    pub marker: Option<ElementId>,
+}
+
+/// A selection in the content pane's wrapped rows.
+///
+/// The ends are cells and may be given in either order. The layout fields
+/// are the view the selection was made in: once the document, section, width
+/// or row count changes, the selection no longer names the same text and is
+/// dropped rather than quietly copying something else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextSelection {
+    pub anchor: TextPoint,
+    pub cursor: TextPoint,
+    pub mode: SelectionMode,
+    /// Rows the selection is confined to, for an element's own text.
+    pub bounds_rows: Option<(usize, usize)>,
+    pub layout: SelectionLayout,
+}
+
+impl TextSelection {
+    pub fn new(
+        anchor: TextPoint,
+        cursor: TextPoint,
+        mode: SelectionMode,
+        layout: SelectionLayout,
+    ) -> Self {
+        Self {
+            anchor,
+            cursor,
+            mode,
+            bounds_rows: None,
+            layout,
+        }
+    }
+
+    /// The ends in reading order.
+    pub fn ordered(&self) -> (TextPoint, TextPoint) {
+        let key = |point: TextPoint| (point.row, point.column);
+        if key(self.anchor) <= key(self.cursor) {
+            (self.anchor, self.cursor)
+        } else {
+            (self.cursor, self.anchor)
+        }
+    }
+
+    /// How many rows the selection reaches, whatever its mode.
+    pub fn line_count(&self) -> usize {
+        let (start, end) = self.ordered();
+        end.row.saturating_sub(start.row) + 1
+    }
+}
 
 /// A section as the renderer emits it.
 #[derive(Debug, Default, Clone)]
@@ -141,6 +222,14 @@ pub struct ContentCache {
 /// A rendered section, wrapped to a width.
 #[derive(Debug, Default)]
 pub struct ContentView {
+    /// The width these rows were wrapped to.
+    pub width: u16,
+    /// Identity of the content and layout, for anything anchored to it.
+    ///
+    /// Unlike a document revision this changes with the section, and unlike
+    /// the renderer's cache key it does not change when only the selected
+    /// element's marker moves. A text selection is tied to it.
+    pub content_key: u64,
     /// One entry per screen row.
     pub rows: Vec<Line<'static>>,
     /// For each line the renderer emitted, the first row it is drawn on,
@@ -160,6 +249,9 @@ pub struct ContentView {
     /// The elements drawn inside a line, by the cells they ended up in once
     /// the line was wrapped: the row, its columns, and what a click does.
     spans: Vec<(usize, Range<usize>, ElementId, Press)>,
+    /// Where each rendered line's text ends, before the invisible padding a
+    /// code block paints its background with.
+    content_end: Vec<usize>,
 }
 
 impl ContentView {
@@ -184,10 +276,31 @@ impl ContentView {
             headings,
         } = rendered;
         let mut view = Self {
+            width,
             block_lines,
             headings,
             ..Self::default()
         };
+
+        // `fill_block_background` pads a code block with hidden spaces. They
+        // are paint, not text: remember where each line really ends so a
+        // selection never copies a pane-wide run of them.
+        view.content_end = lines
+            .iter()
+            .map(|line| {
+                let mut offset = 0;
+                for span in &line.spans {
+                    if span.style.add_modifier.contains(Modifier::HIDDEN)
+                        && !span.content.is_empty()
+                        && span.content.chars().all(char::is_whitespace)
+                    {
+                        return offset;
+                    }
+                    offset += span.content.len();
+                }
+                offset
+            })
+            .collect();
 
         // The regions inside a line are placed as the line is wrapped, which
         // is the only time its cells are known.
@@ -342,6 +455,226 @@ impl ContentView {
             .max(first + 1);
         Some((self.row_of_line(first), self.row_of_line(last)))
     }
+
+    /// The rendered lines of the element `id`.
+    pub fn region_lines(&self, id: ElementId) -> Option<Range<usize>> {
+        self.blocks
+            .iter()
+            .find(|region| region.id == id)
+            .map(|region| region.lines.clone())
+    }
+
+    /// The row and columns of an element drawn inside a line, such as a
+    /// link. A link that wraps has one entry per row; the first is the one
+    /// a selection starts on.
+    pub fn span_of(&self, id: ElementId) -> Option<(usize, Range<usize>)> {
+        self.spans
+            .iter()
+            .find(|(_, _, found, _)| *found == id)
+            .map(|(row, columns, ..)| (*row, columns.clone()))
+    }
+
+    /// The cell `column` of `row`, clamped to the row's actual text.
+    ///
+    /// A code block is painted to the pane's width with background spaces.
+    /// Those are not text, so a selection may not start or end in them.
+    pub fn point_at(&self, row: usize, column: usize) -> Option<TextPoint> {
+        let row = row.min(self.rows.len().checked_sub(1)?);
+        let width = self.row_content_width(row);
+        Some(TextPoint {
+            row,
+            column: if width == 0 { 0 } else { column.min(width - 1) },
+        })
+    }
+
+    /// The cells of `selection` on each row of `visible`, for drawing.
+    ///
+    /// Line selections cover the whole pane so a blank line still shows as
+    /// selected; character selections stop at the text.
+    pub fn selection_segments(
+        &self,
+        selection: &TextSelection,
+        visible: Range<usize>,
+        full_width: usize,
+    ) -> Vec<(usize, Range<usize>)> {
+        if self.rows.is_empty() {
+            return Vec::new();
+        }
+        let (start, end) = selection.ordered();
+        let last = self.rows.len() - 1;
+        let first_row = start.row.min(last);
+        let last_row = end.row.min(last);
+        let mut segments = Vec::new();
+        for row in visible {
+            if row < first_row || row > last_row {
+                continue;
+            }
+            let columns = match selection.mode {
+                SelectionMode::Line => 0..full_width,
+                SelectionMode::Character => {
+                    let width = self.row_content_width(row);
+                    let from = if row == first_row { start.column } else { 0 };
+                    let to = if row == last_row {
+                        end.column.saturating_add(1)
+                    } else {
+                        width
+                    };
+                    from.min(width)..to.min(width)
+                }
+            };
+            if !columns.is_empty() {
+                segments.push((row, columns));
+            }
+        }
+        segments
+    }
+
+    /// The text `selection` names.
+    ///
+    /// Wrapped rows of one rendered line are joined without a newline, so
+    /// copying a paragraph does not put a break where the pane wrapped it.
+    /// The pane's own padding and a code block's background fill are not
+    /// part of the text.
+    pub fn selection_text(&self, selection: &TextSelection) -> String {
+        if self.rows.is_empty() {
+            return String::new();
+        }
+        let (start, end) = selection.ordered();
+        let last = self.rows.len() - 1;
+        let mut out = String::new();
+        let mut previous_line = None;
+        for row in start.row.min(last)..=end.row.min(last) {
+            let Some(&(line, _)) = self.row_origin.get(row) else {
+                break;
+            };
+            let Some(text) = self.line_text.get(line) else {
+                break;
+            };
+            let (from, to) = match selection.mode {
+                SelectionMode::Line => {
+                    let Some(range) = self.row_byte_range(row) else {
+                        break;
+                    };
+                    (range.start, range.end)
+                }
+                SelectionMode::Character => {
+                    let width = self.row_content_width(row);
+                    let from = if row == start.row { start.column } else { 0 };
+                    let to = if row == end.row {
+                        end.column.saturating_add(1)
+                    } else {
+                        width
+                    };
+                    (
+                        self.offset_at_column(row, from.min(width), false),
+                        self.offset_at_column(row, to.min(width), true),
+                    )
+                }
+            };
+            if let Some(previous) = previous_line
+                && previous != line
+            {
+                out.push('\n');
+            }
+            if let Some(slice) = text.get(from..to.max(from)) {
+                out.push_str(slice);
+            }
+            previous_line = Some(line);
+        }
+        out
+    }
+
+    /// The byte range of `row` in its rendered line's plain text.
+    fn row_byte_range(&self, row: usize) -> Option<Range<usize>> {
+        let &(line, start) = self.row_origin.get(row)?;
+        let text_end = self
+            .content_end
+            .get(line)
+            .copied()
+            .unwrap_or_else(|| self.line_text.get(line).map_or(start, String::len));
+        let end = match self.row_origin.get(row + 1) {
+            Some(&(next_line, next)) if next_line == line => next.min(text_end),
+            _ => text_end,
+        };
+        Some(start.min(end)..end)
+    }
+
+    /// How many columns of `row` are text, before any background fill.
+    fn row_content_width(&self, row: usize) -> usize {
+        let Some(&(line, start)) = self.row_origin.get(row) else {
+            return 0;
+        };
+        let end = self.row_byte_range(row).map_or(start, |range| range.end);
+        self.offset_to_column(line, end)
+            .saturating_sub(self.offset_to_column(line, start))
+    }
+
+    /// The column `offset` of `line` is drawn at, tabs at their stops.
+    fn offset_to_column(&self, line: usize, offset: usize) -> usize {
+        let Some(text) = self.line_text.get(line) else {
+            return 0;
+        };
+        let mut column = 0;
+        for (at, grapheme) in text.grapheme_indices(true) {
+            if at >= offset {
+                break;
+            }
+            column += if grapheme == "\t" {
+                TAB_WIDTH - column % TAB_WIDTH
+            } else {
+                grapheme_width(grapheme)
+            };
+        }
+        column
+    }
+
+    /// The byte of `row` at cell `column`.
+    ///
+    /// A column in the middle of a wide grapheme rounds down for the start
+    /// of a selection and up for its end, so the whole grapheme is copied.
+    fn offset_at_column(&self, row: usize, column: usize, round_up: bool) -> usize {
+        let Some(&(line, start)) = self.row_origin.get(row) else {
+            return 0;
+        };
+        let end = self.row_byte_range(row).map_or(start, |range| range.end);
+        let Some(text) = self.line_text.get(line) else {
+            return start;
+        };
+        let base = self.offset_to_column(line, start);
+        let target = base.saturating_add(column);
+        let mut column = base;
+        for (at, grapheme) in text.grapheme_indices(true) {
+            if at < start {
+                continue;
+            }
+            if at >= end {
+                break;
+            }
+            let width = if grapheme == "\t" {
+                TAB_WIDTH - column % TAB_WIDTH
+            } else {
+                grapheme_width(grapheme)
+            };
+            let next = column + width;
+            if target == next {
+                return at + grapheme.len();
+            }
+            if target < next {
+                return if round_up { at + grapheme.len() } else { at };
+            }
+            column += width;
+        }
+        end
+    }
+}
+
+/// The cells a grapheme takes, as the wrapping and the terminal count it.
+fn grapheme_width(grapheme: &str) -> usize {
+    if grapheme.contains(char::is_control) {
+        0
+    } else {
+        usize::from(grapheme.cell_width())
+    }
 }
 
 /// Columns between tab stops.
@@ -412,11 +745,7 @@ fn wrap_line(line: Line<'static>, width: u16, marks: &[Range<usize>]) -> Wrapped
             // as none. Measured otherwise, rows of half-width katakana
             // were wrapped at twice the pane's width and lost their right
             // half.
-            let width = if grapheme.contains(char::is_control) {
-                0
-            } else {
-                usize::from(grapheme.cell_width())
-            };
+            let width = grapheme_width(grapheme);
             cells.push(Cell {
                 text: grapheme,
                 width,
@@ -605,5 +934,92 @@ mod tests {
         assert_eq!(view.element_rows(1, 2, (2, 3)), Some((3, 4)));
         // An end counted past the block is held to it.
         assert_eq!(view.element_rows(0, 0, (0, 9)), Some((0, 3)));
+    }
+
+    fn selection(
+        anchor: (usize, usize),
+        cursor: (usize, usize),
+        mode: SelectionMode,
+    ) -> TextSelection {
+        TextSelection::new(
+            TextPoint {
+                row: anchor.0,
+                column: anchor.1,
+            },
+            TextPoint {
+                row: cursor.0,
+                column: cursor.1,
+            },
+            mode,
+            SelectionLayout {
+                revision: 0,
+                width: 40,
+                rows: 100,
+                content_key: 0,
+                marker: None,
+            },
+        )
+    }
+
+    #[test]
+    fn a_selection_joins_the_rows_a_line_wrapped_onto() {
+        let view = ContentView::new(vec![Line::from("alpha beta gamma"), Line::from("next")], 11);
+        assert_eq!(
+            view.rows.iter().map(text).collect::<Vec<_>>(),
+            ["alpha beta ", "gamma", "next"]
+        );
+        let all = selection((0, 0), (1, 4), SelectionMode::Character);
+        assert_eq!(view.selection_text(&all), "alpha beta gamma");
+        let middle = selection((0, 6), (1, 3), SelectionMode::Character);
+        assert_eq!(view.selection_text(&middle), "beta gamm");
+        let lines = selection((0, 0), (2, 3), SelectionMode::Line);
+        assert_eq!(view.selection_text(&lines), "alpha beta gamma\nnext");
+    }
+
+    #[test]
+    fn a_selection_keeps_blank_lines_and_leaves_out_painted_padding() {
+        let padding = Span::styled(
+            "          ",
+            Style::default().add_modifier(Modifier::HIDDEN),
+        );
+        let view = ContentView::new(
+            vec![
+                Line::from(vec![Span::raw("one"), padding]),
+                Line::from(""),
+                Line::from("three"),
+            ],
+            20,
+        );
+        let all = selection((0, 0), (2, 4), SelectionMode::Line);
+        assert_eq!(view.selection_text(&all), "one\n\nthree");
+        // The padding is not a cell a mouse or a key can select.
+        assert_eq!(view.point_at(0, 19), Some(TextPoint { row: 0, column: 2 }));
+        assert_eq!(
+            view.selection_segments(&all, 0..3, 20),
+            vec![(0, 0..20), (1, 0..20), (2, 0..20)]
+        );
+    }
+
+    #[test]
+    fn a_selection_counts_wide_graphemes_by_the_cells_they_are_drawn_in() {
+        let view = ContentView::new(vec![Line::from("a日本b"), Line::from("c")], 20);
+        let japanese = selection((0, 1), (0, 3), SelectionMode::Character);
+        assert_eq!(view.selection_text(&japanese), "日本");
+        let all = selection((0, 1), (1, 0), SelectionMode::Character);
+        assert_eq!(view.selection_text(&all), "日本b\nc");
+        // Starting or ending inside a wide grapheme still takes the whole of
+        // it, not half a character.
+        let half = selection((0, 2), (0, 2), SelectionMode::Character);
+        assert_eq!(view.selection_text(&half), "日");
+    }
+
+    #[test]
+    fn a_selection_reads_the_text_a_tab_stands_for() {
+        let view = ContentView::new(vec![Line::from("a\tb")], 20);
+        assert_eq!(text(&view.rows[0]), "a   b");
+        let all = selection((0, 0), (0, 4), SelectionMode::Character);
+        assert_eq!(view.selection_text(&all), "a\tb");
+        let after = selection((0, 4), (0, 4), SelectionMode::Character);
+        assert_eq!(view.selection_text(&after), "b");
     }
 }

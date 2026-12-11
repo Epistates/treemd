@@ -16,7 +16,7 @@ shell the same view: list, extract and query any part of a document with a
 - **Outline navigation**: fold, filter and jump between headings; the content follows.
 - **Rich rendering**: syntax highlighting for 50+ languages, tables, task lists, callouts, images and Mermaid diagrams in terminals that support them.
 - **Interactive mode**: toggle checkboxes, edit table cells, follow links and copy any element, writing changes back to the file.
-- **The mouse throughout**: click anything the keys act on, and drag the scrollbars and the border between the panes.
+- **The mouse throughout**: click anything the keys act on, drag to select text, and drag the scrollbars and the border between the panes.
 - **Seventeen themes**, light ones included, each held to WCAG contrast, plus a no-color mode.
 - **A CLI for scripts and agents**: heading lists with line ranges, section extraction, JSON output and a query language.
 - **Remote documents**: `treemd github:owner/repo` or any markdown URL.
@@ -104,6 +104,12 @@ elements one at a time: checkboxes, tables, links, code blocks, images and
 `e` opens your editor at its line. Table cells are edited in place, and every
 change is written back to the file. `Ctrl+z` undoes the last edit.
 
+Drag across the content to select text: the selection is clipped to the
+content pane, so the outline and borders never end up in the clipboard. Drag
+past the top or bottom to scroll while selecting. Releasing copies the text
+and keeps it highlighted; `Esc` clears it. `v` and `V` do the same from the
+keyboard, character by character or whole line at a time.
+
 ### Keys
 
 Every key can be remapped, see [Keybindings](#keybindings).
@@ -121,6 +127,27 @@ Every key can be remapped, see [Keybindings](#keybindings).
 | `Tab` / `Shift+Tab` | Switch pane |
 | `5j`, `3k` | Repeat a move: digits start a count |
 | `m` / `'` | Set the bookmark / jump to it |
+
+</details>
+
+<details>
+<summary><strong>Text selection</strong></summary>
+
+| Key | Action |
+|-----|--------|
+| `v` / `V` | Select by character / by whole line |
+| `h` `j` `k` `l`, arrows | Move the cursor end |
+| `0` / `$`, `Home` / `End` | Start / end of the row |
+| `g` / `G` | First / last row (within an element when started there) |
+| `Ctrl+d` / `Ctrl+u` | Page down / up |
+| `o` | Swap the anchor and cursor ends |
+| `v` / `V` | Switch between character and line selection |
+| `y` / `Enter` | Copy, leave selection mode and keep the highlight |
+| `Esc` | Clear the selection |
+
+In interactive mode the selection starts on the current element, and a code
+block's fences are left out. `y` in Normal or Interactive mode copies an
+existing selection before falling back to the section or element.
 
 </details>
 
@@ -232,7 +259,9 @@ Controls act on the first click. A task's box ticks it. The arrow beside a
 heading, or a `<details>` summary, folds it. A key in the footer does what the
 key does, and an answer in a dialog gives it. A click beside a popup closes it.
 
-The wheel scrolls the pane under the pointer. Drag a scrollbar to scroll, and
+The wheel scrolls the pane under the pointer. Drag across text to select and
+copy it on release; the selection is clamped to the content pane and scrolls
+when the pointer goes past its top or bottom. Drag a scrollbar to scroll, and
 the border between the panes to resize them (`:sw` saves the width). Hold the
 pointer over a link and the status bar shows where it goes.
 
@@ -521,7 +550,7 @@ Bind any key to any action, per mode. Sequences like `g g` work.
 "Ctrl+n" = "NextMatch"
 ```
 
-The modes are `Normal`, `Help`, `ThemePicker`, `Interactive`,
+The modes are `Normal`, `Help`, `ThemePicker`, `Interactive`, `TextSelection`,
 `InteractiveTable`, `LinkFollow`, `LinkSearch`, `Search`, `DocSearch`,
 `CommandPalette`, `ConfirmDialog`, `CellEdit`, `FilePicker`, `FileSearch` and
 `ImageViewer`. The defaults in

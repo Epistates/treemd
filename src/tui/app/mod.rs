@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::keybindings::{Action, KeybindingMode, Keybindings};
 use crate::parser::{Document, HeadingNode, Link, extract_links};
+use crate::tui::content_view::TextSelection;
 use crate::tui::image_cache::{
     AsyncProtocol, DecodedStill, FileStamp, ImageWorker, StreamingGif, file_stamp,
 };
@@ -31,6 +32,9 @@ mod outline;
 mod outline_popup;
 mod palette;
 mod search;
+mod selection;
+
+pub(crate) use selection::{SelectionMotion, SelectionOrigin};
 
 pub use editing::PendingEdit;
 pub use file_picker::FilePickerState;
@@ -90,10 +94,12 @@ pub enum Focus {
     Content,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppMode {
     Normal,
     Interactive,
+    /// A mouse or keyboard selection of the content's text.
+    TextSelection,
     LinkFollow,
     CellEdit,
     ConfirmFileCreate,
@@ -212,6 +218,14 @@ pub struct App {
     drag: Option<(Target, Rect)>,
     /// The click that selected the element now selected, if a click did.
     selecting: Option<mouse::Selecting>,
+    /// A mouse button held over the text, and whether it has become a
+    /// selection drag.
+    pub(crate) text_press: Option<mouse::TextPress>,
+    pub(crate) text_dragging: bool,
+    /// The text selection, which stays after it is copied.
+    pub(crate) text_selection: Option<TextSelection>,
+    /// Where to go back to when the selection is done.
+    selection_origin: Option<SelectionOrigin>,
     /// The element the pointer is over.
     hover: Option<crate::tui::interactive::ElementId>,
     pub help_scroll: u16,
@@ -538,6 +552,10 @@ impl App {
             targets: Targets::default(),
             drag: None,
             selecting: None,
+            text_press: None,
+            text_dragging: false,
+            text_selection: None,
+            selection_origin: None,
             hover: None,
             help_scroll: 0,
             help_max_scroll: u16::MAX,

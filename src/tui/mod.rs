@@ -255,6 +255,11 @@ pub fn run(terminal: &mut DefaultTerminal, app: App) -> Result<()> {
         if let Some(remaining) = app.section_highlight_expires_in() {
             poll_timeout = poll_timeout.min(remaining.max(Duration::from_millis(1)));
         }
+        // Holding the pointer past the content's edge keeps scrolling even
+        // when the terminal sends no further motion events.
+        if app.text_dragging {
+            poll_timeout = poll_timeout.min(Duration::from_millis(30));
+        }
         let event_ready = tty::poll_event(poll_timeout)?;
 
         // Check the file watcher every iteration, regardless of whether there
@@ -326,6 +331,9 @@ pub fn run(terminal: &mut DefaultTerminal, app: App) -> Result<()> {
         }
 
         if !event_ready {
+            if app.auto_scroll_text_selection() {
+                needs_redraw = true;
+            }
             // A message or a highlight that has run out goes with the next
             // frame. Checked after the image work below, it never went
             // while an image was decoding, and the loop, woken for it,

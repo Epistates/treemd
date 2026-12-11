@@ -73,6 +73,10 @@ pub enum Action {
     EnterDocSearch,
     /// Toggle between outline and document search modes
     ToggleSearchMode,
+    /// Start selecting text by character
+    StartTextSelection,
+    /// Start selecting text by whole wrapped line
+    StartLineSelection,
     /// Exit current mode (generic escape)
     ExitMode,
 
@@ -107,6 +111,34 @@ pub enum Action {
     CopyTableRow,
     /// Copy the entire table as markdown
     CopyTableMarkdown,
+
+    // === Text Selection ===
+    /// Move the selection cursor left
+    TextSelectionLeft,
+    /// Move the selection cursor right
+    TextSelectionRight,
+    /// Move the selection cursor up
+    TextSelectionUp,
+    /// Move the selection cursor down
+    TextSelectionDown,
+    /// Move the selection cursor to the start of its row
+    TextSelectionLineStart,
+    /// Move the selection cursor to the end of its row
+    TextSelectionLineEnd,
+    /// Move the selection cursor to the first row
+    TextSelectionFirst,
+    /// Move the selection cursor to the last row
+    TextSelectionLast,
+    /// Move the selection cursor up a page
+    TextSelectionPageUp,
+    /// Move the selection cursor down a page
+    TextSelectionPageDown,
+    /// Swap the anchor and cursor ends
+    SwapTextSelectionEnds,
+    /// Copy the selected text and leave selection mode
+    CopyTextSelection,
+    /// Leave selection mode and clear the selection
+    CancelTextSelection,
 
     // === View ===
     /// Toggle raw markdown source view
@@ -268,6 +300,8 @@ impl Action {
             Action::EnterSearchMode => "Search/filter headings",
             Action::EnterDocSearch => "Search document content",
             Action::ToggleSearchMode => "Toggle outline/content search",
+            Action::StartTextSelection => "Select text by character",
+            Action::StartLineSelection => "Select text by line",
             Action::ExitMode => "Exit current mode",
 
             // Link navigation
@@ -287,6 +321,21 @@ impl Action {
             Action::CopyTableCell => "Copy cell",
             Action::CopyTableRow => "Copy row (tab-separated)",
             Action::CopyTableMarkdown => "Copy table as markdown",
+
+            // Text selection
+            Action::TextSelectionLeft => "Selection cursor left",
+            Action::TextSelectionRight => "Selection cursor right",
+            Action::TextSelectionUp => "Selection cursor up",
+            Action::TextSelectionDown => "Selection cursor down",
+            Action::TextSelectionLineStart => "Selection cursor to line start",
+            Action::TextSelectionLineEnd => "Selection cursor to line end",
+            Action::TextSelectionFirst => "Selection cursor to first row",
+            Action::TextSelectionLast => "Selection cursor to last row",
+            Action::TextSelectionPageUp => "Selection cursor up a page",
+            Action::TextSelectionPageDown => "Selection cursor down a page",
+            Action::SwapTextSelectionEnds => "Swap selection ends",
+            Action::CopyTextSelection => "Copy selected text",
+            Action::CancelTextSelection => "Clear text selection",
 
             // View
             Action::ToggleRawSource => "Toggle raw source view",
@@ -405,6 +454,8 @@ impl Action {
             | Action::EnterSearchMode
             | Action::EnterDocSearch
             | Action::ToggleSearchMode
+            | Action::StartTextSelection
+            | Action::StartLineSelection
             | Action::ExitMode => "Modes",
 
             Action::NextLink | Action::PreviousLink | Action::FollowLink | Action::LinkSearch => {
@@ -421,6 +472,20 @@ impl Action {
             | Action::CopyTableCell
             | Action::CopyTableRow
             | Action::CopyTableMarkdown => "Interactive",
+
+            Action::TextSelectionLeft
+            | Action::TextSelectionRight
+            | Action::TextSelectionUp
+            | Action::TextSelectionDown
+            | Action::TextSelectionLineStart
+            | Action::TextSelectionLineEnd
+            | Action::TextSelectionFirst
+            | Action::TextSelectionLast
+            | Action::TextSelectionPageUp
+            | Action::TextSelectionPageDown
+            | Action::SwapTextSelectionEnds
+            | Action::CopyTextSelection
+            | Action::CancelTextSelection => "Text Selection",
 
             Action::ToggleRawSource
             | Action::ToggleMouseCapture

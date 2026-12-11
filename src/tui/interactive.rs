@@ -127,14 +127,39 @@ impl Pictures {
     /// A number that changes when what is drawn does, for a cache key.
     pub fn key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
-        let mut images: Vec<&String> = self.images.iter().collect();
-        images.sort_unstable();
-        let mut rows: Vec<(&u64, &usize)> = self.diagram_rows.iter().collect();
-        rows.sort_unstable();
-        let mut failed: Vec<&u64> = self.failed_diagrams.iter().collect();
-        failed.sort_unstable();
+
+        fn one(parts: impl Hash) -> u64 {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            parts.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        // HashSet/HashMap iteration order is not stable enough for a cache
+        // key. Combine per-entry hashes commutatively instead of sorting
+        // vectors of references on every frame.
+        let mut images = 0u64;
+        for image in &self.images {
+            images = images.wrapping_add(one(image));
+        }
+        let mut rows = 0u64;
+        for (hash, row_count) in &self.diagram_rows {
+            rows = rows.wrapping_add(one((hash, row_count)));
+        }
+        let mut failed = 0u64;
+        for hash in &self.failed_diagrams {
+            failed = failed.wrapping_add(one(hash));
+        }
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (images, self.diagrams, rows, failed).hash(&mut hasher);
+        (
+            self.images.len(),
+            images,
+            self.diagrams,
+            self.diagram_rows.len(),
+            rows,
+            self.failed_diagrams.len(),
+            failed,
+        )
+            .hash(&mut hasher);
         hasher.finish()
     }
 }
@@ -304,7 +329,7 @@ pub enum ElementType {
 }
 
 /// Per-element state
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ElementState {
     Details {
         expanded: bool,
@@ -319,7 +344,7 @@ pub enum ElementState {
 }
 
 /// Fine-grained navigation mode for complex elements
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DetailMode {
     Table { element_idx: usize },
     List { element_idx: usize },
@@ -335,6 +360,23 @@ impl InteractiveState {
             total_lines: 0,
             block_lines: Vec::new(),
         }
+    }
+
+    /// Hash of the per-element state the renderer reads, independent of
+    /// `HashMap` iteration order. Formatting the map with `Debug` allocated
+    /// and could produce a different key for the same state.
+    pub fn render_state_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+
+        let mut states = 0u64;
+        for (id, state) in &self.element_states {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (id, state).hash(&mut hasher);
+            states = states.wrapping_add(hasher.finish());
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (self.element_states.len(), states, &self.detail_mode).hash(&mut hasher);
+        hasher.finish()
     }
 
     /// Build element index from parsed blocks
@@ -1564,5 +1606,46 @@ fn main() {}
             state.is_details_expanded(table_id),
             "toggle_details should flip the freshly-inserted Details state"
         );
+    }
+
+    /// The render caches compare keys across frames, so hash collection
+    /// iteration order must not change them.
+    #[test]
+    fn render_keys_are_independent_of_hash_iteration_order() {
+        let mut first = Pictures::default();
+        first.images.insert("a.png".to_string());
+        first.images.insert("b.png".to_string());
+        first.diagram_rows.insert(1, 10);
+        first.diagram_rows.insert(2, 20);
+        first.failed_diagrams.insert(3);
+
+        let mut second = Pictures::default();
+        second.images.insert("b.png".to_string());
+        second.images.insert("a.png".to_string());
+        second.diagram_rows.insert(2, 20);
+        second.diagram_rows.insert(1, 10);
+        second.failed_diagrams.insert(3);
+
+        assert_eq!(first.key(), second.key());
+
+        let table = ElementState::Table {
+            selected_row: 1,
+            selected_col: 2,
+        };
+        let details = ElementState::Details { expanded: true };
+        let first_id = ElementId::new(0, None);
+        let second_id = ElementId::new(1, Some(2));
+
+        let mut first = InteractiveState::new();
+        first.element_states.insert(first_id, table.clone());
+        first.element_states.insert(second_id, details.clone());
+        first.detail_mode = Some(DetailMode::Table { element_idx: 0 });
+
+        let mut second = InteractiveState::new();
+        second.element_states.insert(second_id, details);
+        second.element_states.insert(first_id, table);
+        second.detail_mode = Some(DetailMode::Table { element_idx: 0 });
+
+        assert_eq!(first.render_state_key(), second.render_state_key());
     }
 }

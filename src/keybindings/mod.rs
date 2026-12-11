@@ -48,6 +48,8 @@ pub enum KeybindingMode {
     Interactive,
     /// Table cell navigation within interactive mode
     InteractiveTable,
+    /// Selecting text in the content pane
+    TextSelection,
     /// Link following mode
     LinkFollow,
     /// Link search/filter within link follow mode
@@ -79,6 +81,7 @@ impl KeybindingMode {
             KeybindingMode::ThemePicker => "Theme Picker",
             KeybindingMode::Interactive => "Interactive",
             KeybindingMode::InteractiveTable => "Table Navigation",
+            KeybindingMode::TextSelection => "Text Selection",
             KeybindingMode::LinkFollow => "Link Follow",
             KeybindingMode::LinkSearch => "Link Search",
             KeybindingMode::Search => "Search",

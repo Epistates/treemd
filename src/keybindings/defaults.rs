@@ -21,6 +21,9 @@ pub fn default_keybindings() -> Keybindings {
     // Interactive mode
     add_interactive_mode(&mut kb);
 
+    // Text selection
+    add_text_selection_mode(&mut kb);
+
     // Interactive table mode
     add_interactive_table_mode(&mut kb);
 
@@ -116,6 +119,8 @@ fn add_normal_mode(kb: &mut Keybindings) {
     bind(kb, Normal, "s", EnterSearchMode);
     bind(kb, Normal, "/", EnterDocSearch);
     bind(kb, Normal, ":", OpenCommandPalette);
+    bind(kb, Normal, "v", StartTextSelection);
+    bind(kb, Normal, "V", StartLineSelection);
 
     // View
     bind(kb, Normal, "r", ToggleRawSource);
@@ -252,6 +257,8 @@ fn add_interactive_mode(kb: &mut Keybindings) {
 
     // Document search from interactive mode
     bind(kb, Interactive, "/", EnterDocSearch);
+    bind(kb, Interactive, "v", StartTextSelection);
+    bind(kb, Interactive, "V", StartLineSelection);
 
     // Search match navigation
     bind(kb, Interactive, "n", NextMatch);
@@ -296,12 +303,52 @@ fn add_interactive_table_mode(kb: &mut Keybindings) {
     // Activate (follow link or edit cell)
     bind(kb, InteractiveTable, "Enter", InteractiveActivate);
 
+    // Select the table's text without leaving the keyboard
+    bind(kb, InteractiveTable, "v", StartTextSelection);
+    bind(kb, InteractiveTable, "V", StartLineSelection);
+
     // Undo last edit
     bind(kb, InteractiveTable, "Ctrl+z", UndoEdit);
 
     // Quit
     bind(kb, InteractiveTable, "q", Quit);
     bind(kb, InteractiveTable, "Ctrl+c", Quit);
+}
+
+fn add_text_selection_mode(kb: &mut Keybindings) {
+    use Action::*;
+    use KeybindingMode::TextSelection;
+
+    // Motions
+    bind(kb, TextSelection, "h", TextSelectionLeft);
+    bind(kb, TextSelection, "Left", TextSelectionLeft);
+    bind(kb, TextSelection, "l", TextSelectionRight);
+    bind(kb, TextSelection, "Right", TextSelectionRight);
+    bind(kb, TextSelection, "j", TextSelectionDown);
+    bind(kb, TextSelection, "Down", TextSelectionDown);
+    bind(kb, TextSelection, "k", TextSelectionUp);
+    bind(kb, TextSelection, "Up", TextSelectionUp);
+    bind(kb, TextSelection, "0", TextSelectionLineStart);
+    bind(kb, TextSelection, "Home", TextSelectionLineStart);
+    bind(kb, TextSelection, "$", TextSelectionLineEnd);
+    bind(kb, TextSelection, "End", TextSelectionLineEnd);
+    bind(kb, TextSelection, "g", TextSelectionFirst);
+    bind(kb, TextSelection, "G", TextSelectionLast);
+    bind(kb, TextSelection, "Ctrl+d", TextSelectionPageDown);
+    bind(kb, TextSelection, "PageDown", TextSelectionPageDown);
+    bind(kb, TextSelection, "Ctrl+u", TextSelectionPageUp);
+    bind(kb, TextSelection, "PageUp", TextSelectionPageUp);
+
+    // Switch between character and line selection, and work on the ends.
+    bind(kb, TextSelection, "v", StartTextSelection);
+    bind(kb, TextSelection, "V", StartLineSelection);
+    bind(kb, TextSelection, "o", SwapTextSelectionEnds);
+
+    // Copy and leave, or clear the selection.
+    bind(kb, TextSelection, "y", CopyTextSelection);
+    bind(kb, TextSelection, "Enter", CopyTextSelection);
+    bind(kb, TextSelection, "Escape", CancelTextSelection);
+    bind(kb, TextSelection, "Ctrl+c", CancelTextSelection);
 }
 
 fn add_link_follow_mode(kb: &mut Keybindings) {
