@@ -35,7 +35,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
 
@@ -131,7 +131,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
@@ -140,7 +140,7 @@ jobs:
       # dates from February 2023.
       - name: Install cross
         if: matrix.builder == 'cross'
-        run: cargo install cross --git https://github.com/cross-rs/cross --rev 8633ec65ab914015c2444c732568b414bd3c47cf --locked
+        run: cargo install cross --git https://github.com/cross-rs/cross --rev 02c30c0ece2e760318cfba6c0508c694c524d9a6 --locked
 
       # Zig provides the glibc 2.28 headers and stubs to link against.
       - name: Install cargo-zigbuild
@@ -148,9 +148,9 @@ jobs:
         run: |
           # In a venv: the runner's system Python is externally managed.
           python3 -m venv "$RUNNER_TEMP/zig"
-          "$RUNNER_TEMP/zig/bin/pip" install ziglang==0.15.2
+          "$RUNNER_TEMP/zig/bin/pip" install ziglang==0.17.1
           echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
-          cargo install cargo-zigbuild --version 0.23.4 --locked
+          cargo install cargo-zigbuild --version 0.24.1 --locked
 
       - name: Build
         env:
@@ -203,7 +203,10 @@ jobs:
         run: |
           bin="target/$TARGET/release/treemd"
 
-          if security find-identity -v -p codesigning | grep -q "Developer ID Application"; then
+          # -q would let grep exit before security finishes writing, and
+          # pipefail would report the pipe's SIGPIPE as a failed check.
+          if grep -q "Developer ID Application" \
+            < <(security find-identity -v -p codesigning); then
             echo "Signing with Developer ID"
             codesign --force --timestamp --options runtime \
               --sign "$APPLE_DEVELOPER_ID" "$bin"
@@ -256,7 +259,7 @@ jobs:
               ;;
             alpine)
               # Read-only mount: the container only runs the binary.
-              docker run --rm -v "$PWD:/src:ro" -w /src alpine:3.22 \
+              docker run --rm -v "$PWD:/src:ro" -w /src alpine:3.25 \
                 sh scripts/smoke-test.sh "$bin"
               ;;
             glibc)
@@ -328,7 +331,8 @@ jobs:
           # Every target or nothing: a release missing one, from an
           # expired or failed artifact, must not go out green.
           expected="aarch64-apple-darwin aarch64-unknown-linux-gnu aarch64-unknown-linux-musl x86_64-apple-darwin x86_64-pc-windows-msvc x86_64-unknown-linux-gnu x86_64-unknown-linux-musl"
-          found=$(ls builds | sort | tr '\n' ' ' | sed 's/ $//')
+          found=$(find builds -mindepth 1 -maxdepth 1 -printf '%f\n' \
+            | sort | tr '\n' ' ' | sed 's/ $//')
           if [ "$found" != "$expected" ]; then
             echo "::error::expected binaries for: $expected"
             echo "::error::found: $found"

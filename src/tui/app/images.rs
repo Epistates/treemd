@@ -1261,6 +1261,7 @@ mod image_modal_tests {
     /// generation, the old theme's finished diagram removed the new theme's
     /// pending marker and was cached in its place.
     #[test]
+    #[cfg(all(feature = "mermaid", unix))]
     fn a_stale_mermaid_result_does_not_satisfy_the_current_request() {
         let mut app = App::new(
             crate::parser::parse_markdown("# t\n"),
