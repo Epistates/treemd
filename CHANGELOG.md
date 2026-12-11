@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Text can be selected and copied.** Drag across the content: the selection is clipped to the pane, scrolls while the pointer is held past its top or bottom, and is copied when the button is released. `v` and `V` do the same from the keyboard, character by character or whole line at a time, with `h`/`j`/`k`/`l` or the arrows, `0`/`$`, `g`/`G`, `Ctrl+d`/`Ctrl+u`, `o` to swap the ends, `y` or `Enter` to copy, and `Esc` to clear. In interactive mode the selection starts on the current element, and a code block's fences are left out. It stays highlighted after copying, to adjust and copy again; `y` in Normal or Interactive mode copies it before the section or element. Wrapped rows are joined without a newline, and a code block's background padding is never copied
+- **A bare `treemd` starts on the document you mean.** With one markdown file in the directory it opens it directly, as its real path, so links, images, reloads and saves work as they do for `treemd notes.md`. With several, the picker opens with README selected, in any case and with any markdown extension, rather than whichever name sorts first
+- **`0` goes to the first item**, in Normal and Interactive modes, as in vim. After a count it is another digit, so `10j` still works
+
+### Fixed
+
+- **A checkbox save writes only the checkbox.** With table edits buffered, ticking a task saved them too, without being asked, and cleared their undo. The file now gets only the checkbox; the table edits stay pending, and the in-memory document keeps both. Ticking a section's last open task no longer restores the old section's scroll or element index into whatever section took its row
+- **The todo filter sees the tasks the parser sees.** A headingless task list had no overview row; a `#` inside a fence ended the preamble early; and task-looking lines in code or a `<details>` block counted. When no open task remains, the filter turns itself off. Finding tasks and their ancestors is linear, rather than rescanning every ancestor's section
+- **The file picker's selection is a row of the filtered list.** With a query retained, the current file's index in the full list was used as the filtered row, so Enter opened a different file
+- **A half-entered key sequence does not survive a mode change.** A custom `x g` binding begun in one mode and finished in another acted in the new mode; the mouse can change modes between keys too
+- **A finished mermaid diagram from an old theme cannot satisfy the new theme's request.** A theme change keeps the source and width; the old result removed the new pending marker and was cached in its place, so the diagram kept the old colors
+
+### Documentation
+
+- **The README covers text selection and bare `treemd`**, and lists `TextSelection` among the keybinding modes
+
+### Internal
+
+- **The render caches no longer depend on hash iteration order.** `Pictures::key` sorted references to hash; it now combines per-entry hashes commutatively. `InteractiveState::render_state_key` replaces formatting a `HashMap` with `Debug`, which allocated and could change with iteration order. Content identity is separate from the selected element's marker, so entering interactive mode does not invalidate a selection
+- **Heading identities are cached with the document**, rebuilt only when it is replaced, and the todo filter propagates ancestors over disjoint body ranges
+
 ## [0.12.0] - 2026-11-29
 
 The mouse now reaches everything the keys do, the query language gains what its guide listed as not yet there, and an audit of the whole program fixed what it found. The fixes that change what is written to a file are first under Fixed. Some change behavior, queries among them, and are under Changed.
