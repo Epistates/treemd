@@ -208,38 +208,53 @@ pub fn cell_source_for(new_value: &str) -> String {
     format!(" {new_value} ")
 }
 
-/// The state character of every top-level task in `markdown`, the space or
-/// `x` between its brackets, by its byte offset, with whether it is checked,
-/// in document order.
+/// Every task in `markdown`, by byte offset, with whether it is checked and
+/// whether it is a top-level task.
 ///
-/// Top-level means an item of a list that is itself at the top level, which
-/// are the tasks the interactive index offers: not a nested item's, not one
-/// in a quote or a `<details>` block. They are found by the parser, not by
-/// reading lines, so a task is whatever the parser took for one.
-pub fn top_level_tasks(markdown: &str) -> Vec<(usize, bool)> {
+/// Found by the parser rather than by reading lines, so a fence or an HTML
+/// block that merely looks like a task list contributes none. Top-level means
+/// an item of a list that is itself at the top level: not a nested item's,
+/// not one in a quote or a `<details>` block.
+fn task_states(markdown: &str) -> Vec<(usize, bool, bool)> {
     use pulldown_cmark::{Event, Parser, Tag};
 
-    let markdown = without_details(markdown);
-    // The open containers: `true` for a list, `false` for anything else.
     let mut open: Vec<bool> = Vec::new();
     let mut tasks = Vec::new();
-    for (event, range) in Parser::new_ext(&markdown, parser_options()).into_offset_iter() {
+    for (event, range) in Parser::new_ext(markdown, parser_options()).into_offset_iter() {
         match event {
             Event::Start(tag) => open.push(matches!(tag, Tag::List(_))),
             Event::End(_) => {
                 open.pop();
             }
-            // In an item of the outermost list, which nothing else contains.
-            Event::TaskListMarker(checked)
-                if open.first() == Some(&true)
-                    && open.iter().filter(|list| **list).count() == 1 =>
-            {
-                tasks.push((range.start + 1, checked));
+            Event::TaskListMarker(checked) => {
+                let top_level =
+                    open.first() == Some(&true) && open.iter().filter(|list| **list).count() == 1;
+                tasks.push((range.start + 1, checked, top_level));
             }
             _ => {}
         }
     }
     tasks
+}
+
+/// The state character of every top-level task in `markdown`, the space or
+/// `x` between its brackets, by its byte offset, with whether it is checked,
+/// in document order.
+pub fn top_level_tasks(markdown: &str) -> Vec<(usize, bool)> {
+    let markdown = without_details(markdown);
+    task_states(&markdown)
+        .into_iter()
+        .filter(|(_, _, top_level)| *top_level)
+        .map(|(offset, checked, _)| (offset, checked))
+        .collect()
+}
+
+/// Every task in `markdown`, by byte offset and checked state.
+pub(crate) fn all_task_states(markdown: &str) -> Vec<(usize, bool)> {
+    task_states(markdown)
+        .into_iter()
+        .map(|(offset, checked, _)| (offset, checked))
+        .collect()
 }
 
 /// Flip the task whose state character is at byte `offset` of `content`,

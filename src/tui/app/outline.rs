@@ -3,72 +3,67 @@
 use super::*;
 
 impl App {
+    /// The source before the first heading, or the whole document when it
+    /// has none.
+    fn preamble_range(document: &Document) -> std::ops::Range<usize> {
+        let end = document
+            .headings
+            .first()
+            .map_or(document.content.len(), |heading| heading.offset);
+        0..end
+    }
+
     /// Check if the document has non-whitespace content before the first heading
     pub(super) fn has_preamble_content(document: &Document) -> bool {
-        if document.headings.is_empty() {
-            // No headings at all - entire document is preamble
-            return !document.content.trim().is_empty();
-        }
-
-        // Check if there's content before the first heading
-        let first_heading_offset = document.headings[0].offset;
-        if first_heading_offset == 0 {
-            return false;
-        }
-
-        // Check if there's non-whitespace content before the first heading
-        let preamble = &document.content[..first_heading_offset];
+        let preamble = &document.content[Self::preamble_range(document)];
         !preamble.trim().is_empty()
     }
 
-    /// Check if a heading's section contains open todos (- [ ])
-    pub(super) fn heading_has_open_todos(&self, heading_index: usize) -> bool {
-        if let Some(content) = self.document.extract_section_at_index(heading_index) {
-            // Check for unchecked todo pattern: - [ ] or * [ ]
-            content.contains("- [ ]") || content.contains("* [ ]")
-        } else {
-            false
-        }
+    /// Byte offsets of the unchecked tasks in the document, in source order.
+    fn open_task_offsets(&self) -> Vec<usize> {
+        crate::tui::edits::all_task_states(&self.document.content)
+            .into_iter()
+            .filter(|(_, checked)| !checked)
+            .map(|(offset, _)| offset)
+            .collect()
     }
 
-    /// Check if a heading or any of its descendants have open todos
-    pub(super) fn heading_tree_has_open_todos(&self, node: &HeadingNode) -> bool {
-        // Check this heading's direct content
-        if self.heading_has_open_todos(node.index) {
-            return true;
+    /// Build a set of headings that have open todos directly or in a
+    /// descendant.
+    ///
+    /// Each heading's own body ends at the next heading, whatever its level,
+    /// so the direct-body ranges are disjoint and cover the document once.
+    /// Scanning whole sections here made every ancestor re-scan its whole
+    /// subtree, quadratic on a deeply nested document, and allocated a copy
+    /// of the section per heading.
+    pub(super) fn headings_with_open_todos_from(&self, open_tasks: &[usize]) -> HashSet<usize> {
+        let headings = &self.document.headings;
+        let mut direct = vec![false; headings.len()];
+        for (index, has_open) in direct.iter_mut().enumerate() {
+            let start = self.document.body_start(index);
+            let end = headings
+                .get(index + 1)
+                .map_or(self.document.content.len(), |heading| heading.offset);
+            let at = open_tasks.partition_point(|&offset| offset < start);
+            *has_open = open_tasks.get(at).is_some_and(|&offset| offset < end);
         }
-        // Recursively check children
-        for child in &node.children {
-            if self.heading_tree_has_open_todos(child) {
-                return true;
+
+        fn collect(node: &HeadingNode, direct: &[bool], result: &mut HashSet<usize>) -> bool {
+            let mut has_open = direct[node.index];
+            for child in &node.children {
+                has_open |= collect(child, direct, result);
             }
+            if has_open {
+                result.insert(node.index);
+            }
+            has_open
         }
-        false
-    }
 
-    /// Build a set of heading texts that have open todos (directly or in descendants)
-    pub(super) fn headings_with_open_todos(&self) -> HashSet<usize> {
         let mut result = HashSet::new();
         for node in &self.tree {
-            self.collect_headings_with_todos(node, &mut result);
+            collect(node, &direct, &mut result);
         }
         result
-    }
-
-    /// Recursively collect headings that should be shown when filtering by todos
-    pub(super) fn collect_headings_with_todos(
-        &self,
-        node: &HeadingNode,
-        result: &mut HashSet<usize>,
-    ) {
-        if self.heading_tree_has_open_todos(node) {
-            // This heading or a descendant has todos, include it
-            result.insert(node.index);
-            // Also recursively add children that have todos
-            for child in &node.children {
-                self.collect_headings_with_todos(child, result);
-            }
-        }
     }
 
     /// Rebuild outline items from the tree, optionally adding document overview
@@ -83,15 +78,14 @@ impl App {
             return;
         }
 
-        let mut items = Self::flatten_tree(
-            &self.tree,
-            &self.collapsed_headings,
-            &heading_keys(&self.document),
-        );
+        let open_tasks = self.filter_by_todos.then(|| self.open_task_offsets());
+
+        let mut items =
+            Self::flatten_tree(&self.tree, &self.collapsed_headings, &self.heading_keys);
 
         // Apply todo filter if enabled
-        if self.filter_by_todos {
-            let headings_with_todos = self.headings_with_open_todos();
+        if let Some(open_tasks) = &open_tasks {
+            let headings_with_todos = self.headings_with_open_todos_from(open_tasks);
             items.retain(|item| {
                 item.heading_index
                     .is_some_and(|index| headings_with_todos.contains(&index))
@@ -103,14 +97,10 @@ impl App {
         // Add document overview entry if there's preamble content or no headings
         // When filtering by todos, only show overview if it has todos
         let has_preamble = Self::has_preamble_content(&self.document);
-        let preamble_has_todos = self.filter_by_todos
-            && self
-                .document
-                .content
-                .split_once("\n#")
-                .is_some_and(|(preamble, _)| {
-                    preamble.contains("- [ ]") || preamble.contains("* [ ]")
-                });
+        let preamble_end = Self::preamble_range(&self.document).end;
+        let preamble_has_todos = open_tasks
+            .as_ref()
+            .is_some_and(|tasks| tasks.first().is_some_and(|&offset| offset < preamble_end));
 
         let show_preamble = (!self.filter_by_todos
             && (has_preamble || self.document.headings.is_empty() || self.outline_popup))
@@ -196,6 +186,25 @@ impl App {
             }
         }
         false
+    }
+
+    /// Select a heading, or the overview when `heading_index` is `None`.
+    /// Returns false when the row is filtered or collapsed out of view.
+    pub(super) fn select_section(&mut self, heading_index: Option<usize>) -> bool {
+        match heading_index {
+            Some(index) => self.select_by_heading_index(index),
+            None => {
+                let Some(row) = self
+                    .outline_items
+                    .iter()
+                    .position(|item| item.heading_index.is_none())
+                else {
+                    return false;
+                };
+                self.select_outline_index(row);
+                true
+            }
+        }
     }
 
     pub fn next(&mut self) {
@@ -406,7 +415,6 @@ impl App {
     /// Collapse all headings that have children
     pub fn collapse_all(&mut self) {
         // Collect all headings that have children
-        let keys = heading_keys(&self.document);
         let headings_to_collapse: Vec<usize> = self
             .tree
             .iter()
@@ -414,7 +422,7 @@ impl App {
             .collect();
 
         for index in headings_to_collapse {
-            if let Some(key) = keys.get(index) {
+            if let Some(key) = self.heading_keys.get(index) {
                 self.collapsed_headings.insert(key.clone());
             }
         }
@@ -469,7 +477,6 @@ impl App {
     /// Collapse all headings at a specific level (1-6)
     pub fn collapse_level(&mut self, level: usize) {
         // Collect all headings at the target level that have children
-        let keys = heading_keys(&self.document);
         let headings_to_collapse: Vec<usize> = self
             .tree
             .iter()
@@ -478,7 +485,7 @@ impl App {
 
         let count = headings_to_collapse.len();
         for index in headings_to_collapse {
-            if let Some(key) = keys.get(index) {
+            if let Some(key) = self.heading_keys.get(index) {
                 self.collapsed_headings.insert(key.clone());
             }
         }
@@ -524,7 +531,6 @@ impl App {
         let mut count = 0;
 
         // Find all collapsed headings at the specified level and expand them
-        let keys = heading_keys(&self.document);
         let headings_at_level: Vec<usize> = self
             .tree
             .iter()
@@ -532,7 +538,8 @@ impl App {
             .collect();
 
         for index in headings_at_level {
-            if keys
+            if self
+                .heading_keys
                 .get(index)
                 .is_some_and(|key| self.collapsed_headings.remove(key))
             {
@@ -730,7 +737,8 @@ impl App {
             return;
         };
         // The bookmarked heading, or failing that the first of its name.
-        let index = heading_keys(&self.document)
+        let index = self
+            .heading_keys
             .iter()
             .position(|k| *k == key)
             .or_else(|| {
@@ -757,19 +765,14 @@ impl App {
             return false;
         }
         match item.heading_index {
-            Some(index) => self.heading_key(index).as_ref() == Some(key),
+            Some(index) => self.heading_keys.get(index) == Some(key),
             None => true,
         }
     }
 
     /// The [`HeadingKey`] of heading `index`.
     pub(super) fn heading_key(&self, index: usize) -> Option<HeadingKey> {
-        let text = &self.document.headings.get(index)?.text;
-        let before = self.document.headings[..index]
-            .iter()
-            .filter(|heading| heading.text == *text)
-            .count();
-        Some((text.clone(), before))
+        self.heading_keys.get(index).cloned()
     }
 
     /// Expand every collapsed ancestor of heading `index`, so its outline row
@@ -778,14 +781,13 @@ impl App {
         let Some(level) = self.document.headings.get(index).map(|h| h.level) else {
             return;
         };
-        let keys = heading_keys(&self.document);
         let mut deepest = level;
         let mut changed = false;
         for ancestor in (0..index).rev() {
             let ancestor_level = self.document.headings[ancestor].level;
             if ancestor_level < deepest {
                 deepest = ancestor_level;
-                changed |= self.collapsed_headings.remove(&keys[ancestor]);
+                changed |= self.collapsed_headings.remove(&self.heading_keys[ancestor]);
             }
         }
         if changed {
@@ -887,5 +889,88 @@ sub b content
             .unwrap();
         assert!(sub_b.contains("sub b content"));
         assert!(!sub_b.contains("sub a content"));
+    }
+
+    fn app_for(content: &str) -> App {
+        App::new(
+            make_doc(content),
+            "note.md".into(),
+            PathBuf::from("/tmp/treemd-outline-test.md"),
+            Config::default(),
+            ColorMode::Rgb,
+            false,
+        )
+    }
+
+    /// A headingless task list is all preamble. The old `split_once("\n#")`
+    /// returned None for it, so the todo filter hid the only overview row.
+    #[test]
+    fn the_todo_filter_keeps_a_headingless_documents_overview() {
+        let mut app = app_for("- [ ] write the audit\n");
+        app.toggle_todo_filter();
+
+        assert!(app.filter_by_todos);
+        assert_eq!(app.outline_items.len(), 1);
+        assert_eq!(app.outline_items[0].text, DOCUMENT_OVERVIEW);
+        assert!(app.outline_items[0].heading_index.is_none());
+    }
+
+    /// A `#` inside a fence is not a heading. Preamble detection used to
+    /// stop at the first `\n#` and missed the task below the fence.
+    #[test]
+    fn the_todo_filter_sees_tasks_before_the_first_real_heading() {
+        let content =
+            "```markdown\n# not a heading\n```\n\n- [ ] preamble task\n\n# Real\n\nbody\n";
+        let mut app = app_for(content);
+        assert_eq!(app.document.headings.len(), 1);
+
+        app.toggle_todo_filter();
+
+        assert!(app.filter_by_todos);
+        assert_eq!(app.outline_items.len(), 1);
+        assert_eq!(app.outline_items[0].text, DOCUMENT_OVERVIEW);
+    }
+
+    /// Direct body ranges are disjoint; ancestors are included by
+    /// propagation, not by scanning their whole subtree again.
+    #[test]
+    fn the_todo_filter_includes_ancestors_of_a_task() {
+        let mut app = app_for("# Empty\n\n# Parent\n\n## Child\n\n- [ ] task\n");
+        app.toggle_todo_filter();
+
+        let shown: Vec<&str> = app
+            .outline_items
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect();
+        assert_eq!(shown, ["Parent", "Child"]);
+    }
+
+    /// Task-looking lines in code are not tasks.
+    #[test]
+    fn the_todo_filter_ignores_tasks_in_code_fences() {
+        let mut app = app_for("# A\n\n```\n- [ ] not a task\n```\n");
+        app.toggle_todo_filter();
+
+        assert!(!app.filter_by_todos);
+        assert_eq!(app.outline_items.len(), 1);
+        assert_eq!(app.outline_items[0].text, "A");
+    }
+
+    /// Bookmark markers and jumps use the cached identity of the heading,
+    /// not just its text. Replacing the document refreshes that cache.
+    #[test]
+    fn heading_keys_stay_in_step_with_the_document() {
+        let mut app = app_for("# Same\n\n# Same\n");
+        assert_eq!(app.heading_key(1), Some(("Same".to_string(), 1)));
+        app.select_outline_index(1);
+        app.set_bookmark();
+
+        assert!(!app.is_bookmarked(&app.outline_items[0]));
+        assert!(app.is_bookmarked(&app.outline_items[1]));
+
+        app.apply_edited_content("# Same\n\n# Other\n\n# Same\n".to_string());
+        assert_eq!(app.heading_keys, heading_keys(&app.document));
+        assert_eq!(app.heading_key(2), Some(("Same".to_string(), 1)));
     }
 }

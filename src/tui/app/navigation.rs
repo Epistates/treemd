@@ -685,6 +685,7 @@ impl App {
         }
 
         self.disk_hash = content_hash(document.content.as_bytes());
+        self.heading_keys = heading_keys(&document);
         self.document = document;
         self.document_revision += 1;
         self.filename = filename;

@@ -262,6 +262,9 @@ pub struct App {
     config_has_custom_outline_width: bool,
     /// The bookmarked heading (or the document overview, by its text).
     pub bookmark_position: Option<HeadingKey>,
+    /// The identity of every heading, index-aligned with
+    /// `document.headings`. Rebuilt only when the document is replaced.
+    heading_keys: Vec<HeadingKey>,
     /// The headings whose children are hidden in the outline.
     collapsed_headings: HashSet<HeadingKey>,
     pub filter_by_todos: bool, // Filter outline to show only headings with open todos
@@ -459,8 +462,8 @@ impl App {
     ) -> Self {
         let tree = document.build_tree();
         let collapsed_headings = HashSet::new();
-        let mut outline_items =
-            Self::flatten_tree(&tree, &collapsed_headings, &heading_keys(&document));
+        let heading_keys = heading_keys(&document);
+        let mut outline_items = Self::flatten_tree(&tree, &collapsed_headings, &heading_keys);
 
         // Add document overview entry if there's preamble content or no headings
         let has_preamble = Self::has_preamble_content(&document);
@@ -582,6 +585,7 @@ impl App {
             outline_width,
             config_has_custom_outline_width,
             bookmark_position: None,
+            heading_keys,
             collapsed_headings,
             filter_by_todos: false,
             current_theme,
