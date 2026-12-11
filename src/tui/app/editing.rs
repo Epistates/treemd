@@ -117,37 +117,71 @@ impl App {
             .filter(|(_, state)| agree && *state == checked)
             .ok_or_else(|| MISMATCH.to_string())?;
 
-        // Apply the toggle on the in-memory content (which includes any
-        // buffered table edits) so toggling can never drop them.
-        let had_pending = self.has_unsaved_changes();
+        // Apply the toggle on the in-memory content, which includes any
+        // buffered table edits. A checkbox changes one byte, so those edits
+        // keep their offsets and their undo entries.
         let new_content =
             crate::tui::edits::toggle_task(&self.document.content, section.start + offset)?;
 
-        self.write_document(&new_content)?;
+        // Save the checkbox without silently committing buffered table edits.
+        // The file gets the checkbox from the last saved state; the table
+        // edits stay pending and can still be undone or saved explicitly.
+        let pending_count = self.pending_edits.len();
+        let to_write = if pending_count == 0 {
+            new_content.clone()
+        } else {
+            self.content_without_pending_edits(&new_content)?
+        };
+        self.write_document(&to_write)?;
 
-        // Any buffered table edits were persisted along with the toggle
-        if had_pending {
-            self.pending_edits.clear();
-        }
-
-        // Save scroll position and interactive element index before reload
+        // Keep the scroll, section and interactive selection across the
+        // reparse. Unlike a reload, this must not replace the in-memory
+        // document with the file, which has only the checkbox change.
         let saved_scroll = self.content_scroll;
         let saved_element_idx = self.interactive_state.current_index;
+        let saved_row = self.outline_state.selected();
+        let saved_heading = self.selected_heading_index();
 
-        // Reload the document
-        self.reload_current_file()?;
+        self.apply_edited_content(new_content);
+        self.rebuild_outline_items();
+
+        // Ticking the last open task can take this section out of the TODO
+        // filter. Never leave the old row selected, which now names another
+        // section, nor restore an element index into that section.
+        let mut section_visible = self.select_section(saved_heading);
+        let mut filter_cleared = false;
+        if !section_visible && self.filter_by_todos && self.outline_items.is_empty() {
+            self.filter_by_todos = false;
+            filter_cleared = true;
+            self.rebuild_outline_items();
+            section_visible = self.select_section(saved_heading);
+        }
+        if !section_visible {
+            if let Some(last) = self.outline_items.len().checked_sub(1) {
+                self.select_outline_index(saved_row.unwrap_or(0).min(last));
+            } else {
+                self.outline_state.select(None);
+            }
+        }
 
         // Re-index interactive elements
         self.reindex_interactive_elements();
 
-        // Restore scroll position
-        self.restore_scroll(saved_scroll);
+        // Restore scroll position only while it is still the same section.
+        if section_visible {
+            self.restore_scroll(saved_scroll);
+        } else {
+            self.content_scroll = 0;
+        }
 
         // Restore interactive element selection if still valid
-        if let Some(idx) = saved_element_idx
+        if section_visible
+            && let Some(idx) = saved_element_idx
             && idx < self.interactive_state.elements.len()
         {
             self.interactive_state.current_index = Some(idx);
+        } else if !section_visible {
+            self.interactive_state.current_index = None;
         }
 
         // IMPORTANT: Sync previous_selection to prevent update_content_metrics() from resetting scroll
@@ -164,16 +198,41 @@ impl App {
         self.suppress_file_watch = true;
 
         let new_state = if checked { "unchecked" } else { "checked" };
-        self.status_message = Some(if had_pending {
+        let note = if filter_cleared {
+            " · no open todos, TODO filter off"
+        } else if !section_visible {
+            " · section complete"
+        } else {
+            ""
+        };
+        self.status_message = Some(if pending_count > 0 {
             format!(
-                "✓ Checkbox {} and saved (pending edits included)",
-                new_state
+                "✓ Checkbox {new_state} · {pending_count} table edit{} still unsaved{note}",
+                if pending_count == 1 { "" } else { "s" },
             )
         } else {
-            format!("✓ Checkbox {} and saved", new_state)
+            format!("✓ Checkbox {new_state} and saved{note}")
         });
 
         Ok(())
+    }
+
+    /// `content` with every buffered table edit put back, newest first.
+    ///
+    /// The checkbox toggle that brings us here changes one byte, so the
+    /// pending edits still occupy the ranges recorded here. Writing this
+    /// version saves only the checkbox; the in-memory document keeps the
+    /// edits and their undo history.
+    fn content_without_pending_edits(&self, content: &str) -> Result<String, String> {
+        let mut base = content.to_string();
+        for edit in self.pending_edits.iter().rev() {
+            let range = edit.offset..edit.offset + edit.written.len();
+            if base.get(range.clone()) != Some(edit.written.as_str()) {
+                return Err("the document is no longer as an edit left it".to_string());
+            }
+            base = crate::tui::edits::replace_range(&base, range, &edit.original);
+        }
+        Ok(base)
     }
 
     /// 0-indexed line number of a byte offset in the document content.
@@ -444,6 +503,7 @@ impl App {
                 .iter()
                 .zip(&self.document.headings)
                 .all(|(new, old)| new.level == old.level && new.text == old.text);
+        self.heading_keys = heading_keys(&document);
         self.document = document;
         self.document_revision += 1;
         self.tree = self.document.build_tree();
@@ -646,6 +706,101 @@ mod save_tests {
         app.discard_pending_edits();
         assert!(!app.has_unsaved_changes());
         assert_eq!(app.document.content, original);
+    }
+
+    /// A checkbox saves immediately, but a table edit waiting in the same
+    /// document must not be committed with it. It stays pending, undoable,
+    /// and is written only by the save the user asks for.
+    #[test]
+    fn a_checkbox_save_leaves_buffered_table_edits_pending() {
+        let original = "# A\n\n| a | b |\n|---|---|\n| one | 2 |\n\n- [ ] task\n";
+        let (_dir, path, mut app) = file_app(original);
+        app.select_outline_index(0);
+        edit_first_body_cell(&mut app, "changed");
+        assert_eq!(app.pending_edits.len(), 1);
+
+        toggle_task_element(&mut app, 0).unwrap();
+
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("- [x] task"), "{on_disk}");
+        assert!(on_disk.contains("| one | 2 |"), "{on_disk}");
+        assert!(!on_disk.contains("changed"), "{on_disk}");
+        assert_eq!(app.pending_edits.len(), 1);
+        assert!(app.document.content.contains("changed"));
+
+        app.save_pending_edits_to_file().unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("changed"), "{saved}");
+        assert!(saved.contains("- [x] task"), "{saved}");
+        assert!(app.pending_edits.is_empty());
+    }
+
+    /// The one-byte checkbox write keeps the offsets of every buffered
+    /// edit valid, on either side of the table and for edits that replace
+    /// one another in the same cell.
+    #[test]
+    fn checkbox_saves_keep_multiple_table_edits_pending() {
+        let original = "# A\n\n- [ ] before\n\n| a | b |\n|---|---|\n| one | 2 |\n\n- [ ] after\n";
+        let (_dir, path, mut app) = file_app(original);
+        app.select_outline_index(0);
+        edit_first_body_cell(&mut app, "changed");
+        edit_first_body_cell(&mut app, "changed again");
+        assert_eq!(app.pending_edits.len(), 2);
+
+        toggle_task_element(&mut app, 0).unwrap();
+        toggle_task_element(&mut app, 1).unwrap();
+
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("- [x] before"), "{on_disk}");
+        assert!(on_disk.contains("- [x] after"), "{on_disk}");
+        assert!(on_disk.contains("| one | 2 |"), "{on_disk}");
+        assert!(!on_disk.contains("changed"), "{on_disk}");
+        assert_eq!(app.pending_edits.len(), 2);
+
+        app.save_pending_edits_to_file().unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("| changed again | 2 |"), "{saved}");
+        assert!(saved.matches("- [x]").count() == 2, "{saved}");
+    }
+
+    /// Ticking a section's last open task removes that section from the
+    /// TODO filter. The old numeric row then belongs to another section;
+    /// restoring the old element index there made the next Enter tick a
+    /// task the user had not chosen.
+    #[test]
+    fn a_filtered_checkbox_does_not_restore_into_another_section() {
+        let original = "# A\n\n- [ ] a\n\n# B\n\n- [ ] b\n";
+        let (_dir, path, mut app) = file_app(original);
+        app.select_outline_index(0);
+        app.toggle_todo_filter();
+        assert_eq!(app.outline_items.len(), 2);
+
+        toggle_task_element(&mut app, 0).unwrap();
+
+        assert!(app.filter_by_todos, "B still has an open task");
+        assert_eq!(app.selected_heading_index(), Some(1));
+        assert_eq!(app.interactive_state.current_index, None);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("# A\n\n- [x] a"), "{saved}");
+        assert!(saved.contains("# B\n\n- [ ] b"), "{saved}");
+    }
+
+    /// With no open task left anywhere, an empty TODO outline is no use.
+    /// Turn the filter off, as toggling it by hand does, and keep the
+    /// section and its interactive selection in place.
+    #[test]
+    fn the_last_filtered_checkbox_turns_the_empty_filter_off() {
+        let (_dir, _path, mut app) = file_app("# A\n\n- [ ] a\n");
+        app.select_outline_index(0);
+        app.toggle_todo_filter();
+        assert!(app.filter_by_todos);
+
+        toggle_task_element(&mut app, 0).unwrap();
+
+        assert!(!app.filter_by_todos);
+        assert_eq!(app.selected_heading_index(), Some(0));
+        assert_eq!(app.interactive_state.current_index, Some(0));
+        assert_eq!(app.outline_items.len(), 1);
     }
 
     /// Restored by text, a reload selected the first of two sections with
