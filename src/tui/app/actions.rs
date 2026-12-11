@@ -64,6 +64,10 @@ impl App {
         use crossterm::event::{KeyEvent, KeyEventKind, KeyEventState};
 
         let mode = self.current_keybinding_mode();
+        if self.last_keybinding_mode != Some(mode) {
+            self.keybindings.reset_sequences();
+            self.last_keybinding_mode = Some(mode);
+        }
         let event = KeyEvent {
             code,
             modifiers,

@@ -358,6 +358,9 @@ pub struct App {
 
     // Customizable keybindings
     pub keybindings: Keybindings,
+    /// The mode the last key was dispatched in. A custom multi-key sequence
+    /// must not stay half-entered when the user changes modes between keys.
+    last_keybinding_mode: Option<KeybindingMode>,
 
     // Pending navigation (for confirm save dialog when navigating with unsaved changes)
     pub pending_navigation: Option<PendingNavigation>,
@@ -654,6 +657,7 @@ impl App {
             // Customizable keybindings (loaded from config)
             // Note: keybindings() called before config is moved into struct
             keybindings,
+            last_keybinding_mode: None,
 
             // Pending navigation (for confirm save dialog)
             pending_navigation: None,

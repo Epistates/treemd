@@ -465,6 +465,25 @@ mod tests {
     }
 
     #[test]
+    fn an_unfinished_key_sequence_can_be_reset() {
+        let mut normal_bindings = HashMap::new();
+        normal_bindings.insert("x g".to_string(), Action::First);
+        let mut config_map = HashMap::new();
+        config_map.insert(KeybindingMode::Normal, normal_bindings);
+        let mut kb = KeybindingsConfig(config_map).to_keybindings();
+        let x = make_key_event(KeyCode::Char('x'), KeyModifiers::NONE);
+        let g = make_key_event(KeyCode::Char('g'), KeyModifiers::NONE);
+
+        assert_eq!(kb.dispatch(KeybindingMode::Normal, x), None);
+        assert!(kb.is_sequence_ongoing(KeybindingMode::Normal));
+        kb.reset_sequences();
+        assert!(!kb.is_sequence_ongoing(KeybindingMode::Normal));
+
+        assert_eq!(kb.dispatch(KeybindingMode::Normal, x), None);
+        assert_eq!(kb.dispatch(KeybindingMode::Normal, g), Some(Action::First));
+    }
+
+    #[test]
     fn test_keys_for_action() {
         let kb = Keybindings::default();
 
