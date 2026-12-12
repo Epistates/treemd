@@ -43,9 +43,16 @@ pub fn frontmatter_range(content: &str) -> Option<std::ops::Range<usize>> {
         _ => return None,
     };
     let mut end = start + content[start..].find('\n')? + 1;
-    for line in lines {
+    for (i, line) in lines.enumerate() {
         end += line.len();
-        if closes(line.trim_end()) {
+        let line = line.trim_end();
+        // As pulldown-cmark has it, the block's first line can be neither
+        // blank nor its end. A deck that opens with a rule and a blank
+        // line, as Marp writes it, is content up to its next rule.
+        if i == 0 && (line.is_empty() || closes(line)) {
+            return None;
+        }
+        if closes(line) {
             return Some(start..end);
         }
     }
@@ -302,6 +309,21 @@ mod tests {
         // Unclosed, the `#` lines are headings, as they are for the parser.
         let doc = parse_markdown("+++\n# not closed\n\n# Real\n");
         assert_eq!(doc.headings.len(), 2);
+
+        // A block opening on a blank line, or closing at once, is two rules.
+        assert_eq!(frontmatter_range("---\n\n# A\n---\n# B\n"), None);
+        assert_eq!(frontmatter_range("---\n---\n# A\n"), None);
+        assert_eq!(frontmatter_range("+++\n\na = 1\n+++\n"), None);
+    }
+
+    /// A Marp deck opens with a rule and a blank line. Read as front
+    /// matter, its first slide vanished from the outline and every query.
+    #[test]
+    fn a_deck_opening_with_a_rule_keeps_its_first_slide() {
+        let doc = parse_markdown("---\n\n# Slide 1\n\n---\n\n# Slide 2\n\n---\n\n# Slide 3\n");
+        let texts: Vec<_> = doc.headings.iter().map(|h| h.text.as_str()).collect();
+        assert_eq!(texts, ["Slide 1", "Slide 2", "Slide 3"]);
+        assert_eq!(body_offset(&doc.content), 0);
     }
 
     #[test]
