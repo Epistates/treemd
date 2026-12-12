@@ -231,7 +231,7 @@ impl App {
         let row = self.content_scroll + usize::from(at.y.saturating_sub(area.y));
         let column = usize::from(at.x.saturating_sub(area.x));
         let anchor = view
-            .point_at(row, column)
+            .pointer_at(row, column)
             .unwrap_or(TextPoint { row: 0, column: 0 });
         let layout = SelectionLayout {
             revision: self.document_revision,
@@ -279,7 +279,7 @@ impl App {
         let row = self.content_scroll + usize::from(y.saturating_sub(area.y));
         let column = usize::from(x.saturating_sub(area.x));
         let view = Arc::clone(&self.content_view);
-        let Some(point) = view.point_at(row, column) else {
+        let Some(point) = view.pointer_at(row, column) else {
             return changed;
         };
         if let Some(selection) = &mut self.text_selection
@@ -381,6 +381,12 @@ impl App {
         let mut text = self.selected_text().unwrap_or_default();
         if text.is_empty() && selection.mode == SelectionMode::Line {
             text.push('\n');
+        }
+        // A drag that stayed past the end of a line, or on an empty one,
+        // names no text. Copying that would only empty the clipboard.
+        if text.is_empty() {
+            self.status_message = Some("Nothing selected to copy".to_string());
+            return true;
         }
         let lines = text.bytes().filter(|&byte| byte == b'\n').count() + 1;
         let chars = text.chars().count();
