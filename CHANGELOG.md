@@ -7,40 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-15
+
+Text can now be selected and copied with the mouse or the keyboard, edits are safer when another program changes the file, and scripts get a versioned JSON contract. Two opt-in settings keep your place in a document and a recovery copy of unsaved table edits. Query selectors no longer see links in front matter, which is under Changed.
+
 ### Added
 
-- `:saveas PATH` writes an exclusive copy. `:reload` reads a local file when there are no pending edits. The optional `[session]` settings preserve reading state and recovery drafts.
-- `--query-output json-v1` wraps results in a versioned object. `--query-report` emits diagnostics on stderr. `TREEMD_MAX_INPUT_BYTES` lowers the document size limit.
-
-- **Text can be selected and copied.** Drag across the content: the selection is clipped to the pane, scrolls while the pointer is held past its top or bottom, and is copied when the button is released. `v` and `V` do the same from the keyboard, character by character or whole line at a time, with `h`/`j`/`k`/`l` or the arrows, `0`/`$`, `g`/`G`, `Ctrl+d`/`Ctrl+u`, `o` to swap the ends, `y` or `Enter` to copy, and `Esc` to clear. In interactive mode the selection starts on the current element, and a code block's fences are left out. It stays highlighted after copying, to adjust and copy again; `y` in Normal or Interactive mode copies it before the section or element. Wrapped rows are joined without a newline, and a code block's background padding is never copied
-- **A bare `treemd` starts on the document you mean.** With one markdown file in the directory it opens it directly, as its real path, so links, images, reloads and saves work as they do for `treemd notes.md`. With several, the picker opens with README selected, in any case and with any markdown extension, rather than whichever name sorts first
+- **Text can be selected and copied.** Drag across the content: the selection is clipped to the pane, scrolls while the pointer is held past its top or bottom, and is copied when the button is released. `v` and `V` do the same from the keyboard, character by character or whole line at a time, with `h`/`j`/`k`/`l` or the arrows, `0`/`$`, `g`/`G`, `Ctrl+d`/`Ctrl+u`, `o` to swap the ends, `y` or `Enter` to copy, and `Esc` to clear. In interactive mode the selection starts on the current element, and neither a code block's fences nor the `→` marking the element are copied. It stays highlighted after copying, to adjust and copy again; `y` in Normal or Interactive mode copies it before the section or element. Wrapped rows are joined without a newline, and a code block's background padding is never copied
+- **`:saveas PATH` writes the document as it is in treemd to a new file**, and refuses one that exists. When a save is refused because the file changed on disk, this keeps your edits: save them aside, undo them with `:u`, and `:reload` to read the other change
+- **`:reload` reads the file again** when no edits are pending
+- **Your place in a document can be kept between runs.** With `remember_position = true` under `[session]`, treemd reopens a file at the heading, scroll position, folds and bookmark you left, as long as the file has not changed since. Off by default
+- **Unsaved table edits can be kept in a recovery copy.** With `recovery = true` under `[session]`, each accepted table edit is written to a plain Markdown draft in treemd's state directory, removed once the edits are saved, undone or discarded. treemd never replays a draft by itself. Off by default. [Storage and recovery](docs/operations.md) says where the files go
+- **`--query-output json-v1`** prints `{"version":1,"results":[...]}`, a shape that will not change without a new version number. **`--query-report`** prints one JSON line on stderr with the exit code, input size, time taken and result count, or the error. The [automation contract](docs/operations.md#automation) describes both
+- **`TREEMD_MAX_INPUT_BYTES` lowers the 100 MiB document limit**, for files, stdin, remote documents and saves. A value that is 0, too large or not a number is an error rather than ignored
+- **A bare `treemd` starts on the document you mean.** With one markdown file in the directory it opens it directly, as its real path, so links, images, reloads and saves work as they do for `treemd notes.md`; with output piped, it prints that file. With several, the picker opens with README selected, in any case and with any markdown extension, rather than whichever name sorts first
 - **`0` goes to the first item**, in Normal and Interactive modes, as in vim. After a count it is another digit, so `10j` still works
+
+### Changed
+
+- **Query selectors skip front matter.** A link written in YAML or TOML front matter was returned by `.link` and counted by `stats`. Selectors now read only the body; query the metadata with `.frontmatter`
+- **Saving takes a lock and checks that the file is the one treemd read.** treemd already refused to save over a file changed on disk. It now also refuses when the file was replaced by another (an editor that saves by renaming), or while another program holds a lock on it, and it checks the file in bounded memory instead of reading it whole. On a filesystem without locks the checks still run. A refused save says to use `:saveas`
+- **The todo filter ends with its document.** Another file opens unfiltered, as it opens unfolded, and a reload that leaves no open task turns the filter off rather than show an empty outline
 
 ### Fixed
 
-- Creating a linked document respects concurrent creations and opens sibling files under the repository root. Saves check file identity and stream the conflict check under a file lock.
-- Query selectors exclude frontmatter links. Heading bodies share source ranges and unrelated indexes load on demand.
-- Compact outlines prioritize heading text and render only visible rows. The command palette hides aliases that would be cut off.
-
 - **A checkbox save writes only the checkbox.** With table edits buffered, ticking a task saved them too, without being asked, and cleared their undo. The file now gets only the checkbox; the table edits stay pending, and the in-memory document keeps both. Ticking a section's last open task no longer restores the old section's scroll or element index into whatever section took its row
+- **A document that opens with a rule is not front matter.** A `---` line, a blank line and a later `---`, as a Marp slide deck starts, hid everything between the two rules. As in CommonMark's front matter extension, a block whose first line is blank, or is its end, is two rules
+- **Following a link to a file that does not exist yet cannot overwrite one created meanwhile.** The new file is written whole and only if the name is still free
 - **The todo filter sees the tasks the parser sees.** A headingless task list had no overview row; a `#` inside a fence ended the preamble early; and task-looking lines in code or a `<details>` block counted. When no open task remains, the filter turns itself off. Finding tasks and their ancestors is linear, rather than rescanning every ancestor's section
 - **The file picker's selection is a row of the filtered list.** With a query retained, the current file's index in the full list was used as the filtered row, so Enter opened a different file
 - **A half-entered key sequence does not survive a mode change.** A custom `x g` binding begun in one mode and finished in another acted in the new mode; the mouse can change modes between keys too
 - **A finished mermaid diagram from an old theme cannot satisfy the new theme's request.** A theme change keeps the source and width; the old result removed the new pending marker and was cached in its place, so the diagram kept the old colors
+- **A narrow outline keeps room for the heading text.** Deep indentation is capped and the `#` markers are dropped before the text is, and a heading too long for the pane ends in `…` rather than being cut off. The status bar shortens the section path from the left, and the command palette leaves out an alias that would be cut off
+
+### Performance
+
+- **Large documents use less memory and time.** Section bodies share the document's text instead of copying it, query indexes are built only when a query needs them, the parser reuses the file's buffer, and an edit that leaves the headings as they were refreshes the outline in place
+- **The outline draws only its visible rows**, rather than building a row for every heading on each frame
 
 ### Documentation
 
-- **The README covers text selection and bare `treemd`**, and lists `TextSelection` among the keybinding modes
+- **The README covers text selection, bare `treemd`, `:saveas`, `:reload` and the `[session]` settings**, and lists `TextSelection` among the keybinding modes
+- **[Storage and recovery](docs/operations.md)** explains how saves are checked, what recovery keeps and where, and the automation contract for `json-v1` and `--query-report`
 
 ### Rust API changes
 
-- Custom query functions now use `ctx.links()` and `ctx.frontmatter()`. Document text uses `Arc<str>` in query values. Heading content and Markdown are shared ranges that dereference to `str`. Use `.to_string()` for an owned copy. Exhaustive matches on `OutputFormat` need the new `JsonV1` variant.
-- The TUI checks watcher events against the saved revision. The `App::suppress_file_watch` flag was removed.
+- Custom query functions now use `ctx.links()` and `ctx.frontmatter()`. Document text uses `Arc<str>` in query values. Heading content and Markdown are shared ranges that dereference to `str`; use `.to_string()` for an owned copy. Exhaustive matches on `OutputFormat` need the new `JsonV1` variant
+- The TUI checks watcher events against the saved revision. The `App::suppress_file_watch` flag was removed
 
 ### Internal
 
 - **The render caches no longer depend on hash iteration order.** `Pictures::key` sorted references to hash; it now combines per-entry hashes commutatively. `InteractiveState::render_state_key` replaces formatting a `HashMap` with `Debug`, which allocated and could change with iteration order. Content identity is separate from the selected element's marker, so entering interactive mode does not invalidate a selection
 - **Heading identities are cached with the document**, rebuilt only when it is replaced, and the todo filter propagates ancestors over disjoint body ranges
+- **CI drives the built program in a pseudo-terminal and holds a memory budget**, and a weekly job fuzzes the parser, measures branch coverage and records benchmarks. `just runtime-check`, `just fuzz`, `just coverage` and `just bench` run them locally
+- **Dependencies:** ratatui-image 12, turbovault-parser 4.2.1, serde_json 1.0.157 for RUSTSEC-2026-0649, and a refreshed lockfile
 
 ## [0.12.0] - 2026-11-29
 
