@@ -103,7 +103,7 @@ section's links and follows one by number. `i` steps through the section's
 elements one at a time: checkboxes, tables, links, code blocks, images and
 `<details>`. In interactive mode, `Enter` uses the element, `y` copies it and
 `e` opens your editor at its line. Checkboxes save immediately. Table edits stay
-in memory until you run `:w`. Use `:u` to undo the last pending edit.
+in memory until you run `:w`. `Ctrl+z` or `:u` undoes the last pending edit.
 
 If someone changes the file while you edit, treemd refuses to overwrite it.
 Use `:saveas draft.md` to write the current text to a new file in the working
@@ -144,13 +144,12 @@ Every key can be remapped, see [Keybindings](#keybindings).
 
 | Key | Action |
 |-----|--------|
-| `v` / `V` | Select by character / by whole line |
+| `v` / `V` | Select by character / by whole line, or switch between them |
 | `h` `j` `k` `l`, arrows | Move the cursor end |
 | `0` / `$`, `Home` / `End` | Start / end of the row |
 | `g` / `G` | First / last row (within an element when started there) |
 | `Ctrl+d` / `Ctrl+u` | Page down / up |
 | `o` | Swap the anchor and cursor ends |
-| `v` / `V` | Switch between character and line selection |
 | `y` / `Enter` | Copy, leave selection mode and keep the highlight |
 | `Esc` | Clear the selection |
 
