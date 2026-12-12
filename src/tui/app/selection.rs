@@ -563,6 +563,27 @@ mod tests {
         terminal.draw(|frame| ui::render(frame, app)).unwrap();
     }
 
+    /// A kept selection does not take the Esc meant for a palette opened
+    /// after it: the palette closes first, then the selection.
+    #[test]
+    fn esc_closes_a_later_palette_before_a_kept_selection() {
+        let mut app = app_with("# A\n\nSome text here.\n");
+        draw(&mut app);
+        app.execute_action(Action::StartTextSelection);
+        app.execute_action(Action::CopyTextSelection);
+        assert_eq!(app.mode, AppMode::Normal);
+        assert!(app.text_selection.is_some());
+
+        app.execute_action(Action::OpenCommandPalette);
+        assert_eq!(app.mode, AppMode::CommandPalette);
+        app.execute_action(Action::ExitMode);
+        assert_eq!(app.mode, AppMode::Normal);
+        assert!(app.text_selection.is_some(), "the palette closed first");
+
+        app.execute_action(Action::ExitMode);
+        assert!(app.text_selection.is_none());
+    }
+
     #[test]
     fn interactive_selection_of_code_leaves_the_fences_out() {
         let mut app = app_with("# A\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n");
