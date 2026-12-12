@@ -139,7 +139,7 @@ fn format_markdown(values: &[Value]) -> String {
 
 fn format_markdown_value(value: &Value) -> String {
     match value {
-        Value::Heading(h) => h.raw_md.clone(),
+        Value::Heading(h) => h.raw_md.to_string(),
         Value::Code(c) => {
             let lang = c.language.as_deref().unwrap_or("");
             format!("```{}\n{}\n```", lang, c.content)
@@ -255,8 +255,8 @@ mod tests {
             text: "Test".to_string(),
             offset: 0,
             line: 1,
-            content: String::new(),
-            raw_md: "## Test".to_string(),
+            content: crate::query::value::SourceRange::new(&"".into(), 0..0),
+            raw_md: crate::query::value::SourceRange::new(&"## Test".into(), 0..7),
             index: 0,
             slug: "test".to_string(),
         });

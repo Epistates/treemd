@@ -4,7 +4,7 @@
 
 use indexmap::IndexMap;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::ast::*;
 use super::builtins::Form;
@@ -20,69 +20,77 @@ pub struct EvalContext {
     pub current: Value,
     /// All headings in the document
     pub headings: Vec<HeadingValue>,
-    /// All code blocks
-    pub code_blocks: Vec<CodeValue>,
-    /// All links
-    pub links: Vec<LinkValue>,
-    /// All images
-    pub images: Vec<ImageValue>,
-    /// All tables
-    pub tables: Vec<TableValue>,
-    /// All lists
-    pub lists: Vec<ListValue>,
-    /// All paragraphs
-    pub paragraphs: Vec<ParagraphValue>,
-    /// All blockquotes
-    pub blockquotes: Vec<BlockquoteValue>,
-    /// Parsed YAML frontmatter, if present (keys sorted for stable output)
-    pub frontmatter: Option<IndexMap<String, Value>>,
-    /// Document metadata
+    blocks: OnceLock<ExtractedBlocks>,
+    links: OnceLock<Vec<LinkValue>>,
+    frontmatter: OnceLock<Option<IndexMap<String, Value>>>,
+    reference_definitions: OnceLock<String>,
+    body_start: usize,
     pub document: DocumentValue,
-    /// Raw document content
-    pub raw_content: String,
-    /// How headings' `.slug` and `slugify` make slugs
+    pub raw_content: Arc<str>,
     pub slug_style: SlugStyle,
-    /// The document's link reference definitions (`[logo]: logo.png`), as
-    /// they are written, one to a line, for a section parsed on its own.
-    reference_definitions: String,
+}
+
+impl std::ops::Deref for EvalContext {
+    type Target = ExtractedBlocks;
+    fn deref(&self) -> &ExtractedBlocks {
+        self.blocks.get_or_init(|| {
+            let mut blocks = extract_blocks(self.body());
+            let skipped = self.raw_content[..self.body_start].matches('\n').count();
+            for code in &mut blocks.code_blocks {
+                code.start_line += skipped;
+                code.end_line += skipped;
+            }
+            blocks.code_blocks.sort_by_key(|code| code.start_line);
+            blocks
+        })
+    }
 }
 
 impl EvalContext {
-    /// Create a new context from a document.
+    fn body(&self) -> &str {
+        &self.raw_content[self.body_start..]
+    }
+
+    pub fn links(&self) -> &[LinkValue] {
+        self.links.get_or_init(|| {
+            let mut links = extract_doc_links(self.body());
+            for link in &mut links {
+                link.offset += self.body_start;
+            }
+            links.sort_by_key(|link| link.offset);
+            links
+        })
+    }
+
+    pub fn frontmatter(&self) -> Option<&IndexMap<String, Value>> {
+        self.frontmatter
+            .get_or_init(|| extract_frontmatter(&self.raw_content))
+            .as_ref()
+    }
+
     pub fn from_document(doc: &Document) -> Self {
         let slug_style = SlugStyle::default();
-        let headings = extract_headings(doc, slug_style);
-        // Past a byte order mark, which otherwise sits in front of the first
-        // block and keeps a leading table, quote or list from being one.
-        let body = doc.content.strip_prefix('\u{feff}').unwrap_or(&doc.content);
-        let mut extracted = extract_blocks(body);
-        // In document order, which section scoping searches.
-        extracted.code_blocks.sort_by_key(|code| code.start_line);
-        let mut links = extract_doc_links(&doc.content);
-        links.sort_by_key(|link| link.offset);
-        let frontmatter = extract_frontmatter(doc);
-
+        let raw_content: Arc<str> = Arc::from(doc.content.as_str());
+        let body_start = crate::parser::frontmatter_range(&raw_content).map_or_else(
+            || usize::from(raw_content.starts_with('\u{feff}')) * 3,
+            |range| range.end,
+        );
         let document = DocumentValue {
-            content: doc.content.clone(),
+            content: raw_content.clone(),
             heading_count: doc.headings.len(),
             word_count: doc.content.split_whitespace().count(),
         };
-
         Self {
             current: Value::Document(document.clone()),
-            headings,
-            code_blocks: extracted.code_blocks,
-            links,
-            images: extracted.images,
-            tables: extracted.tables,
-            lists: extracted.lists,
-            paragraphs: extracted.paragraphs,
-            blockquotes: extracted.blockquotes,
-            frontmatter,
+            headings: extract_headings(doc, slug_style, &raw_content),
+            blocks: OnceLock::new(),
+            links: OnceLock::new(),
+            frontmatter: OnceLock::new(),
+            reference_definitions: OnceLock::new(),
+            body_start,
             document,
-            raw_content: doc.content.clone(),
+            raw_content,
             slug_style,
-            reference_definitions: reference_definitions(&doc.content),
         }
     }
 }
@@ -187,6 +195,9 @@ impl Engine {
     /// assert_eq!(slugs[1].to_text(), "setup-1");
     /// ```
     pub fn with_slug_style(mut self, style: SlugStyle) -> Self {
+        if self.context.slug_style == style {
+            return self;
+        }
         let texts = self.context.headings.iter().map(|h| h.text.as_str());
         for (slug, heading) in style
             .slugs(texts)
@@ -230,7 +241,7 @@ impl Engine {
     /// `{a: (.text | upper), b: .level}`, `.level` must still see the
     /// heading).
     fn eval_stages(&mut self, stages: &[Expr], input: Value) -> Result<Vec<Value>, QueryError> {
-        let saved = self.context.current.clone();
+        let saved = std::mem::replace(&mut self.context.current, Value::Null);
         let result = self.run_stages(stages, vec![input], false);
         self.context.current = saved;
         result
@@ -593,7 +604,7 @@ impl Engine {
                 .collect(),
             ElementKind::Link => self
                 .context
-                .links
+                .links()
                 .iter()
                 .cloned()
                 .map(Value::Link)
@@ -633,7 +644,7 @@ impl Engine {
                 .cloned()
                 .map(Value::Paragraph)
                 .collect(),
-            ElementKind::FrontMatter => match &self.context.frontmatter {
+            ElementKind::FrontMatter => match self.context.frontmatter() {
                 Some(fm) => vec![Value::FrontMatter(fm.clone())],
                 None => Vec::new(),
             },
@@ -693,7 +704,7 @@ impl Engine {
             }
             // Links carry byte offsets, so scope by byte range.
             ElementKind::Link => {
-                let links = &self.context.links;
+                let links = self.context.links();
                 let first = links.partition_point(|link| link.offset < scope_start);
                 let end = links.partition_point(|link| link.offset < scope_end);
                 links[first..end.max(first)]
@@ -718,7 +729,10 @@ impl Engine {
             | ElementKind::Blockquote
             | ElementKind::Paragraph => {
                 let slice = &self.context.raw_content[scope_start..scope_end];
-                let definitions = &self.context.reference_definitions;
+                let definitions = self
+                    .context
+                    .reference_definitions
+                    .get_or_init(|| reference_definitions(self.context.body()));
                 let section = if definitions.is_empty() {
                     extract_blocks(slice)
                 } else {
@@ -1452,7 +1466,7 @@ impl Engine {
 
 // Helper functions
 
-fn extract_headings(doc: &Document, slug_style: SlugStyle) -> Vec<HeadingValue> {
+fn extract_headings(doc: &Document, slug_style: SlugStyle, source: &Arc<str>) -> Vec<HeadingValue> {
     let lines = doc.heading_lines();
     doc.headings
         .iter()
@@ -1466,8 +1480,10 @@ fn extract_headings(doc: &Document, slug_style: SlugStyle) -> Vec<HeadingValue> 
             let content_end = doc.section_end(idx);
             let content_start = doc.body_start(idx).min(content_end);
 
-            let content = doc.content[content_start..content_end].trim().to_string();
-            let raw_md = doc.content[h.offset..content_end].to_string();
+            let body = &source[content_start..content_end];
+            let start = content_end - body.trim_start().len();
+            let content = SourceRange::new(source, start..start + body.trim().len());
+            let raw_md = SourceRange::new(source, h.offset..content_end);
 
             HeadingValue {
                 level: h.level as u8,
@@ -1485,13 +1501,13 @@ fn extract_headings(doc: &Document, slug_style: SlugStyle) -> Vec<HeadingValue> 
 
 /// Block-level elements extracted from a document, grouped by kind.
 #[derive(Default)]
-struct ExtractedBlocks {
-    code_blocks: Vec<CodeValue>,
-    images: Vec<ImageValue>,
-    tables: Vec<TableValue>,
-    lists: Vec<ListValue>,
-    paragraphs: Vec<ParagraphValue>,
-    blockquotes: Vec<BlockquoteValue>,
+pub struct ExtractedBlocks {
+    pub code_blocks: Vec<CodeValue>,
+    pub images: Vec<ImageValue>,
+    pub tables: Vec<TableValue>,
+    pub lists: Vec<ListValue>,
+    pub paragraphs: Vec<ParagraphValue>,
+    pub blockquotes: Vec<BlockquoteValue>,
 }
 
 /// Collects images carried as inline elements rather than standalone blocks.
@@ -1677,10 +1693,10 @@ const MAX_FRONTMATTER_ALIASES: usize = 64;
 /// the parser also took a `key: value` block between two `---` rules
 /// further down for frontmatter, over the real one if there was one, and
 /// missed the real one behind a byte order mark.
-fn extract_frontmatter(doc: &Document) -> Option<IndexMap<String, Value>> {
+fn extract_frontmatter(content: &str) -> Option<IndexMap<String, Value>> {
     use turbovault_parser::{ParseOptions, ParsedContent};
 
-    let block = &doc.content[crate::parser::frontmatter_range(&doc.content)?];
+    let block = &content[crate::parser::frontmatter_range(content)?];
     let block = block.strip_prefix('\u{feff}').unwrap_or(block);
     // TOML, between two `+++` lines as Hugo and Zola write it. It is front
     // matter to the rest of treemd, and was an empty object here.
@@ -2786,5 +2802,25 @@ fn main() {}
 
         assert_eq!(eval(md, r#"{a: 1} | has("a")"#)[0].to_text(), "true");
         assert_eq!(eval(md, "{a: 1, b: 2} | count")[0].to_text(), "2");
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+
+    #[test]
+    fn counting_headings_never_builds_unrelated_indexes() {
+        let doc = crate::parse_markdown("# Main\n## Sub\n[link](url)\n");
+        let mut engine = Engine::new(&doc);
+        let q = crate::query::parse(".h | count").unwrap();
+        assert_eq!(engine.execute(&q).unwrap()[0].to_text(), "2");
+        let ctx = &engine.context;
+        assert!(ctx.links.get().is_none());
+        assert!(ctx.blocks.get().is_none());
+        assert!(ctx.frontmatter.get().is_none());
+        assert!(ctx.reference_definitions.get().is_none());
+        assert!(Arc::ptr_eq(&ctx.raw_content, &ctx.document.content));
+        assert_eq!(ctx.headings[0].raw_md.as_ptr(), ctx.raw_content.as_ptr());
     }
 }

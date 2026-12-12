@@ -806,3 +806,21 @@ fn input_budget_applies_to_local_files() {
     assert_eq!(result.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&result.stderr).contains("3 byte limit"));
 }
+
+#[test]
+fn metadata_is_separate_from_body_selectors() {
+    for (delimiter, assignment) in [("---", "link: "), ("+++", "link = ")] {
+        let text = format!(
+            "{delimiter}\n{assignment}\"[skip](https://example.org)\"\n{delimiter}\n# Body\n[keep](example.md)\n```sh\nls\n```\n"
+        );
+        for (q, expected) in [
+            (".link | text", "keep"),
+            (".h | .link | text", "keep"),
+            (".code | .start_line", "6"),
+        ] {
+            let (out, err, code) = run_with_stdin(&["-q", q], &text);
+            assert_eq!(code, 0, "{q}: {err}");
+            assert_eq!(out.trim(), expected, "{q}");
+        }
+    }
+}

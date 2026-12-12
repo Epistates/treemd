@@ -539,7 +539,7 @@ fn fn_type(args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryError>
 fn fn_content(args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryError> {
     let input = args.first().unwrap_or(&Value::Null);
     match input {
-        Value::Heading(h) => Ok(vec![Value::String(h.content.clone())]),
+        Value::Heading(h) => Ok(vec![Value::String(h.content.to_string())]),
         _ => Ok(vec![Value::String(input.to_text())]),
     }
 }
@@ -547,7 +547,7 @@ fn fn_content(args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryErr
 fn fn_md(args: &[Value], _ctx: &EvalContext) -> Result<Vec<Value>, QueryError> {
     let input = args.first().unwrap_or(&Value::Null);
     match input {
-        Value::Heading(h) => Ok(vec![Value::String(h.raw_md.clone())]),
+        Value::Heading(h) => Ok(vec![Value::String(h.raw_md.to_string())]),
         _ => Ok(vec![Value::String(input.to_text())]),
     }
 }
@@ -586,7 +586,7 @@ fn fn_stats(args: &[Value], ctx: &EvalContext) -> Result<Vec<Value>, QueryError>
         "code_blocks".to_string(),
         Value::Number(ctx.code_blocks.len() as f64),
     );
-    obj.insert("links".to_string(), Value::Number(ctx.links.len() as f64));
+    obj.insert("links".to_string(), Value::Number(ctx.links().len() as f64));
     obj.insert("images".to_string(), Value::Number(ctx.images.len() as f64));
     obj.insert("tables".to_string(), Value::Number(ctx.tables.len() as f64));
     obj.insert("lists".to_string(), Value::Number(ctx.lists.len() as f64));
@@ -666,7 +666,7 @@ fn fn_types(args: &[Value], ctx: &EvalContext) -> Result<Vec<Value>, QueryError>
             Value::Link(l) => Some(l.link_type.as_str()),
             _ => None,
         },
-        ctx.links.iter().map(|l| l.link_type.as_str()),
+        ctx.links().iter().map(|l| l.link_type.as_str()),
     );
     // Sorted, so the same document always prints the same object.
     let mut counts = std::collections::BTreeMap::new();

@@ -198,7 +198,7 @@ impl Value {
                 .join("\n"),
             Value::Blockquote(b) => b.content.clone(),
             Value::Paragraph(p) => p.content.clone(),
-            Value::Document(d) => d.content.clone(),
+            Value::Document(d) => d.content.to_string(),
         }
     }
 
@@ -512,6 +512,36 @@ impl fmt::Display for ValueKind {
 // Element Value Types
 // ============================================================================
 
+/// A byte range in the shared source. Nested headings overlap without
+/// duplicating their bodies. Only explicit text projections allocate.
+#[derive(Clone)]
+pub struct SourceRange {
+    source: std::sync::Arc<str>,
+    range: std::ops::Range<usize>,
+}
+
+impl SourceRange {
+    pub(super) fn new(source: &std::sync::Arc<str>, range: std::ops::Range<usize>) -> Self {
+        Self {
+            source: source.clone(),
+            range,
+        }
+    }
+}
+
+impl std::ops::Deref for SourceRange {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.source[self.range.clone()]
+    }
+}
+
+impl fmt::Debug for SourceRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
 /// Heading element value.
 #[derive(Debug, Clone)]
 pub struct HeadingValue {
@@ -521,9 +551,9 @@ pub struct HeadingValue {
     pub line: usize,
     /// Body under this heading, subsections included, up to the next
     /// heading at the same or a shallower level
-    pub content: String,
+    pub content: SourceRange,
     /// Raw markdown of the entire section
-    pub raw_md: String,
+    pub raw_md: SourceRange,
     /// Index in the flat headings list (for navigation)
     pub index: usize,
     /// Anchor slug, in the engine's [`SlugStyle`](crate::parser::SlugStyle)
@@ -537,8 +567,8 @@ impl HeadingValue {
             "text" => Some(Value::String(self.text.clone())),
             "offset" => Some(Value::Number(self.offset as f64)),
             "line" => Some(Value::Number(self.line as f64)),
-            "content" => Some(Value::String(self.content.clone())),
-            "md" | "markdown" => Some(Value::String(self.raw_md.clone())),
+            "content" => Some(Value::String(self.content.to_string())),
+            "md" | "markdown" => Some(Value::String(self.raw_md.to_string())),
             "slug" => Some(Value::String(self.slug.clone())),
             _ => None,
         }
@@ -729,7 +759,7 @@ impl ParagraphValue {
 /// Document value (root).
 #[derive(Debug, Clone)]
 pub struct DocumentValue {
-    pub content: String,
+    pub content: std::sync::Arc<str>,
     pub heading_count: usize,
     pub word_count: usize,
 }
@@ -737,7 +767,7 @@ pub struct DocumentValue {
 impl DocumentValue {
     pub fn get_property(&self, name: &str) -> Option<Value> {
         match name {
-            "content" | "text" => Some(Value::String(self.content.clone())),
+            "content" | "text" => Some(Value::String(self.content.to_string())),
             // No `headings` alias: on the document `.headings` is the
             // heading selector, so the alias could never be reached.
             "heading_count" => Some(Value::Number(self.heading_count as f64)),

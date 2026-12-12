@@ -237,6 +237,7 @@ fn main() -> Result<()> {
 
     // Parse the markdown content
     let doc = parser::parse_markdown(&markdown_content);
+    drop(markdown_content);
 
     // Handle query mode
     if let Some(ref query_str) = args.query {
