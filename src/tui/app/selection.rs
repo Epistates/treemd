@@ -332,7 +332,10 @@ impl App {
     fn restore_selection_origin(&mut self, origin: SelectionOrigin, scroll: bool) {
         match origin.mode {
             AppMode::Interactive => {
-                self.interactive_state.current_index = origin.interactive_index;
+                // Never an index past the elements there are now.
+                self.interactive_state.current_index = origin
+                    .interactive_index
+                    .filter(|&index| index < self.interactive_state.elements.len());
                 self.mode = AppMode::Interactive;
             }
             AppMode::Normal => {
@@ -455,10 +458,10 @@ impl App {
 
         let moved = match motion {
             SelectionMotion::Left => {
-                if cursor.column > 0 {
+                if let Some(column) = view.step_column(cursor.row, cursor.column, false) {
                     TextPoint {
                         row: cursor.row,
-                        column: cursor.column - 1,
+                        column,
                     }
                 } else if cursor.row > first {
                     let row = cursor.row - 1;
@@ -471,11 +474,10 @@ impl App {
                 }
             }
             SelectionMotion::Right => {
-                let width = row_width(cursor.row);
-                if cursor.column + 1 < width {
+                if let Some(column) = view.step_column(cursor.row, cursor.column, true) {
                     TextPoint {
                         row: cursor.row,
-                        column: cursor.column + 1,
+                        column,
                     }
                 } else if cursor.row < last {
                     TextPoint {
@@ -588,6 +590,51 @@ mod tests {
 
         app.execute_action(Action::ExitMode);
         assert!(app.text_selection.is_none());
+    }
+
+    /// `l` and `h` move a character at a time, a wide one included, where
+    /// a cell at a time made the first press on 漢 seem to do nothing.
+    #[test]
+    fn keyboard_motion_steps_over_a_wide_character_at_once() {
+        let mut app = app_with("# A\n\n漢字ab\n");
+        draw(&mut app);
+        let row = (0..app.content_view.rows.len())
+            .find(|&row| app.content_view.rows[row].to_string().starts_with('漢'))
+            .unwrap();
+        app.content_scroll = row;
+        app.execute_action(Action::StartTextSelection);
+        app.execute_action(Action::TextSelectionLineStart);
+        assert_eq!(app.selected_text().as_deref(), Some("漢"));
+        app.execute_action(Action::TextSelectionRight);
+        assert_eq!(app.selected_text().as_deref(), Some("漢字"));
+        app.execute_action(Action::TextSelectionRight);
+        assert_eq!(app.selected_text().as_deref(), Some("漢字a"));
+        app.execute_action(Action::TextSelectionLeft);
+        assert_eq!(app.selected_text().as_deref(), Some("漢字"));
+    }
+
+    /// Without a fence or label row, the `→ ` marking the selected block is
+    /// drawn on its first line of code. It marks the block and is not copied.
+    #[test]
+    fn the_selected_element_marker_is_not_copied() {
+        for fences in [
+            crate::config::CodeFences::None,
+            crate::config::CodeFences::Label,
+        ] {
+            let mut app = app_with("# A\n\n```\nfoo bar\nbaz\n```\n");
+            app.code_fences = fences;
+            draw(&mut app);
+            app.enter_interactive_mode();
+            draw(&mut app);
+            app.execute_action(Action::StartTextSelection);
+            assert_eq!(
+                app.selected_text().as_deref(),
+                Some("foo bar"),
+                "{fences:?}"
+            );
+            app.execute_action(Action::TextSelectionDown);
+            assert_eq!(app.selected_text().as_deref(), Some("foo bar\nbaz"));
+        }
     }
 
     #[test]

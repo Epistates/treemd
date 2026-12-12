@@ -300,6 +300,12 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
         } else if changed_on_disk || (reload_deferred && !app.holds_unsaved_work()) {
             reload_deferred = false;
             {
+                // A selection names text the reload replaces. Let it go
+                // first, so a selection made in interactive mode returns
+                // there and has its elements indexed again below.
+                if app.mode == app::AppMode::TextSelection {
+                    app.cancel_text_selection();
+                }
                 // Save state before reload
                 let was_interactive = app.mode == app::AppMode::Interactive;
                 let saved_scroll = app.content_scroll;
