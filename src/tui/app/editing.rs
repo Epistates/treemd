@@ -1018,6 +1018,31 @@ mod save_tests {
     }
 
     #[test]
+    fn checkpoint_survives_interruption_and_save_as_is_exclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.md");
+        let mut app = App::new(
+            crate::parse_markdown("# A"),
+            "note.md".into(),
+            file.clone(),
+            Config::default(),
+            ColorMode::Rgb,
+            false,
+        );
+        let name = file.to_str().unwrap();
+        app.save_copy(name).unwrap();
+        assert!(app.save_copy(name).is_err());
+        let md = "# A\n\n| x | y |\n|---|---|\n| one | two |\n";
+        app.load_document(crate::parse_markdown(md), "note.md".into(), file);
+        app.select_outline_index(0);
+        edit_first_body_cell(&mut app, "new");
+        app.checkpoint_in(|| Ok(dir.path().to_owned())).unwrap();
+        let path = app.recovery.as_ref().unwrap().0.clone();
+        drop(app);
+        assert!(std::fs::read_to_string(path).unwrap().contains("new"));
+    }
+
+    #[test]
     fn oversized_replacement_is_refused() {
         let (dir, path, mut app) = file_app("# A");
         let file = std::fs::File::create(&path).unwrap();

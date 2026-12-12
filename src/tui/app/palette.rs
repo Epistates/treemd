@@ -6,6 +6,8 @@ use super::*;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CommandAction {
     SaveWidth,
+    SaveCopy,
+    Reload,
     SaveFile, // Save pending edits to file (:w)
     Undo,     // Undo last pending edit
     ToggleOutline,
@@ -308,6 +310,18 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         CommandAction::SaveFile,
     ),
     PaletteCommand::new(
+        "Save a copy",
+        &["saveas"],
+        "saveas PATH · create a new file",
+        CommandAction::SaveCopy,
+    ),
+    PaletteCommand::new(
+        "Reload from disk",
+        &["reload"],
+        "Reopen after saving or undoing edits",
+        CommandAction::Reload,
+    ),
+    PaletteCommand::new(
         "Undo edit",
         &["u", "undo"],
         "Undo last table cell edit",
@@ -360,6 +374,11 @@ impl App {
         // Lowercase once, pass to each command — saves N allocations per
         // keystroke where N = number of palette commands.
         let query_lower = self.command_palette.query.to_lowercase();
+        let query_lower = if query_lower.starts_with("saveas ") {
+            "saveas".to_string()
+        } else {
+            query_lower
+        };
         let mut matches: Vec<(usize, usize)> = PALETTE_COMMANDS
             .iter()
             .enumerate()
@@ -517,6 +536,30 @@ impl App {
                 } else {
                     self.expand_all();
                 }
+                ActionResult::Continue
+            }
+            CommandAction::SaveCopy => {
+                let path = query
+                    .split_once(' ')
+                    .filter(|(cmd, _)| cmd.eq_ignore_ascii_case("saveas"))
+                    .map_or("", |(_, path)| path.trim());
+                self.status_message = Some(match self.save_copy(path) {
+                    Ok(path) => format!("Saved a copy to {}", path.display()),
+                    Err(e) => format!("Copy failed: {e}"),
+                });
+                ActionResult::Continue
+            }
+            CommandAction::Reload => {
+                self.status_message = Some(if self.has_unsaved_changes() {
+                    "Save or undo pending edits before reloading".into()
+                } else if !self.current_file_path.is_absolute() {
+                    "Only local files can reload".into()
+                } else {
+                    match self.reload_current_file() {
+                        Ok(_) => "Up to date".into(),
+                        Err(e) => e,
+                    }
+                });
                 ActionResult::Continue
             }
             CommandAction::SaveFile => {

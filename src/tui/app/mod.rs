@@ -33,6 +33,7 @@ mod outline_popup;
 mod palette;
 mod search;
 mod selection;
+mod session;
 
 pub(crate) use selection::{SelectionMotion, SelectionOrigin};
 
@@ -172,7 +173,7 @@ impl TextInput {
     /// every change, so its query is kept short.
     fn max_len(self) -> usize {
         match self {
-            TextInput::CommandPalette => 32,
+            TextInput::CommandPalette => 4096,
             TextInput::CellEdit => usize::MAX,
             _ => 256,
         }
@@ -295,6 +296,7 @@ pub struct App {
     /// disk against this first, so an edit made elsewhere since then is not
     /// silently overwritten by the in-memory copy.
     disk_hash: u64,
+    recovery: Option<(PathBuf, u64)>,
     /// Where links may lead: the document's git work tree, or the directory
     /// treemd was opened on. Set when a document is opened deliberately (at
     /// startup or from the file picker), not when a link is followed.
@@ -602,6 +604,7 @@ impl App {
             pending_element_scroll: false,
             pending_scroll_restore: None,
             disk_hash,
+            recovery: None,
             link_root,
             links_in_view: Vec::new(),
             link_picker: LinkPickerState::default(),

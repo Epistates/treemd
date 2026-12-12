@@ -135,7 +135,14 @@ fn suspend_to_shell(terminal: &mut DefaultTerminal, mouse_captured: bool) -> Res
 /// Returns `Ok(())` on successful exit, or an error if something goes wrong.
 pub fn run(terminal: &mut DefaultTerminal, app: App) -> Result<()> {
     let mut app = app;
+    app.resume_position();
+    let result = event_loop(terminal, &mut app);
+    app.checkpoint();
+    app.remember_position();
+    result
+}
 
+fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
     // Handle startup file picker if needed (scans directory)
     if app.startup_needs_file_picker {
         app.enter_file_picker();
@@ -152,6 +159,7 @@ pub fn run(terminal: &mut DefaultTerminal, app: App) -> Result<()> {
     let mut reload_deferred = false;
 
     loop {
+        app.checkpoint();
         if signals::should_exit() {
             return Ok(());
         }
@@ -179,7 +187,7 @@ pub fn run(terminal: &mut DefaultTerminal, app: App) -> Result<()> {
                 terminal.backend_mut(),
                 crossterm::terminal::BeginSynchronizedUpdate
             )?;
-            let draw_result = terminal.draw(|frame| ui::render(frame, &mut app)).map(drop);
+            let draw_result = terminal.draw(|frame| ui::render(frame, app)).map(drop);
             crossterm::execute!(
                 terminal.backend_mut(),
                 crossterm::terminal::EndSynchronizedUpdate
@@ -357,10 +365,10 @@ pub fn run(terminal: &mut DefaultTerminal, app: App) -> Result<()> {
         if let Some(mouse) = event.as_mouse_event() {
             let prev_status = app.status_message.clone();
             let prev_status_time = app.status_message_time;
-            let (action, changed) = app::handle_mouse(&mut app, mouse);
+            let (action, changed) = app::handle_mouse(app, mouse);
             needs_redraw |= changed || action.is_some();
             if let Some(action) = action
-                && run_action(terminal, &mut app, action)?
+                && run_action(terminal, app, action)?
             {
                 return Ok(());
             }
@@ -392,7 +400,7 @@ pub fn run(terminal: &mut DefaultTerminal, app: App) -> Result<()> {
             let prev_status_time = app.status_message_time;
 
             // Handle text input modes separately - these need raw character input
-            let handled = handle_text_input(&mut app, key.code, key.modifiers);
+            let handled = handle_text_input(app, key.code, key.modifiers);
 
             if !handled {
                 // Handle vim-style count prefix (digits before motion commands)
@@ -422,7 +430,7 @@ pub fn run(terminal: &mut DefaultTerminal, app: App) -> Result<()> {
                 if !digit_handled {
                     // Try to get an action from the keybinding system
                     if let Some(action) = app.get_action_for_key(key.code, key.modifiers) {
-                        if run_action(terminal, &mut app, action)? {
+                        if run_action(terminal, app, action)? {
                             return Ok(());
                         }
                     } else {

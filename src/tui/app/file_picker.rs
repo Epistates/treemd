@@ -228,6 +228,7 @@ impl App {
             .to_string();
 
         self.load_document(document, filename, file_path);
+        self.resume_position();
         self.link_root = link_root_for(
             &self.current_file_path,
             self.config.security.trust_piped_documents,

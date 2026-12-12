@@ -543,6 +543,9 @@ impl App {
 
         // Load new document
         self.load_document(new_document, new_filename, absolute_path);
+        if anchor.is_none() {
+            self.resume_position();
+        }
 
         // Jump to anchor if specified
         if let Some(anchor_name) = anchor {
@@ -673,6 +676,7 @@ impl App {
     pub(super) fn load_document(&mut self, document: Document, filename: String, path: PathBuf) {
         // Signal file watcher if path changed
         if self.current_file_path != path {
+            self.remember_position();
             self.file_path_changed = true;
             // A filter over one document's headings says nothing of
             // another's, nor do its folds or its bookmark: kept, they
@@ -714,14 +718,13 @@ impl App {
 
         // Index interactive elements (links, images, etc.) even in normal mode
         // This allows inline images to render without entering interactive mode
-        let content = self.document.content.clone();
         use crate::parser::content::parse_content;
-        let blocks = parse_content(&content, 0);
+        let blocks = parse_content(&self.document.content, 0);
         self.index_interactive_elements(&blocks);
         self.populate_image_cache();
 
         // Detect LaTeX content for status hint
-        self.latex_detected = crate::tui::ui::util::contains_latex(&content);
+        self.latex_detected = crate::tui::ui::util::contains_latex(&self.document.content);
 
         if self.latex_filter_active() && !self.latex_hint_shown {
             self.latex_hint_shown = true;

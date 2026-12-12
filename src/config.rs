@@ -55,6 +55,15 @@ pub struct Config {
     /// What a document from outside may reach on this machine
     #[serde(default)]
     pub security: SecurityConfig,
+    #[serde(default)]
+    pub session: SessionConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionConfig {
+    pub recovery: bool,
+    pub remember_position: bool,
 }
 
 /// What a document from outside may reach on this machine.
