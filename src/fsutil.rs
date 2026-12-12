@@ -34,6 +34,12 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     write_checked(path, contents, None, |_| Ok(()))
 }
 
+/// Replace only the state entry itself. Never follow a final symlink,
+/// inherit a previous file's permissions or modify other hard links.
+pub(crate) fn replace_private(path: &Path, contents: &[u8]) -> io::Result<()> {
+    replace(path, contents, None, &|_| Ok(()))
+}
+
 /// Publish a complete new document without replacing a concurrent creation.
 pub(crate) fn create_new(path: &Path, contents: &[u8]) -> io::Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
@@ -249,6 +255,30 @@ fn has_other_links(_meta: &fs::Metadata) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn private_state_replaces_links_without_modifying_their_target() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original");
+        fs::write(&original, b"untouched").unwrap();
+        for name in ["symlink", "hardlink"] {
+            let entry = dir.path().join(name);
+            if name == "symlink" {
+                symlink(&original, &entry).unwrap();
+            } else {
+                fs::hard_link(&original, &entry).unwrap();
+            }
+            replace_private(&entry, b"state").unwrap();
+            assert_eq!(fs::read(&original).unwrap(), b"untouched");
+            assert_eq!(fs::read(&entry).unwrap(), b"state");
+            assert_eq!(
+                fs::metadata(&entry).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+    }
 
     #[test]
     fn streaming_validation_preserves_crlf_across_chunk_boundaries() {

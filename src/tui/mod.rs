@@ -160,8 +160,15 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
     // A change on disk that arrived while edits were pending.
     let mut reload_deferred = false;
 
+    // A failed checkpoint must not retry a full document write on every
+    // animation frame. Retry on the next edit, save, discard or exit.
+    let mut last_checkpoint = None;
     loop {
-        app.checkpoint();
+        let state = (app.document_revision, app.has_unsaved_changes());
+        if last_checkpoint != Some(state) {
+            app.checkpoint();
+            last_checkpoint = Some(state);
+        }
         if signals::should_exit() {
             return Ok(());
         }

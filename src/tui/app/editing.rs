@@ -1058,6 +1058,35 @@ mod save_tests {
     }
 
     #[test]
+    fn checkpoint_tracks_edits_and_retries_failed_cleanup() {
+        let (dir, _, mut app) = file_app("# A\n\n| a | b |\n|---|---|\n| one | 2 |\n");
+        let state = || Ok(dir.path().to_owned());
+        app.select_outline_index(0);
+        edit_first_body_cell(&mut app, "first");
+        app.checkpoint_in(state).unwrap();
+        let path = app.recovery.as_ref().unwrap().0.clone();
+        edit_first_body_cell(&mut app, "second");
+        app.checkpoint_in(state).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            app.document.content
+        );
+        app.undo_last_edit().unwrap();
+        app.checkpoint_in(state).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("first"));
+        app.save_pending_edits_to_file().unwrap();
+
+        // A directory in place of the draft makes remove_file fail even as root.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(app.checkpoint_in(state).is_err());
+        assert!(app.recovery.is_some());
+        std::fs::remove_dir(&path).unwrap();
+        app.checkpoint_in(state).unwrap();
+        assert!(app.recovery.is_none());
+    }
+
+    #[test]
     fn oversized_replacement_is_refused() {
         let (dir, path, mut app) = file_app("# A");
         let file = std::fs::File::create(&path).unwrap();

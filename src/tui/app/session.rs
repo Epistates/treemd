@@ -54,7 +54,7 @@ impl App {
             && let Ok(bytes) = serde_json::to_vec(&self.position())
             && bytes.len() <= 1024 * 1024
         {
-            let _ = crate::fsutil::write_atomic(&path, &bytes);
+            let _ = crate::fsutil::replace_private(&path, &bytes);
         }
     }
 
@@ -94,7 +94,7 @@ impl App {
             return;
         }
         if let Err(e) = self.checkpoint_in(state_dir) {
-            self.status_message = Some(format!("Recovery copy failed: {e}"));
+            self.set_status_message(&format!("Recovery copy failed: {e}"));
         }
     }
 
@@ -103,17 +103,24 @@ impl App {
         dir: impl FnOnce() -> io::Result<PathBuf>,
     ) -> io::Result<()> {
         if !self.has_unsaved_changes() {
-            if let Some((path, _)) = self.recovery.take() {
-                std::fs::remove_file(path)?;
+            if let Some((path, _)) = &self.recovery {
+                if let Err(error) = std::fs::remove_file(path)
+                    && error.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(error);
+                }
+                self.recovery = None;
             }
             return Ok(());
         }
         if !self.current_file_path.is_absolute() {
             return Ok(());
         }
-        if let Some((_, rev)) = &self.recovery
-            && *rev == self.document_revision
-        {
+        if let Some((path, rev)) = &mut self.recovery {
+            if *rev != self.document_revision {
+                crate::fsutil::replace_private(path, self.document.content.as_bytes())?;
+                *rev = self.document_revision;
+            }
             return Ok(());
         }
         let dir = dir()?.join("recovery");
@@ -124,12 +131,7 @@ impl App {
             .tempfile_in(&dir)?;
         std::io::Write::write_all(&mut temp, self.document.content.as_bytes())?;
         temp.as_file().sync_all()?;
-        let path = if let Some((path, _)) = &self.recovery {
-            temp.persist(path)?;
-            path.clone()
-        } else {
-            temp.keep().map_err(|e| e.error)?.1
-        };
+        let path = temp.keep().map_err(|e| e.error)?.1;
         self.recovery = Some((path, self.document_revision));
         Ok(())
     }
