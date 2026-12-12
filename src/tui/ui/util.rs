@@ -6,6 +6,7 @@ use crate::parser::output::Alignment;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const HALFWIDTH_KATAKANA_VOICED_SOUND_MARK: char = '\u{FF9E}';
@@ -46,14 +47,17 @@ fn terminal_char_width(c: char) -> usize {
 /// `…` when its start had to go. For a field being typed in, where the end
 /// is where the cursor is.
 pub fn tail_with_ellipsis(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
     if terminal_width(text) <= max_width {
         return text.to_string();
     }
     let room = max_width.saturating_sub(1);
     let mut width = 0;
     let mut start = text.len();
-    for (at, c) in text.char_indices().rev() {
-        let c_width = terminal_char_width(c);
+    for (at, c) in text.grapheme_indices(true).rev() {
+        let c_width = terminal_width(c);
         if width + c_width > room {
             break;
         }
@@ -67,19 +71,22 @@ pub fn tail_with_ellipsis(text: &str, max_width: usize) -> String {
 /// truncation occurs. Width-aware (CJK, emoji) and never slices inside a
 /// multi-byte character.
 pub fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
     if terminal_width(text) <= max_width {
         return text.to_string();
     }
     let budget = max_width.saturating_sub(1); // reserve one column for '…'
     let mut width = 0usize;
     let mut out = String::new();
-    for c in text.chars() {
-        let w = terminal_char_width(c);
+    for c in text.graphemes(true) {
+        let w = terminal_width(c);
         if width + w > budget {
             break;
         }
         width += w;
-        out.push(c);
+        out.push_str(c);
     }
     out.push('…');
     out

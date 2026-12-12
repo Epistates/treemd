@@ -91,7 +91,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         // shares, the second was 100 less the first, which a width past
         // 100 in the config took below zero.
         let [outline, content] = content_area.layout(&Layout::horizontal([
-            Constraint::Percentage(app.outline_width),
+            Constraint::Length(
+                ((u32::from(content_area.width) * u32::from(app.outline_width) / 100) as u16)
+                    .clamp(MIN_OUTLINE_WIDTH, content_area.width - MIN_CONTENT_WIDTH),
+            ),
             Constraint::Fill(1),
         ]));
         targets.add(outline, Target::Pane(Focus::Outline));
@@ -382,11 +385,32 @@ fn render_outline(frame: &mut Frame, app: &mut App, area: Rect, targets: &mut Ta
         None
     };
 
+    // Every outline item occupies one row. Keep the absolute offset for
+    // mouse hit testing and give ratatui just the visible rows.
+    let height = usize::from(area.height.saturating_sub(2));
+    let width = usize::from(area.width.saturating_sub(3));
+    let padding = 2.min(height.saturating_sub(1) / 2);
+    let mut first = app.outline_state.offset();
+    if let Some(i) = app.outline_state.selected() {
+        first = first
+            .min(i.saturating_sub(padding))
+            .max((i + padding + 1).saturating_sub(height));
+    }
+    first = first.min(app.outline_items.len().saturating_sub(height));
+    *app.outline_state.offset_mut() = first;
+    let mut window = ratatui::widgets::ListState::default().with_selected(
+        app.outline_state
+            .selected()
+            .and_then(|i| i.checked_sub(first)),
+    );
+    let indent_width = |level: usize| (2 * level.saturating_sub(1)).min(width.saturating_sub(14));
     let items: Vec<ListItem> = app
         .outline_items
         .iter()
+        .skip(first)
+        .take(height)
         .map(|item| {
-            let indent = "  ".repeat(item.level.saturating_sub(1));
+            let indent = " ".repeat(indent_width(item.level));
 
             // Show expand/collapse indicator if heading has children
             let expand_indicator = if item.has_children {
@@ -405,7 +429,7 @@ fn render_outline(frame: &mut Frame, app: &mut App, area: Rect, targets: &mut Ta
             // Build prefix (indent + indicators + optional #'s)
             let prefix_text = if item.text == DOCUMENT_OVERVIEW {
                 format!("{}{}{}📄 ", indent, expand_indicator, bookmark_indicator)
-            } else if app.show_heading_markers {
+            } else if app.show_heading_markers && width >= indent.len() + item.level + 16 {
                 let hashes = "#".repeat(item.level);
                 format!(
                     "{}{}{}{} ",
@@ -416,9 +440,13 @@ fn render_outline(frame: &mut Frame, app: &mut App, area: Rect, targets: &mut Ta
             };
 
             // Build line with search highlighting using shared utility
+            let text = util::truncate_with_ellipsis(
+                &item.text,
+                width.saturating_sub(util::terminal_width(&prefix_text)),
+            );
             let line = build_highlighted_line(
                 vec![Span::styled(prefix_text, base_style)],
-                &item.text,
+                &text,
                 search_query,
                 base_style,
                 theme.search_match_style(),
@@ -442,7 +470,7 @@ fn render_outline(frame: &mut Frame, app: &mut App, area: Rect, targets: &mut Ta
 
     let overflows = app.outline_items.len() > usize::from(area.height.saturating_sub(2));
     let theme = theme.clone();
-    frame.render_stateful_widget(list, area, &mut app.outline_state);
+    frame.render_stateful_widget(list, area, &mut window);
     // The outline scrolls by its selection, which is where its thumb is.
     if overflows {
         render_pane_scrollbar(
@@ -474,7 +502,7 @@ fn render_outline(frame: &mut Frame, app: &mut App, area: Rect, targets: &mut Ta
         targets.add(line, Target::Heading(index));
         if item.has_children && item.heading_index.is_some() {
             // Past the selection bar and the indent.
-            let indent = 1 + 2 * item.level.saturating_sub(1) as u16;
+            let indent = 1 + indent_width(item.level) as u16;
             let arrow = Rect {
                 x: line.x.saturating_add(indent),
                 width: 2,
@@ -1125,6 +1153,9 @@ fn breadcrumb(app: &App) -> Option<String> {
             path.push(heading.text.as_str());
             level = heading.level;
         }
+        if level == 1 {
+            break;
+        }
     }
     path.reverse();
     Some(path.join(" › "))
@@ -1268,6 +1299,17 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     let right_width = (right.width() as u16).min(area.width / 2);
     let [left_area, right_area] =
         Layout::horizontal([Constraint::Min(0), Constraint::Length(right_width)]).areas(area);
+    if app.mode == AppMode::Normal
+        && app.status_message.is_none()
+        && app.hovered_element().is_none()
+        && let Some((context, prefix)) = left.split_last_mut()
+    {
+        let room =
+            usize::from(left_area.width).saturating_sub(prefix.iter().map(Span::width).sum());
+        if context.width() > room {
+            context.content = util::tail_with_ellipsis(&context.content, room).into();
+        }
+    }
     frame.render_widget(Paragraph::new(Line::from(left)).style(bar), left_area);
     frame.render_widget(Paragraph::new(right.right_aligned()).style(bar), right_area);
 }

@@ -348,3 +348,41 @@ fn screenshots() {
         std::fs::write(file, shot(&mut app, 60, 20)).unwrap();
     }
 }
+
+#[test]
+fn compact_layout_preserves_the_selected_title_and_whole_aliases() {
+    use crate::keybindings::Action;
+    let draw = |app: &mut App| {
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        terminal.draw(|frame| render(frame, app)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks(60)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+    };
+    for mode in [ColorMode::Mono, ColorMode::Indexed256, ColorMode::Rgb] {
+        let mut app = app_in(ThemeName::OceanDark, mode);
+        let rows = draw(&mut app);
+        assert!(rows[3].contains("Features"), "{rows:?}");
+        assert!(rows[4].contains("Navigation"), "{rows:?}");
+        assert!(rows[18].contains("treemd › Features"), "{rows:?}");
+        app.execute_action(Action::OpenCommandPalette);
+        let rows = draw(&mut app);
+        let toggle = rows
+            .iter()
+            .find(|row| row.contains("Toggle outline"))
+            .unwrap();
+        assert!(!toggle.contains("sideb"), "{toggle}");
+    }
+}
+
+#[test]
+fn truncation_keeps_graphemes_intact() {
+    use super::util::{tail_with_ellipsis, truncate_with_ellipsis};
+    assert_eq!(truncate_with_ellipsis("👩‍💻 ab", 3), "👩‍💻…");
+    assert_eq!(tail_with_ellipsis("ab 👩‍💻", 3), "…👩‍💻");
+    assert_eq!(truncate_with_ellipsis("中", 0), "");
+}

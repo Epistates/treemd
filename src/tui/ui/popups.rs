@@ -599,12 +599,19 @@ pub fn render_command_palette(frame: &mut Frame, app: &App, targets: &mut Target
         .iter()
         .map(|&index| {
             let command = &PALETTE_COMMANDS[index];
-            let mut spans = vec![Span::raw(command.name)];
+            let room = usize::from(list_area.width.saturating_sub(2));
+            let mut spans = vec![Span::raw(super::util::truncate_with_ellipsis(
+                command.name,
+                room,
+            ))];
             if !command.aliases.is_empty() {
                 // A few are enough to show what to type; Collapse level has
                 // one per level.
                 let aliases: Vec<&str> = command.aliases.iter().take(3).copied().collect();
-                spans.push(Span::styled(format!("  {}", aliases.join(", ")), muted));
+                let suffix = format!("  {}", aliases.join(", "));
+                if spans[0].width() + super::util::terminal_width(&suffix) <= room {
+                    spans.push(Span::styled(suffix, muted));
+                }
             }
             ListItem::new(Line::from(spans))
         })
