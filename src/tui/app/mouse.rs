@@ -268,19 +268,25 @@ fn press(app: &mut App, at: Position, eager: bool) -> Option<Action> {
     // The panes take clicks while the keys go to them, or to an element in
     // the text.
     match app.current_keybinding_mode() {
-        KeybindingMode::Normal
-        | KeybindingMode::Search
-        | KeybindingMode::DocSearch
-        | KeybindingMode::TextSelection => {}
-        KeybindingMode::Interactive | KeybindingMode::InteractiveTable => {
+        KeybindingMode::Normal | KeybindingMode::Search | KeybindingMode::DocSearch => {}
+        KeybindingMode::TextSelection
+        | KeybindingMode::Interactive
+        | KeybindingMode::InteractiveTable => {
             // Anything in the outline is another section, with other
-            // elements, so the selected one is let go of first.
+            // elements, so a selection in progress and the selected element
+            // are let go of first. Kept, the selection went back to the old
+            // section's element index in the new section.
             let in_text = matches!(
                 target,
                 Target::Text | Target::Pane(Focus::Content) | Target::Scrollbar(Focus::Content)
             );
             if !in_text {
-                app.exit_interactive_mode();
+                if app.mode == AppMode::TextSelection {
+                    app.cancel_text_selection();
+                }
+                if app.mode == AppMode::Interactive {
+                    app.exit_interactive_mode();
+                }
             }
         }
         _ => return None,
@@ -1096,6 +1102,30 @@ mod tests {
         app.exit_interactive_mode();
         click(&mut app, "here");
         assert_eq!(app.mode, AppMode::Normal);
+    }
+
+    /// A selection begun on an interactive element went back to that
+    /// element's index when a heading click changed the section, so Enter
+    /// acted on another section's element, or on none.
+    #[test]
+    fn a_heading_click_during_a_selection_lets_both_go() {
+        let mut app =
+            app_with("# Alpha\n\n[x](a.md) [y](b.md) [z](c.md)\n\n# Bravo\n\nplain text\n");
+        app.select_outline_index(0);
+        draw(&mut app);
+        app.enter_interactive_mode();
+        let _ = app.execute_action(Action::InteractiveNext);
+        let _ = app.execute_action(Action::InteractiveNext);
+        assert_eq!(app.interactive_state.current_index, Some(2));
+        let _ = app.execute_action(Action::StartTextSelection);
+        assert_eq!(app.mode, AppMode::TextSelection);
+
+        click(&mut app, "Bravo");
+        draw(&mut app);
+        assert_eq!(app.selected_heading_text(), Some("Bravo"));
+        assert_eq!(app.mode, AppMode::Normal);
+        assert!(app.text_selection.is_none());
+        assert_eq!(app.interactive_state.current_index, None);
     }
 
     /// In the outline popup a click previews a heading and a second one

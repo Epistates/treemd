@@ -110,7 +110,13 @@ pub struct Rendered {
     pub regions: Vec<Region>,
     /// Each top-level heading drawn: its line, its level and its anchor.
     pub headings: Vec<(usize, usize, Option<String>)>,
+    /// The style of the `→ ` drawn before the selected element. It marks the
+    /// element, and is not part of its text.
+    pub marker_style: Option<Style>,
 }
+
+/// The selected element's marker as the renderer draws it.
+const MARKER: &str = "→ ";
 
 /// Where the renderer drew an interactive element, in its own lines.
 ///
@@ -256,6 +262,9 @@ pub struct ContentView {
     /// Where each rendered line's text ends, before the invisible padding a
     /// code block paints its background with.
     content_end: Vec<usize>,
+    /// The bytes of the selected element's `→ ` marker, by line. Copied text
+    /// leaves them out.
+    markers: Vec<(usize, Range<usize>)>,
 }
 
 impl ContentView {
@@ -278,6 +287,7 @@ impl ContentView {
             block_lines,
             regions,
             headings,
+            marker_style,
         } = rendered;
         let mut view = Self {
             width,
@@ -305,6 +315,19 @@ impl ContentView {
                 offset
             })
             .collect();
+
+        if let Some(style) = marker_style {
+            for (index, line) in lines.iter().enumerate() {
+                let mut offset = 0;
+                for span in &line.spans {
+                    if span.content == MARKER && span.style == style {
+                        view.markers.push((index, offset..offset + MARKER.len()));
+                        break;
+                    }
+                    offset += span.content.len();
+                }
+            }
+        }
 
         // The regions inside a line are placed as the line is wrapped, which
         // is the only time its cells are known.
@@ -504,6 +527,19 @@ impl ContentView {
         })
     }
 
+    /// The column of the character after, or before, the one at `column`
+    /// of `row`, so a wide character is one step and not two. `None` at
+    /// the row's end, or its start.
+    pub fn step_column(&self, row: usize, column: usize, forward: bool) -> Option<usize> {
+        let base = *self.row_column.get(row)?;
+        let mut starts = self.row_cells(row).map(|(_, at, _)| at - base);
+        if forward {
+            starts.find(|&start| start > column)
+        } else {
+            starts.take_while(|&start| start < column).last()
+        }
+    }
+
     /// The cells of `selection` on each row of `visible`, for drawing.
     ///
     /// Line selections cover the whole pane so a blank line still shows as
@@ -593,8 +629,17 @@ impl ContentView {
             {
                 out.push('\n');
             }
-            if let Some(slice) = text.get(from..to.max(from)) {
-                out.push_str(slice);
+            let to = to.max(from);
+            match self
+                .markers
+                .iter()
+                .find(|(at, marker)| *at == line && from < marker.end && marker.start < to)
+            {
+                Some((_, marker)) => {
+                    out.push_str(text.get(from..marker.start.max(from)).unwrap_or(""));
+                    out.push_str(text.get(marker.end.min(to)..to).unwrap_or(""));
+                }
+                None => out.push_str(text.get(from..to).unwrap_or("")),
             }
             previous_line = Some(line);
         }
@@ -847,7 +892,10 @@ fn wrap_line(line: Line<'static>, width: u16, marks: &[Range<usize>]) -> Wrapped
             cells[start].offset,
             column - tab_spaces,
         ));
-        column += cells[start..end].iter().map(|cell| cell.width).sum::<usize>();
+        column += cells[start..end]
+            .iter()
+            .map(|cell| cell.width)
+            .sum::<usize>();
         start = end;
     }
     (rows, placed)

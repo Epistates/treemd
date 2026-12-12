@@ -2516,6 +2516,7 @@ fn render_markdown_with_blocks(
         block_lines,
         regions,
         headings,
+        marker_style: Some(theme.marker_style()),
     }
 }
 
