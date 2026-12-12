@@ -832,51 +832,43 @@ impl App {
 
     /// Confirm file creation and open the new file
     pub fn confirm_file_create(&mut self) -> Result<(), String> {
-        if let Some(path) = self.pending_file_create.take() {
-            // Create parent directories if needed
-            if let Some(parent) = path.parent()
-                && !parent.exists()
-            {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed to create directory: {}", e))?;
+        let Some(path) = self.pending_file_create.take() else {
+            return Ok(());
+        };
+        self.pending_file_create_message = None;
+        self.leave_dialog();
+
+        // A leading slash means the document's link root, even when the
+        // current file is several directories below it.
+        let relative = path
+            .strip_prefix(&self.link_root)
+            .map_err(|_| "Destination is outside the document tree")?;
+        let relative = relative.to_owned();
+        let link = PathBuf::from("/").join(&relative);
+        if self.confine_link_path(&link)? != path {
+            return Err("Destination changed while waiting for confirmation".into());
+        }
+        let parent = path.parent().ok_or("Missing destination directory")?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create directory: {e}"))?;
+        if parent.canonicalize().ok().as_deref() != Some(parent) {
+            return Err("Destination directory changed".into());
+        }
+        let filename = path
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or("untitled");
+        match crate::fsutil::create_new(&path, format!("# {filename}\n\n").as_bytes()) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err("File already exists. Follow the link again to open it".into());
             }
-
-            // Create the file with default content
-            let filename = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("untitled");
-            let default_content = format!("# {}\n\n", filename);
-
-            std::fs::write(&path, &default_content)
-                .map_err(|e| format!("Failed to create file: {}", e))?;
-
-            self.pending_file_create_message = None;
-            self.mode = AppMode::Normal;
-
-            // Load the newly created file via its path relative to the
-            // current document's directory — using only the file name here
-            // would resolve to the wrong directory for wikilinks like
-            // [[diary/notes]]
-            let current_dir = self
-                .current_file_path
-                .parent()
-                .map(PathBuf::from)
-                .unwrap_or_default();
-            let relative_path = path
-                .strip_prefix(&current_dir)
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| path.clone());
-
-            self.load_file(&relative_path, None)?;
-            // With edits unsaved, opening it has just asked about them.
-            // Going on from here closed that question unanswered, and said
-            // the file was opened when it had not been.
-            if self.mode == AppMode::ConfirmSaveBeforeNav {
-                self.status_message = Some(format!("✓ Created {}", relative_path.display()));
-                return Ok(());
-            }
-            self.status_message = Some(format!("✓ Created and opened {}", relative_path.display()));
+            Err(e) => return Err(format!("Failed to create file: {e}")),
+        }
+        self.load_file(&link, None)?;
+        if self.mode == AppMode::ConfirmSaveBeforeNav {
+            self.status_message = Some(format!("✓ Created {}", relative.display()));
+        } else if self.current_file_path == path {
+            self.status_message = Some(format!("✓ Created and opened {}", relative.display()));
             self.exit_link_follow_mode();
         }
         Ok(())
@@ -920,6 +912,27 @@ mod link_boundary_tests {
             ColorMode::Rgb,
             false,
         )
+    }
+
+    #[test]
+    fn create_rechecks_destination_and_opens_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        let mut app = app_in(&root.join("docs"));
+        app.load_file(Path::new("../other.md"), None).unwrap();
+        std::fs::write(root.join("other.md"), "external").unwrap();
+        assert!(app.confirm_file_create().is_err());
+        assert_eq!(
+            std::fs::read_to_string(root.join("other.md")).unwrap(),
+            "external"
+        );
+        assert_ne!(app.mode, AppMode::ConfirmFileCreate);
+        app.load_file(Path::new("../new.md"), None).unwrap();
+        app.confirm_file_create().unwrap();
+        assert_eq!(app.current_file_path, root.join("new.md"));
+        assert!(app.pending_file_create.is_none());
     }
 
     #[test]

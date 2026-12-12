@@ -153,14 +153,7 @@ pub enum PendingNavigation {
     OpenPicked(PathBuf),
 }
 
-/// Fingerprint of a file's bytes, compared within one session only, so
-/// `DefaultHasher` being unstable across Rust releases does not matter.
-fn content_hash(bytes: &[u8]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    hasher.finish()
-}
+use crate::fsutil::content_hash;
 
 /// A high-level edit applied to whichever text-input field is active.
 /// A one-line text field that typed keys can go to.
@@ -286,7 +279,6 @@ pub struct App {
     pub count_prefix: Option<usize>,
     pub current_file_path: PathBuf, // Path to current file for resolving relative links
     pub file_path_changed: bool,    // Flag to signal file watcher needs update
-    pub suppress_file_watch: bool,  // Skip next file watch check (after internal save)
     /// The displayed text, rendered lines and wrapped rows of the content
     /// pane, each kept until something it was built from changes.
     pub(crate) content_cache: crate::tui::content_view::ContentCache,
@@ -605,7 +597,6 @@ impl App {
             count_prefix: None,
             current_file_path: file_path,
             file_path_changed: false,
-            suppress_file_watch: false,
             content_cache: Default::default(),
             content_view: Default::default(),
             pending_element_scroll: false,

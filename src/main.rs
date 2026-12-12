@@ -492,22 +492,23 @@ fn fetch_remote(spec: &str) -> Result<String, String> {
         // ureq's limit counts the bytes received, before decompression, so
         // a 40 KB gzip body expanding to gigabytes passed it. The text is
         // held to the same size after decoding.
-        const MAX_FETCH_BYTES: u64 = 10 * 1024 * 1024;
+        let max_fetch_bytes =
+            (treemd::input::input_limit().map_err(|e| e.to_string())? as u64).min(10 * 1024 * 1024);
         let mut text = String::new();
         std::io::Read::read_to_string(
             &mut std::io::Read::take(
                 response
                     .body_mut()
                     .with_config()
-                    .limit(MAX_FETCH_BYTES)
+                    .limit(max_fetch_bytes)
                     .reader(),
-                MAX_FETCH_BYTES + 1,
+                max_fetch_bytes + 1,
             ),
             &mut text,
         )
         .map_err(|e| format!("Failed to read response from {}: {}", url, e))?;
-        if text.len() as u64 > MAX_FETCH_BYTES {
-            return Err(format!("{url} is larger than the 10 MB limit"));
+        if text.len() as u64 > max_fetch_bytes {
+            return Err(format!("{url} exceeds {max_fetch_bytes} bytes"));
         }
         Ok(text)
     };

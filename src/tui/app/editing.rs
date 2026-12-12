@@ -22,6 +22,10 @@ pub struct PendingEdit {
 }
 
 impl App {
+    pub(crate) fn disk_matches_baseline(&self) -> bool {
+        crate::fsutil::unchanged(&self.current_file_path, self.disk_hash)
+    }
+
     /// Whether there are table edits not yet written to the file.
     pub fn has_unsaved_changes(&self) -> bool {
         !self.pending_edits.is_empty()
@@ -127,12 +131,11 @@ impl App {
         // The file gets the checkbox from the last saved state; the table
         // edits stay pending and can still be undone or saved explicitly.
         let pending_count = self.pending_edits.len();
-        let to_write = if pending_count == 0 {
-            new_content.clone()
+        if pending_count == 0 {
+            self.write_document(&new_content)?;
         } else {
-            self.content_without_pending_edits(&new_content)?
-        };
-        self.write_document(&to_write)?;
+            self.write_document(&self.content_without_pending_edits(&new_content)?)?;
+        }
 
         // Keep the scroll, section and interactive selection across the
         // reparse. Unlike a reload, this must not replace the in-memory
@@ -192,10 +195,6 @@ impl App {
                 .get(i)
                 .and_then(|item| item.heading_index)
         });
-
-        // Suppress file watcher for this save - we already reloaded internally
-        // Without this, file watcher detects our save and triggers a second reload
-        self.suppress_file_watch = true;
 
         let new_state = if checked { "unchecked" } else { "checked" };
         let note = if filter_cleared {
@@ -437,27 +436,7 @@ impl App {
         if !(path.is_absolute() && path.is_file()) {
             return Err("Not a file on disk, so there is nowhere to save".to_string());
         }
-        let on_disk = std::fs::read(&path).map_err(|e| format!("Failed to read file: {e}"))?;
-        // Its lone `\r` line endings were read as `\n`, and writing that
-        // back would change every line ending in the file.
-        if crate::parser::has_lone_cr(&on_disk) {
-            return Err(format!(
-                "{} ends its lines with a bare CR (classic Mac); \
-                 treemd shows it but does not save edits to it",
-                self.filename
-            ));
-        }
-        if content_hash(&on_disk) != self.disk_hash {
-            return Err(format!(
-                "{} changed on disk since it was opened; not saving over it. \
-                 Undo the edit, or reopen the file to see the change",
-                self.filename
-            ));
-        }
-
-        // Our own write is not news to the watcher.
-        self.suppress_file_watch = true;
-        crate::fsutil::write_atomic(&path, content.as_bytes())
+        crate::fsutil::save_document(&path, content.as_bytes(), self.disk_hash)
             .map_err(|e| format!("Failed to save file: {e}"))?;
         self.disk_hash = content_hash(content.as_bytes());
         Ok(())
@@ -1036,5 +1015,24 @@ mod save_tests {
         assert_eq!(app.mode, AppMode::ConfirmSaveBeforeNav);
         assert!(app.pending_navigation.is_some());
         assert_eq!(app.current_file_path, path, "not opened yet");
+    }
+
+    #[test]
+    fn oversized_replacement_is_refused() {
+        let (dir, path, mut app) = file_app("# A");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(101 * 1024 * 1024).unwrap();
+        assert!(app.write_document("new").unwrap_err().contains("too large"));
+        assert_eq!(file.metadata().unwrap().len(), 101 * 1024 * 1024);
+        drop(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_writer_keeps_the_lock() {
+        let (_dir, path, mut app) = file_app("# A");
+        let file = std::fs::File::open(path).unwrap();
+        file.try_lock().unwrap();
+        assert!(app.write_document("new").unwrap_err().contains("lock"));
     }
 }

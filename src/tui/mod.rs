@@ -265,17 +265,10 @@ pub fn run(terminal: &mut DefaultTerminal, app: App) -> Result<()> {
         // Check the file watcher every iteration, regardless of whether there
         // was a keyboard event. Otherwise a debounced reload could stall
         // behind a stream of keypresses indefinitely.
-        let changed_on_disk = if app.suppress_file_watch {
-            app.suppress_file_watch = false;
-            if let Some(ref mut watcher) = file_watcher {
-                watcher.check_for_changes(); // Drain events, ignore result
-            }
-            false
-        } else {
-            file_watcher
-                .as_mut()
-                .is_some_and(|watcher| watcher.check_for_changes())
-        };
+        let changed_on_disk = file_watcher
+            .as_mut()
+            .is_some_and(|watcher| watcher.check_for_changes())
+            && (!app.holds_unsaved_work() || !app.disk_matches_baseline());
         if changed_on_disk && app.holds_unsaved_work() {
             // Never clobber buffered edits with an external reload. It is
             // remembered and runs once they are saved or undone; dropped,

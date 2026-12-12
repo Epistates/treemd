@@ -9,6 +9,25 @@ use std::path::Path;
 /// Maximum input size (100 MB) - prevents memory exhaustion attacks
 const MAX_INPUT_SIZE: usize = 100 * 1024 * 1024;
 
+/// An operator can lower the limit for untrusted inputs. Invalid settings
+/// fail closed, and cannot raise the built-in ceiling.
+pub fn input_limit() -> Result<usize, InputError> {
+    let Some(setting) = std::env::var_os("TREEMD_MAX_INPUT_BYTES") else {
+        return Ok(MAX_INPUT_SIZE);
+    };
+    setting
+        .to_str()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0 && n <= MAX_INPUT_SIZE)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TREEMD_MAX_INPUT_BYTES must be between 1 and 104857600",
+            )
+            .into()
+        })
+}
+
 /// Maximum line size (10 MB) - prevents single-line attacks
 const MAX_LINE_SIZE: usize = 10 * 1024 * 1024;
 
@@ -42,8 +61,8 @@ impl std::fmt::Display for InputError {
             InputError::InputTooLarge(_) => {
                 write!(
                     f,
-                    "Input too large: over the {} MB limit",
-                    MAX_INPUT_SIZE / (1024 * 1024)
+                    "Input too large: over the {} byte limit",
+                    input_limit().unwrap_or(MAX_INPUT_SIZE)
                 )
             }
             InputError::LineTooLong(size) => {
@@ -142,11 +161,9 @@ pub fn is_stdin_piped() -> bool {
 fn read_capped(reader: impl Read) -> Result<String, InputError> {
     let mut bytes = Vec::new();
     reader
-        .take(MAX_INPUT_SIZE as u64 + 1)
+        .take(input_limit()? as u64 + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_INPUT_SIZE {
-        return Err(InputError::InputTooLarge(bytes.len()));
-    }
+    check_size(bytes.len() as u64)?;
     String::from_utf8(bytes).map_err(|_| InputError::Utf8Error)
 }
 
@@ -158,13 +175,17 @@ fn read_capped(reader: impl Read) -> Result<String, InputError> {
 pub fn read_file(path: &Path) -> Result<String, InputError> {
     // A regular file says how big it is, so a huge one is refused without
     // reading any of it.
-    let size = std::fs::metadata(path)?.len();
-    if size > MAX_INPUT_SIZE as u64 {
+    check_size(std::fs::metadata(path)?.len())?;
+    read_capped(std::fs::File::open(path)?)
+}
+
+pub(crate) fn check_size(size: u64) -> Result<(), InputError> {
+    if size > input_limit()? as u64 {
         return Err(InputError::InputTooLarge(
             usize::try_from(size).unwrap_or(usize::MAX),
         ));
     }
-    read_capped(std::fs::File::open(path)?)
+    Ok(())
 }
 
 /// Read input from stdin, within the size limits.

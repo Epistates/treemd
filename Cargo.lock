@@ -3162,6 +3162,7 @@ dependencies = [
  "ratatui-image",
  "regex",
  "resvg",
+ "same-file",
  "serde",
  "serde_json",
  "signal-hook 0.4.6",

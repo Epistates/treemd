@@ -85,6 +85,7 @@ open = "5.4"
 
 # Atomic file operations
 tempfile = "3.27"
+same-file = "1"
 
 # Configuration persistence
 dirs = "7.0"

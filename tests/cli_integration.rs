@@ -795,3 +795,14 @@ fn links_with_other_schemes_are_external() {
     assert_eq!(code, 0);
     assert_eq!(stdout.trim(), "3");
 }
+
+#[test]
+fn input_budget_applies_to_local_files() {
+    let result = Command::new(bin())
+        .env("TREEMD_MAX_INPUT_BYTES", "3")
+        .args(["-l", "README.md"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("3 byte limit"));
+}

@@ -1,7 +1,8 @@
 //! Writing a user's file in place.
 
 use std::fs;
-use std::io::{self, Write};
+use std::hash::Hasher;
+use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 
 /// Replace the file at `path` with `contents`, all at once, keeping what the
@@ -30,6 +31,113 @@ use std::path::Path;
 ///   directory or a file bind-mounted on its own into a container, where the
 ///   temporary file cannot be made or the rename fails across mounts.
 pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_checked(path, contents, None, |_| Ok(()))
+}
+
+/// Publish a complete new document without replacing a concurrent creation.
+pub(crate) fn create_new(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    temp.write_all(contents)?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(path).map_err(|e| e.error)?;
+    sync_parent(path);
+    Ok(())
+}
+
+fn sync_parent(path: &Path) {
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    ) {
+        let _ = dir.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+const CHUNK: usize = 64 * 1024;
+
+/// Use identical chunk boundaries for in-memory bytes and file reads.
+/// Fingerprints are local change detectors, never authentication tokens.
+pub(crate) fn content_hash(bytes: &[u8]) -> u64 {
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    for chunk in bytes.chunks(CHUNK) {
+        hash.write(chunk);
+    }
+    hash.finish()
+}
+
+fn validate_bytes(mut file: &fs::File, expected: u64) -> io::Result<()> {
+    let size = file.metadata()?.len();
+    crate::input::check_size(size).map_err(io::Error::other)?;
+    file.rewind()?;
+    let mut remaining = size;
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    let mut buffer = [0u8; CHUNK];
+    let mut cr = false;
+    while remaining > 0 {
+        let count = remaining.min(CHUNK as u64) as usize;
+        let bytes = &mut buffer[..count];
+        file.read_exact(bytes)?;
+        let end = count - usize::from(bytes.ends_with(b"\r"));
+        if (cr && bytes[0] != b'\n') || crate::parser::has_lone_cr(&bytes[..end]) {
+            return Err(io::Error::other(
+                "Cannot save a file with bare CR line endings",
+            ));
+        }
+        cr = end < count;
+        hash.write(bytes);
+        remaining -= count as u64;
+    }
+    if cr {
+        return Err(io::Error::other(
+            "Cannot save a file with bare CR line endings",
+        ));
+    }
+    if hash.finish() != expected || file.metadata()?.len() != size {
+        return Err(io::Error::other(
+            "File changed on disk. Use :saveas PATH, then undo and :reload",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn unchanged(path: &Path, expected: u64) -> bool {
+    path.is_file()
+        && fs::File::open(path)
+            .and_then(|f| validate_bytes(&f, expected))
+            .is_ok()
+}
+
+/// Serialize cooperating writers and check both identity and bytes after
+/// staging. A process ignoring advisory locks can still race the rename.
+pub(crate) fn save_document(path: &Path, contents: &[u8], expected: u64) -> io::Result<()> {
+    crate::input::check_size(contents.len() as u64).map_err(io::Error::other)?;
+    let file = fs::File::options().read(true).write(true).open(path)?;
+    file.try_lock()
+        .map_err(|e| io::Error::other(format!("Cannot lock file: {e}")))?;
+    let identity = same_file::Handle::from_file(file.try_clone()?)?;
+    write_checked(path, contents, Some(&file), |target| {
+        validate_bytes(&file, expected)?;
+        if path.is_symlink()
+            || target.is_symlink()
+            || same_file::Handle::from_path(target)? != identity
+        {
+            return Err(io::Error::other("Destination changed on disk"));
+        }
+        Ok(())
+    })
+}
+
+/// Validate after staging, immediately before each destructive operation.
+fn write_checked(
+    path: &Path,
+    contents: &[u8],
+    locked: Option<&fs::File>,
+    check: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     let target = resolve_symlinks(path);
     let original = fs::metadata(&target).ok();
     if original
@@ -42,10 +150,11 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
         ));
     }
     if original.as_ref().is_some_and(has_other_links) {
-        return write_in_place(&target, contents);
+        check(&target)?;
+        return write_in_place(&target, contents, locked);
     }
 
-    match replace(&target, contents, original.as_ref()) {
+    match replace(&target, contents, original.as_ref(), &check) {
         Err(error)
             if original.is_some()
                 && matches!(
@@ -55,14 +164,20 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
                         | io::ErrorKind::ResourceBusy
                 ) =>
         {
-            write_in_place(&target, contents)
+            check(&target)?;
+            write_in_place(&target, contents, locked)
         }
         result => result,
     }
 }
 
 /// Write `contents` to a temporary file beside `target` and rename it over.
-fn replace(target: &Path, contents: &[u8], original: Option<&fs::Metadata>) -> io::Result<()> {
+fn replace(
+    target: &Path,
+    contents: &[u8],
+    original: Option<&fs::Metadata>,
+    check: &impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     let dir = target
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -74,21 +189,25 @@ fn replace(target: &Path, contents: &[u8], original: Option<&fs::Metadata>) -> i
         fs::set_permissions(temp.path(), original.permissions())?;
     }
     temp.as_file().sync_all()?;
+    check(target)?;
     temp.persist(target).map_err(|error| error.error)?;
 
-    #[cfg(unix)]
-    if let Ok(dir) = fs::File::open(dir) {
-        let _ = dir.sync_all();
-    }
+    sync_parent(target);
     Ok(())
 }
 
 /// Overwrite the file at `target` with `contents`, keeping the file itself.
-fn write_in_place(target: &Path, contents: &[u8]) -> io::Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(target)?;
+fn write_in_place(target: &Path, contents: &[u8], locked: Option<&fs::File>) -> io::Result<()> {
+    let opened;
+    let mut file = match locked {
+        Some(file) => file,
+        None => {
+            opened = fs::OpenOptions::new().write(true).open(target)?;
+            &opened
+        }
+    };
+    file.rewind()?;
+    file.set_len(0)?;
     file.write_all(contents)?;
     file.sync_all()
 }
@@ -130,6 +249,16 @@ fn has_other_links(_meta: &fs::Metadata) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_validation_preserves_crlf_across_chunk_boundaries() {
+        let mut temp = tempfile::NamedTempFile::new().unwrap();
+        let mut bytes = vec![b'a'; CHUNK - 1];
+        bytes.extend_from_slice(b"\r\nhello");
+        temp.write_all(&bytes).unwrap();
+        validate_bytes(temp.as_file(), content_hash(&bytes)).unwrap();
+        assert!(!unchanged(temp.path(), content_hash(b"other")));
+    }
 
     #[test]
     fn replaces_the_contents() {
