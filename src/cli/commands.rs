@@ -246,7 +246,7 @@ pub struct Cli {
     /// Controls how query results are displayed:
     ///   plain       - Human-readable text (default)
     ///   json        - Compact JSON, always an array
-    ///   json-v1     Versioned object with a results array
+    ///   json-v1     - Versioned object with a results array
     ///   json-pretty - Pretty-printed JSON array (alias: jsonp)
     ///   jsonl       - One JSON value per line
     ///   md          - Raw markdown

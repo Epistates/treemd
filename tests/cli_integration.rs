@@ -832,6 +832,26 @@ fn input_budget_applies_to_local_files() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("3 byte limit"));
 }
 
+/// An empty setting is unset, and surrounding spaces are ignored; anything
+/// else that is not a byte count in range is refused.
+#[test]
+fn input_budget_reads_empty_as_unset() {
+    let run = |value: &str| {
+        Command::new(bin())
+            .env("TREEMD_MAX_INPUT_BYTES", value)
+            .args(["-l", "README.md"])
+            .output()
+            .unwrap()
+            .status
+            .code()
+    };
+    assert_eq!(run(""), Some(0));
+    assert_eq!(run(" 104857600 "), Some(0));
+    assert_eq!(run("0"), Some(1));
+    assert_eq!(run("104857601"), Some(1));
+    assert_eq!(run("lots"), Some(1));
+}
+
 #[test]
 fn metadata_is_separate_from_body_selectors() {
     for (delimiter, assignment) in [("---", "link: "), ("+++", "link = ")] {
