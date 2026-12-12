@@ -242,6 +242,10 @@ pub struct ContentView {
     /// For each row, the line it belongs to and the byte offset into that
     /// line's text where it starts.
     pub row_origin: Vec<(usize, usize)>,
+    /// For each row, the column of its line the row starts at, so measuring
+    /// a row walks only its own text, not the line before it. Copying a long
+    /// paragraph otherwise cost its rows times its length.
+    row_column: Vec<usize>,
     /// Each top-level heading drawn: its line, its level and its anchor.
     pub headings: Vec<(usize, usize, Option<String>)>,
     /// The elements that take a click anywhere on their lines, or by cell.
@@ -333,9 +337,10 @@ impl ContentView {
             let ranges: Vec<Range<usize>> = marks.iter().map(|mark| mark.1.clone()).collect();
             let first_row = view.rows.len();
             let (rows, placed) = wrap_line(line, width, &ranges);
-            for (row, offset) in rows {
+            for (row, offset, column) in rows {
                 view.rows.push(row);
                 view.row_origin.push((index, offset));
+                view.row_column.push(column);
             }
             for (mark, row, cols) in placed {
                 let (_, _, id, press) = marks[mark];
@@ -487,6 +492,18 @@ impl ContentView {
         })
     }
 
+    /// The point under the pointer at cell `column` of `row`. Past the end
+    /// of the row's text it is the position after the last character, so a
+    /// drag that starts there takes the line break and not that character.
+    /// As the end of a selection it still takes the whole row.
+    pub fn pointer_at(&self, row: usize, column: usize) -> Option<TextPoint> {
+        let row = row.min(self.rows.len().checked_sub(1)?);
+        Some(TextPoint {
+            row,
+            column: column.min(self.row_content_width(row)),
+        })
+    }
+
     /// The cells of `selection` on each row of `visible`, for drawing.
     ///
     /// Line selections cover the whole pane so a blank line still shows as
@@ -601,31 +618,34 @@ impl ContentView {
 
     /// How many columns of `row` are text, before any background fill.
     fn row_content_width(&self, row: usize) -> usize {
-        let Some(&(line, start)) = self.row_origin.get(row) else {
-            return 0;
-        };
-        let end = self.row_byte_range(row).map_or(start, |range| range.end);
-        self.offset_to_column(line, end)
-            .saturating_sub(self.offset_to_column(line, start))
+        self.row_cells(row)
+            .last()
+            .map_or(0, |(_, column, width)| column + width)
+            .saturating_sub(self.row_column.get(row).copied().unwrap_or(0))
     }
 
-    /// The column `offset` of `line` is drawn at, tabs at their stops.
-    fn offset_to_column(&self, line: usize, offset: usize) -> usize {
-        let Some(text) = self.line_text.get(line) else {
-            return 0;
-        };
-        let mut column = 0;
-        for (at, grapheme) in text.grapheme_indices(true) {
-            if at >= offset {
-                break;
-            }
-            column += if grapheme == "\t" {
+    /// Each grapheme of `row`'s text, before any background fill: its byte
+    /// offset in the line, the line column it is drawn at, and its width,
+    /// tabs to their stops.
+    fn row_cells(&self, row: usize) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        let range = self.row_byte_range(row).unwrap_or(0..0);
+        let text = self
+            .row_origin
+            .get(row)
+            .and_then(|&(line, _)| self.line_text.get(line))
+            .and_then(|text| text.get(range.clone()))
+            .unwrap_or("");
+        let mut column = self.row_column.get(row).copied().unwrap_or(0);
+        text.grapheme_indices(true).map(move |(at, grapheme)| {
+            let width = if grapheme == "\t" {
                 TAB_WIDTH - column % TAB_WIDTH
             } else {
                 grapheme_width(grapheme)
             };
-        }
-        column
+            let cell = (range.start + at, column, width);
+            column += width;
+            cell
+        })
     }
 
     /// The byte of `row` at cell `column`.
@@ -633,38 +653,22 @@ impl ContentView {
     /// A column in the middle of a wide grapheme rounds down for the start
     /// of a selection and up for its end, so the whole grapheme is copied.
     fn offset_at_column(&self, row: usize, column: usize, round_up: bool) -> usize {
-        let Some(&(line, start)) = self.row_origin.get(row) else {
+        let Some(range) = self.row_byte_range(row) else {
             return 0;
         };
-        let end = self.row_byte_range(row).map_or(start, |range| range.end);
-        let Some(text) = self.line_text.get(line) else {
-            return start;
-        };
-        let base = self.offset_to_column(line, start);
-        let target = base.saturating_add(column);
-        let mut column = base;
-        for (at, grapheme) in text.grapheme_indices(true) {
-            if at < start {
-                continue;
-            }
-            if at >= end {
-                break;
-            }
-            let width = if grapheme == "\t" {
-                TAB_WIDTH - column % TAB_WIDTH
-            } else {
-                grapheme_width(grapheme)
-            };
+        let target = self.row_column[row].saturating_add(column);
+        let mut cells = self.row_cells(row).peekable();
+        while let Some((at, column, width)) = cells.next() {
+            let after = cells.peek().map_or(range.end, |&(next, ..)| next);
             let next = column + width;
             if target == next {
-                return at + grapheme.len();
+                return after;
             }
             if target < next {
-                return if round_up { at + grapheme.len() } else { at };
+                return if round_up { after } else { at };
             }
-            column += width;
         }
-        end
+        range.end
     }
 }
 
@@ -689,10 +693,11 @@ struct Cell<'a> {
     offset: usize,
 }
 
-/// A wrapped line: each row with the byte offset in the line's text where it
-/// starts, and each marked byte range by the row and columns it landed on.
+/// A wrapped line: each row with the byte offset in the line's text and the
+/// column where it starts, and each marked byte range by the row and columns
+/// it landed on.
 type Wrapped = (
-    Vec<(Line<'static>, usize)>,
+    Vec<(Line<'static>, usize, usize)>,
     Vec<(usize, usize, Range<usize>)>,
 );
 
@@ -800,11 +805,13 @@ fn wrap_line(line: Line<'static>, width: u16, marks: &[Range<usize>]) -> Wrapped
             whole.alignment = alignment;
             whole
         };
-        return (vec![(whole, 0)], placed);
+        return (vec![(whole, 0, 0)], placed);
     }
 
     let mut rows = Vec::new();
     let mut start = 0;
+    // The columns of the cells before `start`.
+    let mut column = 0;
     while start < cells.len() {
         let mut used = 0;
         let mut end = start;
@@ -827,7 +834,20 @@ fn wrap_line(line: Line<'static>, width: u16, marks: &[Range<usize>]) -> Wrapped
             end = start + 1;
         }
         place(rows.len(), &cells[start..end], &mut placed);
-        rows.push((build(&cells[start..end]), cells[start].offset));
+        // A row that starts inside a tab's spaces starts, in the text, at
+        // the tab, so its column is where the tab began.
+        let tab_spaces: usize = cells[..start]
+            .iter()
+            .rev()
+            .take_while(|cell| cell.offset == cells[start].offset)
+            .map(|cell| cell.width)
+            .sum();
+        rows.push((
+            build(&cells[start..end]),
+            cells[start].offset,
+            column - tab_spaces,
+        ));
+        column += cells[start..end].iter().map(|cell| cell.width).sum::<usize>();
         start = end;
     }
     (rows, placed)
@@ -959,6 +979,43 @@ mod tests {
                 marker: None,
             },
         )
+    }
+
+    #[test]
+    fn a_long_paragraph_copies_whole_and_in_linear_time() {
+        // Thousands of rows, a tab and wide graphemes among them. Each row
+        // was measured from the start of its line, so this took minutes.
+        let paragraph = "word\tword 漢字 more words. ".repeat(4_000);
+        let view = ContentView::new(vec![Line::from(paragraph.clone())], 40);
+        assert!(view.rows.len() > 2_000);
+        let last = view.rows.len() - 1;
+        let all = selection((0, 0), (last, usize::MAX - 1), SelectionMode::Character);
+        let started = std::time::Instant::now();
+        assert_eq!(view.selection_text(&all), paragraph);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// Pressed past the end of "alpha" and dragged into the next line, the
+    /// selection starts after the last character, not on it; dragged the
+    /// other way, the pointer past the end still ends on the whole row.
+    #[test]
+    fn a_pointer_past_the_end_of_a_line_is_after_its_last_character() {
+        let view = ContentView::new(vec![Line::from("alpha"), Line::from("next line")], 40);
+        let anchor = view.pointer_at(0, 30).unwrap();
+        assert_eq!(anchor, TextPoint { row: 0, column: 5 });
+        let cursor = view.pointer_at(1, 1).unwrap();
+        let forward = TextSelection {
+            anchor,
+            cursor,
+            ..selection((0, 0), (0, 0), SelectionMode::Character)
+        };
+        assert_eq!(view.selection_text(&forward), "\nne");
+        let backward = TextSelection {
+            anchor: view.pointer_at(1, 30).unwrap(),
+            cursor: view.pointer_at(0, 2).unwrap(),
+            ..forward
+        };
+        assert_eq!(view.selection_text(&backward), "pha\nnext line");
     }
 
     #[test]
