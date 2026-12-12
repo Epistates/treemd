@@ -555,9 +555,15 @@ impl App {
         }
 
         // A selection is the most recent thing Esc can dismiss. It is
-        // persistent after a copy, so this comes before search, popups and
-        // the mode's own escape behavior.
-        if self.mode == AppMode::TextSelection || self.text_selection.is_some() {
+        // persistent after a copy, so this comes before a kept outline filter
+        // and the mode's own escape behavior. Not before a palette, picker,
+        // search prompt or outline popup opened since: Esc closes that first.
+        if self.mode == AppMode::TextSelection
+            || (self.text_selection.is_some()
+                && matches!(self.mode, AppMode::Normal | AppMode::Interactive)
+                && self.outline_search != OutlineSearch::Typing
+                && !self.is_outline_popup_open())
+        {
             self.cancel_text_selection();
             return;
         }

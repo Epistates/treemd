@@ -129,7 +129,7 @@ Every key can be remapped, see [Keybindings](#keybindings).
 | Key | Action |
 |-----|--------|
 | `j` / `k`, `↓` / `↑` | Next / previous heading |
-| `g` / `G`, `Home` / `End` | First / last heading |
+| `g` / `G`, `0`, `Home` / `End` | First / last heading (`0` first) |
 | `p` | Parent heading |
 | `d` / `u`, `Ctrl+d` / `Ctrl+u`, `Ctrl+f` / `Ctrl+b`, `PageDown` / `PageUp` | Page down / up |
 | `Ctrl+e` / `Ctrl+y` | Scroll the content a line |

@@ -684,6 +684,7 @@ impl App {
             // of the same file keeps them.
             self.outline_search = OutlineSearch::Off;
             self.search_query.clear();
+            self.filter_by_todos = false;
             self.collapsed_headings.clear();
             self.bookmark_position = None;
         }
@@ -698,6 +699,14 @@ impl App {
         // Rebuild tree and outline (with overview entry if applicable)
         self.tree = self.document.build_tree();
         self.rebuild_outline_items();
+        // A reload that leaves no open task, ticked in another editor, would
+        // leave the TODO filter showing an empty outline. Turn it off, as a
+        // checkbox ticked here does.
+        if self.filter_by_todos && self.outline_items.is_empty() {
+            self.filter_by_todos = false;
+            self.rebuild_outline_items();
+            self.set_status_message("No open todos left, TODO filter off");
+        }
 
         // Reset selection to first item
         let mut outline_state = ListState::default();

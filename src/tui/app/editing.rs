@@ -851,6 +851,35 @@ mod save_tests {
         (dir, path, app)
     }
 
+    /// Ticked elsewhere, the last open task leaves the reload with nothing
+    /// to filter to; the filter turns off rather than show an empty outline.
+    /// Another document starts unfiltered, as it starts unfolded.
+    #[test]
+    fn the_todo_filter_ends_with_its_last_task_and_its_document() {
+        let (dir, path, mut app) = file_app("# A\n\n- [ ] a\n\n# B\n");
+        app.toggle_todo_filter();
+        assert!(app.filter_by_todos);
+
+        std::fs::write(&path, "# A\n\n- [x] a\n\n# B\n").unwrap();
+        assert!(app.reload_current_file().unwrap());
+        assert!(!app.filter_by_todos);
+        assert_eq!(app.outline_items.len(), 2);
+
+        std::fs::write(&path, "# A\n\n- [ ] a\n\n# B\n").unwrap();
+        app.reload_current_file().unwrap();
+        app.toggle_todo_filter();
+        assert!(app.filter_by_todos);
+        let other = dir.path().canonicalize().unwrap().join("other.md");
+        std::fs::write(&other, "# C\n\n- [ ] c\n\n# D\n").unwrap();
+        app.load_document(
+            crate::parse_markdown("# C\n\n- [ ] c\n\n# D\n"),
+            "other.md".into(),
+            other,
+        );
+        assert!(!app.filter_by_todos);
+        assert_eq!(app.outline_items.len(), 2);
+    }
+
     /// The task was found in the file by its text, so with the same words
     /// in a nested item or a `<details>` block, another task was ticked and
     /// the status said saved.
