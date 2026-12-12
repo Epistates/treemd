@@ -398,7 +398,7 @@ fn main() -> Result<()> {
 fn print_usage_hint() {
     eprintln!("\nUsage: treemd [OPTIONS] <FILE>");
     eprintln!("       treemd [OPTIONS] -");
-    eprintln!("       treemd [OPTIONS]             # Open README.md, or the only .md file");
+    eprintln!("       treemd [OPTIONS]             # Open the only .md file, or pick one (README first)");
     eprintln!("       treemd [OPTIONS] .           # Open file picker");
     eprintln!("       tree | treemd [OPTIONS]\n");
     eprintln!("Tip: Navigate to a directory with .md files, or specify a file path.");

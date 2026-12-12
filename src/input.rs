@@ -10,14 +10,17 @@ use std::path::Path;
 const MAX_INPUT_SIZE: usize = 100 * 1024 * 1024;
 
 /// An operator can lower the limit for untrusted inputs. Invalid settings
-/// fail closed, and cannot raise the built-in ceiling.
+/// fail closed, and cannot raise the built-in ceiling. An empty setting,
+/// as `TREEMD_MAX_INPUT_BYTES=` in a wrapper script leaves it, is unset.
 pub fn input_limit() -> Result<usize, InputError> {
-    let Some(setting) = std::env::var_os("TREEMD_MAX_INPUT_BYTES") else {
+    let Some(setting) = std::env::var_os("TREEMD_MAX_INPUT_BYTES")
+        .filter(|s| !s.to_string_lossy().trim().is_empty())
+    else {
         return Ok(MAX_INPUT_SIZE);
     };
     setting
         .to_str()
-        .and_then(|s| s.parse::<usize>().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
         .filter(|&n| n > 0 && n <= MAX_INPUT_SIZE)
         .ok_or_else(|| {
             io::Error::new(

@@ -54,7 +54,8 @@ state directory like the documents it contains. Leave recovery off when
 local copies are prohibited.
 
 Reading state records the heading index, scroll row, folded headings and
-bookmark by document fingerprint. A revision mismatch skips restoration.
+bookmark for each file path, with a fingerprint of the file's contents. A
+file that has changed since, or has moved, opens at the top.
 Back and forward history remains local to the running process. Removing
 the per-document JSON files resets saved positions.
 
@@ -90,6 +91,8 @@ The default document ceiling is 100 MiB. A smaller
 the original file. Remote fetches are also capped at 10 MiB and stdin lines
 at 10 MiB. The input budget does not cap process memory, query output or
 runtime. Set independent resource limits when processing untrusted input.
+A value of 0, above 104857600 or not a number is an error, so a typo cannot
+quietly lift the limit. An empty value counts as unset.
 
 ## Verification
 
