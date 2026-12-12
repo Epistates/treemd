@@ -71,10 +71,7 @@ impl EvalContext {
     pub fn from_document(doc: &Document) -> Self {
         let slug_style = SlugStyle::default();
         let raw_content: Arc<str> = Arc::from(doc.content.as_str());
-        let body_start = crate::parser::frontmatter_range(&raw_content).map_or_else(
-            || usize::from(raw_content.starts_with('\u{feff}')) * 3,
-            |range| range.end,
-        );
+        let body_start = crate::parser::body_offset(&raw_content);
         let document = DocumentValue {
             content: raw_content.clone(),
             heading_count: doc.headings.len(),

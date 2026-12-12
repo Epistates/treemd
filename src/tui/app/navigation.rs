@@ -800,7 +800,7 @@ impl App {
             return Ok(false);
         }
 
-        let document = crate::parser::parse_markdown(&content);
+        let document = crate::parser::parse_owned(content);
         let filename = self
             .current_file_path
             .file_name()

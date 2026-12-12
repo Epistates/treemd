@@ -73,7 +73,7 @@ pub fn parse_file(path: &Path) -> std::io::Result<Document> {
         crate::input::InputError::Io(e) => e,
         other => std::io::Error::other(other),
     })?;
-    Ok(parse_markdown(&content))
+    Ok(parse_owned(content))
 }
 
 /// Parse markdown content and extract headings with byte offsets.
@@ -89,18 +89,32 @@ pub fn parse_file(path: &Path) -> std::io::Result<Document> {
 ///
 /// A `Document` containing the content and extracted headings with byte offsets.
 pub fn parse_markdown(content: &str) -> Document {
-    // A lone `\r` ends a line in CommonMark, as in a file saved with classic
-    // Mac line endings, but the parser reads it as nothing, so every heading
-    // after the first ran into one line. It becomes `\n`, which is the same
-    // length, so offsets still index the file.
-    let content = &*lone_cr_to_lf(content);
+    parse_owned(content.to_owned())
+}
 
-    // A UTF-8 byte order mark is not markdown, and left in place it sits in
-    // front of the first `#`, which then no longer opens a heading. Parse
-    // past it, but keep it in the content so offsets still index the file
-    // and an edit written back leaves it where it was.
-    let body = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let bom_len = content.len() - body.len();
+/// Parse a buffer already owned by the caller without copying its source.
+pub fn parse_owned(content: String) -> Document {
+    let content = if has_lone_cr(content.as_bytes()) {
+        normalize_cr(content.into_bytes())
+    } else {
+        content
+    };
+    let headings = parse_document_headings(&content);
+    Document::new(content, headings)
+}
+
+/// Skip a byte order mark and leading metadata while retaining the byte
+/// and line positions of the original document.
+pub(crate) fn body_offset(content: &str) -> usize {
+    frontmatter_range(content).map_or_else(
+        || usize::from(content.starts_with('\u{feff}')) * 3,
+        |range| range.end,
+    )
+}
+
+fn parse_document_headings(content: &str) -> Vec<Heading> {
+    let start = body_offset(content);
+    let body = &content[start..];
 
     let mut headings: Vec<Heading> = turbovault_parser::parse_headings(body)
         .into_iter()
@@ -128,18 +142,9 @@ pub fn parse_markdown(content: &str) -> Document {
     }
 
     for heading in &mut headings {
-        heading.offset += bom_len;
+        heading.offset += start;
     }
-
-    // The parser knows YAML frontmatter but not TOML's `+++`, so every
-    // `# comment` in a Hugo post's frontmatter was a heading of the document.
-    if let Some(frontmatter) = frontmatter_range(content)
-        .filter(|range| content[range.start..].starts_with(TOML_FRONTMATTER))
-    {
-        headings.retain(|heading| !frontmatter.contains(&heading.offset));
-    }
-
-    Document::new(content.to_string(), headings)
+    headings
 }
 
 /// `body` with a backslash before the `}` that ends each heading whose
@@ -223,14 +228,17 @@ pub fn lone_cr_to_lf(content: &str) -> std::borrow::Cow<'_, str> {
     if !has_lone_cr(content.as_bytes()) {
         return std::borrow::Cow::Borrowed(content);
     }
-    let mut bytes = content.as_bytes().to_vec();
+    std::borrow::Cow::Owned(normalize_cr(content.as_bytes().to_vec()))
+}
+
+fn normalize_cr(mut bytes: Vec<u8>) -> String {
     for i in 0..bytes.len() {
         if bytes[i] == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
             bytes[i] = b'\n';
         }
     }
     // One ASCII byte replaced by another, so still UTF-8.
-    std::borrow::Cow::Owned(String::from_utf8(bytes).expect("ASCII swap keeps UTF-8"))
+    String::from_utf8(bytes).expect("ASCII swap keeps UTF-8")
 }
 
 /// Whether `bytes` has a `\r` that is not part of a `\r\n`.

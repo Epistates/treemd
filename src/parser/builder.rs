@@ -58,9 +58,7 @@ fn build_preamble(doc: &Document) -> Option<Preamble> {
         .headings
         .first()
         .map_or(doc.content.len(), |heading| heading.offset);
-    let start = super::frontmatter_range(&doc.content)
-        .map_or(0, |range| range.end)
-        .min(end);
+    let start = super::body_offset(&doc.content).min(end);
     let text = &doc.content[start..end];
     let raw = text.trim();
     if raw.is_empty() {

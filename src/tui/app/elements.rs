@@ -240,16 +240,7 @@ impl App {
             self.show_raw_source = false;
         }
 
-        // Get current section content to index
-        let content = self.displayed_section_content().to_string();
-
-        // Parse content into blocks
-        use crate::parser::content::parse_content;
-        let blocks = parse_content(&content, 0);
-
-        // Index interactive elements
-        self.index_interactive_elements(&blocks);
-        self.populate_image_cache();
+        self.reindex_interactive_elements();
 
         // Enter interactive mode at current scroll position (preserve user's view)
         self.select_element_at_scroll();
@@ -338,7 +329,7 @@ impl App {
 
     /// Re-index interactive elements after state changes
     pub fn reindex_interactive_elements(&mut self) {
-        let content = self.displayed_section_content().to_string();
+        let content = self.displayed_section_content();
 
         use crate::parser::content::parse_content;
         let blocks = parse_content(&content, 0);

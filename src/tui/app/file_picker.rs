@@ -216,7 +216,7 @@ impl App {
         // leaves no entry to go back to.
         let content = crate::input::read_file(&file_path)
             .map_err(|e| format!("Failed to read file: {}", e))?;
-        let document = crate::parser::parse_markdown(&content);
+        let document = crate::parser::parse_owned(content);
 
         // Save current state to history
         self.save_to_history();

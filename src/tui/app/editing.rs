@@ -432,14 +432,18 @@ impl App {
     /// since treemd last read or wrote it: the in-memory copy predates that
     /// change, so writing it would quietly undo whatever was done elsewhere.
     pub(super) fn write_document(&mut self, content: &str) -> Result<(), String> {
-        let path = self.current_file_path.clone();
+        self.disk_hash = self.persist_document(content)?;
+        Ok(())
+    }
+
+    fn persist_document(&self, content: &str) -> Result<u64, String> {
+        let path = &self.current_file_path;
         if !(path.is_absolute() && path.is_file()) {
             return Err("Not a file on disk, so there is nowhere to save".to_string());
         }
-        crate::fsutil::save_document(&path, content.as_bytes(), self.disk_hash)
+        crate::fsutil::save_document(path, content.as_bytes(), self.disk_hash)
             .map_err(|e| format!("Failed to save file: {e}"))?;
-        self.disk_hash = content_hash(content.as_bytes());
-        Ok(())
+        Ok(content_hash(content.as_bytes()))
     }
 
     /// Write all pending edits to the file
@@ -449,8 +453,7 @@ impl App {
             return Ok(());
         }
 
-        let content = self.document.content.clone();
-        self.write_document(&content)?;
+        self.disk_hash = self.persist_document(&self.document.content)?;
 
         // Clear the pending edits buffer
         let edit_count = self.pending_edits.len();
@@ -475,18 +478,30 @@ impl App {
     /// themselves changed, which a first cell starting with `#` in a table
     /// without outer pipes can do.
     pub(super) fn apply_edited_content(&mut self, content: String) {
-        let document = crate::parser::parse_markdown(&content);
+        let document = crate::parser::parse_owned(content);
         let same_headings = document.headings.len() == self.document.headings.len()
             && document
                 .headings
                 .iter()
                 .zip(&self.document.headings)
                 .all(|(new, old)| new.level == old.level && new.text == old.text);
-        self.heading_keys = heading_keys(&document);
         self.document = document;
         self.document_revision += 1;
-        self.tree = self.document.build_tree();
-        if !same_headings {
+        if same_headings {
+            // Preserve allocations, selection and folds. The heading text and
+            // tree shape are unchanged, but source offsets may have moved.
+            fn refresh(nodes: &mut [HeadingNode], doc: &Document) {
+                for node in nodes {
+                    let heading = &doc.headings[node.index];
+                    node.heading.offset = heading.offset;
+                    node.heading.source_len = heading.source_len;
+                    refresh(&mut node.children, doc);
+                }
+            }
+            refresh(&mut self.tree, &self.document);
+        } else {
+            self.heading_keys = heading_keys(&self.document);
+            self.tree = self.document.build_tree();
             let selected = self.outline_state.selected();
             self.rebuild_outline_items();
             let last = self.outline_items.len().checked_sub(1);
