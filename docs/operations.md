@@ -8,8 +8,10 @@ A checkbox save leaves pending table edits in memory.
 
 treemd requests an exclusive file lock, checks the source bytes and file
 identity, then replaces the document with a synced temporary file in the
-same directory. A busy or unsupported lock prevents saving. Other programs
-may ignore advisory locks. A writer that changes a file between the final
+same directory. A lock held by another program prevents saving. On a
+filesystem without advisory locks, such as an NFS mount on macOS, the save
+goes ahead with the byte and identity checks alone. Other programs may
+ignore advisory locks. A writer that changes a file between the final
 check and replacement can still race the save. Network filesystems can also
 differ in their locking and rename behavior.
 

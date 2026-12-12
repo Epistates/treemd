@@ -87,6 +87,8 @@ open = "5.4"
 # Atomic file operations
 tempfile = "3.27"
 same-file = "1"
+# A named, stable hash for document fingerprints kept in reading state
+siphasher = "1"
 
 # Configuration persistence
 dirs = "7.0"

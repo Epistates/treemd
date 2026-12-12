@@ -41,8 +41,22 @@ pub(crate) fn replace_private(path: &Path, contents: &[u8]) -> io::Result<()> {
 }
 
 /// Publish a complete new document without replacing a concurrent creation.
+///
+/// The file gets the permissions a plain create would, 0666 less the umask,
+/// rather than the temporary file's owner-only default: a note made by
+/// following a link or by `:saveas` is an ordinary document.
 pub(crate) fn create_new(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    let mut temp = builder.tempfile_in(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?;
     temp.write_all(contents)?;
     temp.as_file().sync_all()?;
     temp.persist_noclobber(path).map_err(|e| e.error)?;
@@ -65,10 +79,16 @@ fn sync_parent(path: &Path) {
 
 const CHUNK: usize = 64 * 1024;
 
+type Fingerprint = siphasher::sip::SipHasher13;
+
 /// Use identical chunk boundaries for in-memory bytes and file reads.
 /// Fingerprints are local change detectors, never authentication tokens.
+///
+/// SipHash-1-3 with zero keys, named rather than taken from `DefaultHasher`,
+/// whose algorithm may change between Rust releases: reading state stores
+/// these values on disk and must find them again after an upgrade.
 pub(crate) fn content_hash(bytes: &[u8]) -> u64 {
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    let mut hash = Fingerprint::new();
     for chunk in bytes.chunks(CHUNK) {
         hash.write(chunk);
     }
@@ -80,7 +100,7 @@ fn validate_bytes(mut file: &fs::File, expected: u64) -> io::Result<()> {
     crate::input::check_size(size).map_err(io::Error::other)?;
     file.rewind()?;
     let mut remaining = size;
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    let mut hash = Fingerprint::new();
     let mut buffer = [0u8; CHUNK];
     let mut cr = false;
     while remaining > 0 {
@@ -122,8 +142,14 @@ pub(crate) fn unchanged(path: &Path, expected: u64) -> bool {
 pub(crate) fn save_document(path: &Path, contents: &[u8], expected: u64) -> io::Result<()> {
     crate::input::check_size(contents.len() as u64).map_err(io::Error::other)?;
     let file = fs::File::options().read(true).write(true).open(path)?;
-    file.try_lock()
-        .map_err(|e| io::Error::other(format!("Cannot lock file: {e}")))?;
+    // A filesystem without advisory locks, such as an NFS mount on macOS,
+    // still gets the identity and content checks below. Refusing there
+    // would stop every save to a document 0.12 could save.
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => {}
+        Err(e) => return Err(io::Error::other(format!("Cannot lock file: {e}"))),
+    }
     let identity = same_file::Handle::from_file(file.try_clone()?)?;
     write_checked(path, contents, Some(&file), |target| {
         validate_bytes(&file, expected)?;
@@ -288,6 +314,43 @@ mod tests {
         temp.write_all(&bytes).unwrap();
         validate_bytes(temp.as_file(), content_hash(&bytes)).unwrap();
         assert!(!unchanged(temp.path(), content_hash(b"other")));
+    }
+
+    /// A new document is created as `fs::write` would create it, not
+    /// owner-only like the temporary file it starts as.
+    #[cfg(unix)]
+    #[test]
+    fn a_created_document_gets_ordinary_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain.md");
+        fs::write(&plain, b"x").unwrap();
+        let created = dir.path().join("created.md");
+        create_new(&created, b"# created\n").unwrap();
+        assert_eq!(fs::read(&created).unwrap(), b"# created\n");
+        assert_eq!(
+            fs::metadata(&created).unwrap().permissions().mode() & 0o777,
+            fs::metadata(&plain).unwrap().permissions().mode() & 0o777
+        );
+        assert_eq!(
+            create_new(&created, b"again").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+    }
+
+    /// Fingerprints are stored in reading state, so they must not change
+    /// with the toolchain. SipHash-1-3 with zero keys, chunked or not.
+    #[test]
+    fn fingerprints_are_stable() {
+        assert_eq!(content_hash(b"# Alpha\n"), {
+            let mut hash = siphasher::sip::SipHasher13::new_with_keys(0, 0);
+            hash.write(b"# Alpha\n");
+            hash.finish()
+        });
+        let long = vec![b'a'; CHUNK * 2 + 7];
+        let mut whole = siphasher::sip::SipHasher13::new();
+        whole.write(&long);
+        assert_eq!(content_hash(&long), whole.finish());
     }
 
     #[test]
