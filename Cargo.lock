@@ -3262,6 +3262,7 @@ dependencies = [
  "serde",
  "serde_json",
  "signal-hook 0.4.6",
+ "siphasher",
  "strum",
  "supports-color",
  "syntect",
