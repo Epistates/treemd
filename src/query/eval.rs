@@ -2807,6 +2807,22 @@ mod index_tests {
     use super::*;
 
     #[test]
+    fn a_rule_after_metadata_does_not_hide_document_content() {
+        for metadata in ["---\ntitle: Demo\n---\n", "\u{feff}+++\r\na = 1\r\n+++\r\n"] {
+            let md = format!(
+                "{metadata}---\n# Inside\n[link](a.md)\n\n```rs\n42\n```\n---\n# Outside\n"
+            );
+            let doc = crate::parse_markdown(&md);
+            let ctx = EvalContext::from_document(&doc);
+            assert_eq!(ctx.headings.len(), 2);
+            assert_eq!(ctx.headings[0].offset, md.find("# Inside").unwrap());
+            assert_eq!(ctx.headings[0].line, 5);
+            assert_eq!(ctx.links()[0].offset, md.find("[link]").unwrap());
+            assert_eq!(ctx.code_blocks[0].start_line, 8);
+        }
+    }
+
+    #[test]
     fn counting_headings_never_builds_unrelated_indexes() {
         let doc = crate::parse_markdown("# Main\n## Sub\n[link](url)\n");
         let mut engine = Engine::new(&doc);

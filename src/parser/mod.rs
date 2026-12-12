@@ -108,7 +108,9 @@ pub fn parse_owned(content: String) -> Document {
 pub(crate) fn body_offset(content: &str) -> usize {
     frontmatter_range(content).map_or_else(
         || usize::from(content.starts_with('\u{feff}')) * 3,
-        |range| range.end,
+        // Keep the closing newline. Otherwise a horizontal rule at the
+        // start of the body can open a second metadata block in the parser.
+        |range| range.end - usize::from(content[..range.end].ends_with('\n')),
     )
 }
 
