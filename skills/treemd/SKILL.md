@@ -1,7 +1,7 @@
 ---
 name: treemd
 description: Markdown document analysis and navigation using the treemd CLI. Use when exploring markdown structure (heading trees, section extraction), querying markdown elements via tql (treemd query language), or piping markdown content for programmatic analysis. Also use before reading or editing large markdown files to survey structure, locate relevant sections, and avoid loading entire documents into context.
-version: 1.0.3
+version: 1.1.0
 homepage: https://github.com/Epistates/treemd
 license: MIT
 ---
@@ -84,6 +84,9 @@ For tql (`-q`) queries, use `--query-output` instead of `-o` (`-q` with `-o` is 
 - `--query-output jsonl`: One JSON value per line
 - `--query-output md`: Raw markdown rendering
 - `--query-output tree`: Box-drawing tree structure
+- `--query-output json-v1` (treemd 0.13+): `{"version":1,"results":[...]}`, a shape that stays fixed for version 1. Prefer it for scripts that must keep working across treemd releases. Add `--query-report` for one JSON line on stderr with `exit_code`, `results` (the count) and, on failure, `error`
+
+Body selectors such as `.link` and `.code` skip YAML and TOML front matter (treemd 0.13+); read metadata with `.frontmatter`.
 
 ---
 
@@ -210,7 +213,7 @@ treemd -q 'levels' --query-output json FILE.md | jq '.[0].h1'
 - **Invalid tql syntax**: Exits `3` with an error message on stderr.
 - **A query that fails while running** (such as `"a" - 1`, a type error): Exits `5`.
 - **No results with `-e`**: Exits `1`. Without `-e`, an empty result exits `0`.
-- **Unsupported `--query-output` value**: Exits `2` with "Unknown output format"; use supported values only (`plain`, `json`, `json-pretty`, `jsonl`, `md`, `tree`).
+- **Unsupported `--query-output` value**: Exits `2` with "Unknown output format"; use supported values only (`plain`, `json`, `json-v1`, `json-pretty`, `jsonl`, `md`, `tree`).
 
 ## Notes
 
