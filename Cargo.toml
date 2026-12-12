@@ -20,6 +20,7 @@ exclude = [
     "scripts/",
     "tests/docs/",
     "docs/",
+    "fuzz/",
     "skills/",
 ]
 
@@ -145,3 +146,8 @@ panic = "unwind"
 [dev-dependencies]
 # Property tests: parsing, querying, rendering and editing over generated input
 proptest = "1.12"
+criterion = { version = "0.7", default-features = false }
+
+[[bench]]
+name = "documents"
+harness = false

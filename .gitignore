@@ -33,3 +33,7 @@ assets/raw/
 !/README.md
 !/CHANGELOG.md
 /notes/
+
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/corpus/

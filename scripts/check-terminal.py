@@ -1,0 +1,66 @@
+"""Exercise a real terminal session without reading the user's configuration."""
+import fcntl
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import struct
+import sys
+import tempfile
+import termios
+import time
+
+
+def resize(fd, rows, cols):
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+
+def expect(fd, token):
+    screen = bytearray()
+    deadline = time.monotonic() + 12
+    while token not in screen:
+        if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+            raise TimeoutError((token, screen[-300:]))
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            raise EOFError(token)
+        screen.extend(chunk)
+
+
+with tempfile.TemporaryDirectory() as directory:
+    doc = Path(directory) / "fixture.md"
+    doc.write_text("# Alpha\nFirst paragraph\n# Beta\nSecond paragraph\n")
+    pid, fd = pty.fork()
+    if pid == 0:
+        resize(0, 24, 90)
+        os.execve(sys.argv[1], [sys.argv[1], "--no-images", "--color-mode", "none", str(doc)],
+                  dict(HOME=directory, XDG_CONFIG_HOME=directory, TERM="xterm-256color",
+                       LANG="en_US.UTF-8", PATH=os.defpath))
+    try:
+        expect(fd, b"Alpha")
+        os.write(fd, b"j")
+        expect(fd, b"Second")
+        resize(fd, 18, 55)
+        os.write(fd, b"?")
+        expect(fd, b"Moving")
+        os.write(fd, b"\x1b")
+        expect(fd, b"NORMAL")
+        os.write(fd, b"q")
+        expect(fd, b"\x1b[?1049l")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                pid = None
+                if status:
+                    raise SystemExit(f"Terminal exited with status {status}")
+                break
+            time.sleep(.05)
+        else:
+            raise TimeoutError("Terminal did not exit")
+    finally:
+        if pid:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        os.close(fd)

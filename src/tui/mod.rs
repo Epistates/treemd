@@ -19,6 +19,8 @@ pub use app::{ActionResult, App};
 pub use interactive::InteractiveState;
 pub use terminal_compat::{ColorMode, TerminalCapabilities};
 pub use theme::ThemeName;
+/// Draw one frame in an embedded terminal or test backend.
+pub use ui::render;
 
 use crate::keybindings::{Action, KeybindingMode};
 use crate::tui::image_cache::IMAGE_WORK_POLL_INTERVAL;

@@ -236,3 +236,18 @@ release-tag VERSION: (release-preflight VERSION)
     git push origin "v{{VERSION}}"
     @echo "Tag pushed. When the release workflow has passed and published v{{VERSION}},"
     @echo "publish the crate: cargo publish --locked"
+
+# Check the built CLI in a pseudo-terminal and measure peak resident memory.
+runtime-check:
+    cargo build --locked
+    python3 scripts/check-terminal.py "${CARGO_TARGET_DIR:-target}/debug/treemd"
+    python3 scripts/check-memory.py "${CARGO_TARGET_DIR:-target}/debug/treemd"
+
+bench:
+    cargo bench --locked --bench documents
+
+fuzz:
+    cargo +nightly fuzz run markdown -- -max_total_time=120 -max_len=8192 -timeout=10
+
+coverage:
+    cargo +nightly llvm-cov --branch --locked --all-features --lib --tests --lcov --output-path target/coverage.lcov

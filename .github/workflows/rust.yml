@@ -74,6 +74,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Run tests
         run: cargo test --all-targets --all-features --locked
+      - name: Exercise terminal and memory budgets
+        if: runner.os == 'Linux'
+        run: |
+          python3 scripts/check-terminal.py target/debug/treemd
+          python3 scripts/check-memory.py target/debug/treemd
       - name: Run doc examples
         run: cargo test --doc --all-features --locked
 
@@ -179,3 +184,43 @@ jobs:
         with:
           command: check
           arguments: --all-features --locked
+
+  extended:
+    name: Weekly ${{ matrix.check }}
+    if: github.event_name == 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [fuzz, coverage, benchmarks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: nightly
+          components: llvm-tools-preview
+      - name: Fuzz document parsing
+        if: matrix.check == 'fuzz'
+        run: |
+          cargo install --locked cargo-fuzz --version 0.13.1
+          cargo fuzz run markdown -- -max_total_time=120 -max_len=8192 -timeout=10
+      - name: Branch coverage
+        if: matrix.check == 'coverage'
+        run: |
+          cargo install --locked cargo-llvm-cov --version 0.9.4
+          cargo llvm-cov --branch --locked --all-features --lib --tests --lcov --output-path coverage.lcov
+      - name: Performance baseline
+        if: matrix.check == 'benchmarks'
+        run: cargo bench --locked --bench documents -- --save-baseline weekly
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: quality-${{ matrix.check }}
+          if-no-files-found: ignore
+          path: |
+            coverage.lcov
+            target/criterion/
+            fuzz/artifacts/
