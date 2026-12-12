@@ -246,6 +246,7 @@ fn main() -> Result<()> {
             query_str,
             args.query_output.as_deref(),
             args.exit_status,
+            args.query_report,
         );
     }
 
@@ -776,37 +777,50 @@ fn handle_query_mode(
     query_str: &str,
     output_format: Option<&str>,
     exit_status: bool,
+    report: bool,
 ) -> Result<()> {
     use treemd::query::{self, OutputFormat};
 
-    // Parse output format
+    let started = std::time::Instant::now();
+    let fail = |code: i32, message: String| -> ! {
+        if report {
+            eprintln!(
+                "{}",
+                serde_json::json!({"version":1, "exit_code":code, "error":message})
+            );
+        } else {
+            eprintln!("{message}");
+        }
+        process::exit(code)
+    };
     let format = output_format
         .map(|s| s.parse::<OutputFormat>())
         .transpose()
-        .map_err(|e| {
-            eprintln!("Error: {}", e);
-            process::exit(2);
-        })?
-        .unwrap_or(OutputFormat::Plain);
-
-    // jq's exit codes: 3 for a query that does not parse, 5 for one that
-    // fails while running. Both were 1, which `--exit-status` also uses for
-    // no results, so a script could not tell a typo from an empty match.
-    let parsed = query::parse(query_str).unwrap_or_else(|e| {
-        eprintln!("{}", e);
-        process::exit(3);
-    });
+        .unwrap_or_else(|e| fail(2, format!("Error: {e}")))
+        .unwrap_or_default();
+    let parsed = query::parse(query_str).unwrap_or_else(|e| fail(3, e.to_string()));
     let slug_style = treemd::Config::load().content.slug_style;
     match query::engine(doc)
         .with_slug_style(slug_style)
         .execute(&parsed)
     {
         Ok(results) => {
+            if report {
+                let code = i32::from(exit_status && results.is_empty());
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"version":1, "exit_code":code, "results":results.len(),
+                    "input_bytes":doc.content.len(), "elapsed_us":started.elapsed().as_micros()})
+                );
+            }
             // No results prints nothing, like jq, except as JSON, which is
             // always one array so a consumer can parse it the same way
             // whatever the count: `[]` when nothing matched.
             if !results.is_empty()
-                || matches!(format, OutputFormat::Json | OutputFormat::JsonPretty)
+                || matches!(
+                    format,
+                    OutputFormat::Json | OutputFormat::JsonPretty | OutputFormat::JsonV1
+                )
             {
                 let output = query::format_output(&results, format);
                 println!("{}", cli::terminal::display(&output));
@@ -816,10 +830,7 @@ fn handle_query_mode(
             }
             Ok(())
         }
-        Err(e) => {
-            eprintln!("{}", e);
-            process::exit(5);
-        }
+        Err(e) => fail(5, e.to_string()),
     }
 }
 

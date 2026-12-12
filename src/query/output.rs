@@ -7,6 +7,10 @@ use super::value::{Value, exact_integer};
 pub fn format(values: &[Value], format: OutputFormat) -> String {
     match format {
         OutputFormat::Plain => format_plain(values),
+        OutputFormat::JsonV1 => format!(
+            r#"{{"version":1,"results":{}}}"#,
+            format_json(values, false)
+        ),
         OutputFormat::Json => format_json(values, false),
         OutputFormat::JsonPretty => format_json(values, true),
         OutputFormat::JsonLines => format_json_lines(values),

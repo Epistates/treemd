@@ -114,6 +114,8 @@ pub enum OutputFormat {
     Plain,
     /// JSON array
     Json,
+    /// Schema version and JSON array
+    JsonV1,
     /// Pretty-printed JSON
     JsonPretty,
     /// Line-delimited JSON (one JSON value per line)
@@ -131,6 +133,7 @@ impl std::str::FromStr for OutputFormat {
         match s.to_lowercase().as_str() {
             "plain" | "text" => Ok(Self::Plain),
             "json" => Ok(Self::Json),
+            "json-v1" => Ok(Self::JsonV1),
             "json-pretty" | "jsonpretty" | "jsonp" => Ok(Self::JsonPretty),
             "jsonl" | "jsonlines" | "ndjson" => Ok(Self::JsonLines),
             "md" | "markdown" => Ok(Self::Markdown),

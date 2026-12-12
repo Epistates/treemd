@@ -237,11 +237,16 @@ pub struct Cli {
     #[arg(long = "query-help")]
     pub query_help: bool,
 
+    /// Report query statistics or evaluation errors as versioned JSON on stderr.
+    #[arg(long, requires = "query")]
+    pub query_report: bool,
+
     /// Output format for query results
     ///
     /// Controls how query results are displayed:
     ///   plain       - Human-readable text (default)
     ///   json        - Compact JSON, always an array
+    ///   json-v1     Versioned object with a results array
     ///   json-pretty - Pretty-printed JSON array (alias: jsonp)
     ///   jsonl       - One JSON value per line
     ///   md          - Raw markdown

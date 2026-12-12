@@ -797,6 +797,31 @@ fn links_with_other_schemes_are_external() {
 }
 
 #[test]
+fn query_contract_and_diagnostics_are_separate() {
+    let (out, err, code) = run_with_stdin(
+        &[
+            "-q",
+            ".h | count",
+            "--query-output",
+            "json-v1",
+            "--query-report",
+        ],
+        "# Hi\n",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), r#"{"version":1,"results":[1]}"#);
+    let stats: serde_json::Value = serde_json::from_str(&err).unwrap();
+    assert_eq!(stats["input_bytes"], 5);
+    assert_eq!(stats["results"], 1);
+    let (_, err, code) = run_with_stdin(&["-q", "(", "--query-report"], "# Hi");
+    assert_eq!(code, 3);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&err).unwrap()["exit_code"],
+        3
+    );
+}
+
+#[test]
 fn input_budget_applies_to_local_files() {
     let result = Command::new(bin())
         .env("TREEMD_MAX_INPUT_BYTES", "3")
