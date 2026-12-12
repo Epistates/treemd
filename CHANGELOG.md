@@ -9,11 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `:saveas PATH` writes an exclusive copy. `:reload` reads a local file when there are no pending edits. The optional `[session]` settings preserve reading state and recovery drafts.
+- `--query-output json-v1` wraps results in a versioned object. `--query-report` emits diagnostics on stderr. `TREEMD_MAX_INPUT_BYTES` lowers the document size limit.
+
 - **Text can be selected and copied.** Drag across the content: the selection is clipped to the pane, scrolls while the pointer is held past its top or bottom, and is copied when the button is released. `v` and `V` do the same from the keyboard, character by character or whole line at a time, with `h`/`j`/`k`/`l` or the arrows, `0`/`$`, `g`/`G`, `Ctrl+d`/`Ctrl+u`, `o` to swap the ends, `y` or `Enter` to copy, and `Esc` to clear. In interactive mode the selection starts on the current element, and a code block's fences are left out. It stays highlighted after copying, to adjust and copy again; `y` in Normal or Interactive mode copies it before the section or element. Wrapped rows are joined without a newline, and a code block's background padding is never copied
 - **A bare `treemd` starts on the document you mean.** With one markdown file in the directory it opens it directly, as its real path, so links, images, reloads and saves work as they do for `treemd notes.md`. With several, the picker opens with README selected, in any case and with any markdown extension, rather than whichever name sorts first
 - **`0` goes to the first item**, in Normal and Interactive modes, as in vim. After a count it is another digit, so `10j` still works
 
 ### Fixed
+
+- Creating a linked document respects concurrent creations and opens sibling files under the repository root. Saves check file identity and stream the conflict check under a file lock.
+- Query selectors exclude frontmatter links. Heading bodies share source ranges and unrelated indexes load on demand.
+- Compact outlines prioritize heading text and render only visible rows. The command palette hides aliases that would be cut off.
 
 - **A checkbox save writes only the checkbox.** With table edits buffered, ticking a task saved them too, without being asked, and cleared their undo. The file now gets only the checkbox; the table edits stay pending, and the in-memory document keeps both. Ticking a section's last open task no longer restores the old section's scroll or element index into whatever section took its row
 - **The todo filter sees the tasks the parser sees.** A headingless task list had no overview row; a `#` inside a fence ended the preamble early; and task-looking lines in code or a `<details>` block counted. When no open task remains, the filter turns itself off. Finding tasks and their ancestors is linear, rather than rescanning every ancestor's section
@@ -24,6 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Documentation
 
 - **The README covers text selection and bare `treemd`**, and lists `TextSelection` among the keybinding modes
+
+### Rust API changes
+
+- Custom query functions now use `ctx.links()` and `ctx.frontmatter()`. Document text uses `Arc<str>` in query values. Heading content and Markdown are shared ranges that dereference to `str`. Use `.to_string()` for an owned copy. Exhaustive matches on `OutputFormat` need the new `JsonV1` variant.
+- The TUI checks watcher events against the saved revision. The `App::suppress_file_watch` flag was removed.
 
 ### Internal
 

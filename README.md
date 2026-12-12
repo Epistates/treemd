@@ -102,8 +102,16 @@ there, `Esc` goes back.
 section's links and follows one by number. `i` steps through the section's
 elements one at a time: checkboxes, tables, links, code blocks, images and
 `<details>`. In interactive mode, `Enter` uses the element, `y` copies it and
-`e` opens your editor at its line. Table cells are edited in place, and every
-change is written back to the file. `Ctrl+z` undoes the last edit.
+`e` opens your editor at its line. Checkboxes save immediately. Table edits stay
+in memory until you run `:w`. Use `:u` to undo the last pending edit.
+
+If someone changes the file while you edit, treemd refuses to overwrite it.
+Use `:saveas draft.md` to write the current text to a new file in the working
+directory. A full path works too. Existing destinations are refused. The
+original stays open with edits pending. Undo them with `:u`, then run
+`:reload` to read the external changes. Compare the draft with the original
+before merging. [Storage and recovery](docs/operations.md) covers crash
+recovery and concurrent editing.
 
 Drag across the content to select text: the selection is clipped to the
 content pane, so the outline and borders never end up in the clipboard. Drag
@@ -383,14 +391,22 @@ a regex, and `parent`, `children`, `siblings`, `next`, `prev` and
 `descendants` walk the outline from a heading.
 
 `--query-output` picks `plain` (the default), `json`, `json-pretty`, `jsonl`,
-`md` or `tree`. The JSON formats always print an array, `[]` when nothing
-matches.
+`json-v1`, `md` or `tree`. Both `json` and `json-pretty` return an array,
+including `[]` for no matches. `jsonl` prints one value per line. Use
+`json-v1` for a versioned envelope and `--query-report` for statistics and
+query errors on stderr. See the [automation contract](docs/operations.md#automation).
+
+Body selectors skip leading YAML and TOML metadata. Query it with
+`.frontmatter`.
 
 A query that matches nothing exits 0, as in jq; add `-e` to exit 1 instead. A
 query that doesn't parse exits 3, and one that fails while running, such as
 `"a" - 1`, exits 5.
 
 ## Remote and piped documents
+
+To lower the input limit, set `TREEMD_MAX_INPUT_BYTES` to a positive number
+of bytes up to 104857600. Remote documents also have a 10 MiB ceiling.
 
 ```sh
 treemd https://example.com/guide.md   # any markdown URL
@@ -424,6 +440,10 @@ width in the TUI, keeping your comments:
 Every setting, with its default:
 
 ```toml
+[session]
+remember_position = false     # restore heading, scroll, folds and bookmark
+recovery = false              # keep a local Markdown draft during table edits
+
 [ui]
 theme = "OceanDark"             # see Themes; "auto" follows the terminal's background
 theme_light = "GitHubLight"     # the theme "auto" picks on a light background
@@ -597,6 +617,10 @@ Issues and pull requests are welcome. The project uses
 ```bash
 just gate        # format, lints, docs and every test: what CI runs
 just deny        # licenses and advisories, with cargo-deny
+just runtime-check # Python 3 on Unix, terminal interaction and peak memory
+just bench       # Criterion benchmarks
+just fuzz        # nightly Rust and cargo-fuzz
+just coverage    # nightly Rust, llvm-tools-preview and cargo-llvm-cov
 just screenshots # every screen in every theme, as SVGs in target/screenshots
 ```
 
