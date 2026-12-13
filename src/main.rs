@@ -118,10 +118,7 @@ fn main() -> Result<()> {
     let (input_source, needs_file_picker, file_picker_dir) = if let Some(ref spec) = remote_spec {
         match fetch_remote(spec) {
             Ok(content) => (treemd::input::InputSource::Stdin(content), false, None),
-            Err(e) => {
-                eprintln!("Error: {}", e);
-                process::exit(1);
-            }
+            Err(e) => input_failed(&args, format!("Error: {e}")),
         }
     } else {
         let picker_placeholder = || {
@@ -145,10 +142,7 @@ fn main() -> Result<()> {
             None if treemd::input::is_stdin_piped() => {
                 match treemd::input::determine_input_source(None) {
                     Ok(source) => (source, false, None),
-                    Err(e) => {
-                        eprintln!("Error reading input: {}", e);
-                        process::exit(1);
-                    }
+                    Err(e) => input_failed(&args, format!("Error reading input: {e}")),
                 }
             }
             // Nothing to read. The TUI can offer the directory's markdown
@@ -166,10 +160,10 @@ fn main() -> Result<()> {
                         opened_file = Some(path.clone());
                         match treemd::input::determine_input_source(Some(path.as_path())) {
                             Ok(source) => (source, false, None),
-                            Err(e) => {
-                                eprintln!("Error reading {}: {}", path.display(), e);
-                                process::exit(1);
-                            }
+                            Err(e) => input_failed(
+                                &args,
+                                format!("Error reading {}: {e}", path.display()),
+                            ),
                         }
                     }
                     StartupTarget::Empty => {
@@ -182,20 +176,19 @@ fn main() -> Result<()> {
             }
             Some(path) if path.is_dir() => {
                 if cli_mode {
-                    eprintln!(
-                        "error: {} is a directory; name a markdown file",
-                        path.display()
+                    input_failed(
+                        &args,
+                        format!(
+                            "error: {} is a directory; name a markdown file",
+                            path.display()
+                        ),
                     );
-                    process::exit(1);
                 }
                 (picker_placeholder(), true, Some(path.clone()))
             }
             Some(path) => match treemd::input::determine_input_source(Some(path.as_path())) {
                 Ok(source) => (source, false, None),
-                Err(e) => {
-                    eprintln!("Error reading {}: {}", path.display(), e);
-                    process::exit(1);
-                }
+                Err(e) => input_failed(&args, format!("Error reading {}: {e}", path.display())),
             },
         }
     };
@@ -769,6 +762,21 @@ fn extract_section(doc: &Document, section_name: &str) {
     }
 
     println!("{}", cli::terminal::display(doc.content[start..end].trim()));
+}
+
+/// No document to work on: a file that cannot be read, a fetch that failed.
+/// Exit 1, as `-e` with no match does; with `--query-report` the report line
+/// says which it was, so a script can tell the two apart.
+fn input_failed(args: &Cli, message: String) -> ! {
+    if args.query.is_some() && args.query_report {
+        eprintln!(
+            "{}",
+            serde_json::json!({"version":1, "exit_code":1, "error":message})
+        );
+    } else {
+        eprintln!("{message}");
+    }
+    process::exit(1)
 }
 
 fn handle_query_mode(
