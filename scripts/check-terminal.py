@@ -56,11 +56,19 @@ with tempfile.TemporaryDirectory() as directory:
                 if status:
                     raise SystemExit(f"Terminal exited with status {status}")
                 break
-            time.sleep(.05)
+            # Keep reading, as a terminal does. Output written on the way out
+            # otherwise fills the pseudo-terminal and the child never exits.
+            if select.select([fd], [], [], .05)[0]:
+                try:
+                    os.read(fd, 65536)
+                except OSError:
+                    pass
         else:
             raise TimeoutError("Terminal did not exit")
     finally:
+        # Close the terminal before reaping: a child with output still queued
+        # for an unread terminal cannot finish exiting, and waitpid hangs.
+        os.close(fd)
         if pid:
             os.kill(pid, signal.SIGKILL)
             os.waitpid(pid, 0)
-        os.close(fd)
