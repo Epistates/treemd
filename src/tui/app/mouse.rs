@@ -1027,6 +1027,31 @@ mod tests {
         );
     }
 
+    /// A table too wide for the pane is drawn one cell to a line, and a
+    /// click on a line selects its cell, as a click on a grid's cell does.
+    #[test]
+    fn a_click_selects_a_cell_of_a_stacked_table() {
+        let headers: Vec<String> = (1..=20).map(|i| format!("C{i}")).collect();
+        let values: Vec<String> = (1..=20).map(|i| format!("v{i}")).collect();
+        let md = format!(
+            "# A\n\n| {} |\n|{}\n| {} |\n",
+            headers.join(" | "),
+            "---|".repeat(20),
+            values.join(" | ")
+        );
+        let mut app = app_with(&md);
+        draw(&mut app);
+        app.content_scroll = 10;
+        let screen = draw(&mut app);
+        assert!(
+            screen.iter().any(|row| row.contains("C3: v3")),
+            "{screen:#?}"
+        );
+        click(&mut app, "v3");
+        assert_eq!(app.mode, AppMode::Interactive);
+        assert_eq!(app.interactive_state.selected_cell(), Some((1, 2)));
+    }
+
     /// A task's row selects it like any element. Its box is the control.
     #[test]
     fn a_click_on_a_task_selects_it() {
