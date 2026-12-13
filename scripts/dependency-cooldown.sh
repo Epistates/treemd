@@ -22,7 +22,7 @@ set -euo pipefail
 days=7
 # The crates Epistates publishes, as shell patterns.
 own='turbovault-* opensesame'
-reviewed='toml_parser@1.1.7+spec-1.1.0'
+reviewed='toml_parser@1.1.7+spec-1.1.0 serde_json@1.0.157'
 allowed="$reviewed ${COOLDOWN_ALLOW:-}"
 
 cd "$(dirname "$0")/.."
