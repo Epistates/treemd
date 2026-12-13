@@ -202,6 +202,27 @@ pub struct TableGrid {
     pub rows: Vec<Range<usize>>,
     /// The columns of each cell, from the start of the line.
     pub cols: Vec<Range<usize>>,
+    /// For a table too wide for its pane, drawn one cell to a line: the
+    /// lines of each cell, from the table's first line, with its (row,
+    /// column). Empty for a table drawn as a grid, whose cells `rows` and
+    /// `cols` place.
+    pub stacked: Vec<(Range<usize>, (usize, usize))>,
+}
+
+impl TableGrid {
+    /// The cell at `line` of the table, `column` cells in.
+    pub(crate) fn cell_at(&self, line: usize, column: usize) -> Option<(usize, usize)> {
+        if !self.stacked.is_empty() {
+            return self
+                .stacked
+                .iter()
+                .find(|(lines, _)| lines.contains(&line))
+                .map(|(_, cell)| *cell);
+        }
+        let row = self.rows.iter().position(|rows| rows.contains(&line));
+        let col = self.cols.iter().position(|cols| cols.contains(&column));
+        row.zip(col)
+    }
 }
 
 /// What is under a point in the content pane.
@@ -425,10 +446,7 @@ impl ContentView {
             // A table too wide for the pane is wrapped, and its columns are
             // then not where the grid says, so only the table is found.
             RegionArea::Table(grid) if self.row_of_line(line + 1) - self.row_of_line(line) == 1 => {
-                let table_line = line - region.lines.start;
-                let row = grid.rows.iter().position(|rows| rows.contains(&table_line));
-                let col = grid.cols.iter().position(|cols| cols.contains(&column));
-                row.zip(col)
+                grid.cell_at(line - region.lines.start, column)
             }
             _ => None,
         };

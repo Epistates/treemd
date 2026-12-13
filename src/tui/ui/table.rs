@@ -10,7 +10,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::tui::ui::format_inline_markdown;
-use crate::tui::ui::util::{align_text, terminal_width, wrap_text};
+use crate::tui::ui::util::{align_text, terminal_width, truncate_with_ellipsis, wrap_text};
 
 /// Context for rendering a table row
 pub struct TableRenderContext<'a> {
@@ -24,6 +24,11 @@ pub struct TableRenderContext<'a> {
 
 /// Minimum column width (including padding) to maintain readability
 const MIN_COL_WIDTH: usize = 3;
+
+/// The narrowest a clipped column may get, padding included, before the
+/// table is drawn stacked instead: six cells of text. Narrower, a column
+/// wraps a word a letter or two to a line, and the table cannot be read.
+const MIN_READABLE_COL: usize = 8;
 
 /// One space either side of a cell's text. Included in every column width, and
 /// reserved again by `render_table_row` when it wraps, so the two must agree.
@@ -40,9 +45,12 @@ const CELL_PADDING: usize = 2;
 /// Instead, find the largest cap where trimming every column to it fits, which
 /// takes space only from columns above the cap. Narrow columns are untouched
 /// until every wider one has come down to their size.
-fn fit_columns_to_budget(col_widths: &mut [usize], budget: usize) {
+///
+/// Returns the cap the widest columns were cut to, or `None` when the table
+/// fits as it is.
+fn fit_columns_to_budget(col_widths: &mut [usize], budget: usize) -> Option<usize> {
     if col_widths.is_empty() || col_widths.iter().sum::<usize>() <= budget {
-        return;
+        return None;
     }
 
     let capped_total = |cap: usize, w: &[usize]| -> usize {
@@ -83,6 +91,7 @@ fn fit_columns_to_budget(col_widths: &mut [usize], budget: usize) {
         col_widths[idx] += 1;
         slack -= 1;
     }
+    Some(lo)
 }
 
 /// How wide a cell's text is on screen. Inline code is drawn without its
@@ -253,7 +262,23 @@ pub fn render_table_grid(
     if let Some(max_width) = available_width {
         let border_width = col_count + 1; // │ between and around columns
         let budget = usize::from(max_width).saturating_sub(border_width + prefix_width);
-        fit_columns_to_budget(&mut col_widths, budget);
+        // Too narrow to read as a grid: the columns would wrap a word a
+        // letter or two to a line, or not fit at all, every row then wider
+        // than the pane and wrapped into the next. One cell to a line reads.
+        let too_narrow = col_count * MIN_COL_WIDTH > budget
+            || fit_columns_to_budget(&mut col_widths, budget)
+                .is_some_and(|cap| cap < MIN_READABLE_COL);
+        if too_narrow {
+            return render_stacked(
+                headers,
+                rows,
+                theme,
+                is_selected,
+                in_table_mode,
+                selected_cell,
+                usize::from(max_width).saturating_sub(prefix_width),
+            );
+        }
     }
 
     // Each cell sits between two borders, the first after the prefix.
@@ -365,6 +390,174 @@ pub fn render_table_grid(
     lines.push(Line::from(bottom_border_spans));
 
     (lines, grid)
+}
+
+/// A table too wide for `width` cells as a column of records: each row a
+/// block of `Header: value` lines, the header row a block of its names,
+/// between rules. Values wrap under themselves, or under the label when the
+/// label leaves them too little room.
+fn render_stacked(
+    headers: &[String],
+    rows: &[Vec<String>],
+    theme: &Theme,
+    is_selected: bool,
+    in_table_mode: bool,
+    selected_cell: Option<(usize, usize)>,
+    width: usize,
+) -> (Vec<Line<'static>>, TableGrid) {
+    const LEFT: &str = "│ ";
+    let border = Style::default().fg(theme.table_border);
+    let label_style = Style::default()
+        .fg(theme.heading_color(3))
+        .add_modifier(Modifier::BOLD);
+    let selected_style = theme.selected_link_style().add_modifier(Modifier::BOLD);
+    let has_prefix = in_table_mode || is_selected;
+    let inner = width.saturating_sub(terminal_width(LEFT)).max(1);
+
+    let mut lines = Vec::new();
+    let mut grid = TableGrid::default();
+    let rule = |corner: &str, first: bool| -> Line<'static> {
+        let mut spans = Vec::new();
+        if first && is_selected && !in_table_mode {
+            spans.push(Span::styled("→ ", theme.marker_style()));
+        } else if has_prefix {
+            spans.push(Span::raw("  "));
+        }
+        spans.push(Span::styled(
+            format!("{corner}{}", "─".repeat(width.saturating_sub(1))),
+            border,
+        ));
+        Line::from(spans)
+    };
+
+    lines.push(rule("┌", true));
+    let records = std::iter::once(headers).chain(rows.iter().map(Vec::as_slice));
+    for (row, cells) in records.enumerate() {
+        if row > 0 {
+            lines.push(rule("├", false));
+        }
+        let row_start = lines.len();
+        for (col, header) in headers.iter().enumerate() {
+            let selected = selected_cell == Some((row, col));
+            let (label, value) = if row == 0 {
+                (String::new(), header.as_str())
+            } else {
+                (
+                    format!("{header}: "),
+                    cells.get(col).map_or("", String::as_str),
+                )
+            };
+            // A label taking most of the line leaves the value its own lines.
+            let label_width = terminal_width(&label);
+            let beside = label_width + 8 <= inner;
+            let value_width = if beside {
+                inner - label_width
+            } else {
+                inner.saturating_sub(2).max(1)
+            };
+            let mut wrapped = wrap_cell(value, value_width);
+            if wrapped.is_empty() {
+                wrapped.push(String::new());
+            }
+            let value_style = if selected {
+                selected_style
+            } else if row == 0 {
+                label_style
+            } else {
+                theme.text_style()
+            };
+
+            let cell_start = lines.len();
+            if !beside && !label.is_empty() {
+                let label = truncate_with_ellipsis(label.trim_end(), inner);
+                lines.push(stacked_line(
+                    vec![Span::styled(label, label_style)],
+                    row,
+                    col,
+                    selected_cell,
+                    in_table_mode,
+                    has_prefix,
+                    border,
+                    theme,
+                ));
+            }
+            for (i, text) in wrapped.into_iter().enumerate() {
+                let mut spans = Vec::new();
+                if beside {
+                    if i == 0 {
+                        spans.push(Span::styled(label.clone(), label_style));
+                    } else {
+                        spans.push(Span::raw(" ".repeat(label_width)));
+                    }
+                } else if !label.is_empty() {
+                    spans.push(Span::raw("  "));
+                }
+                if selected || !text.contains('`') {
+                    let shown = if selected {
+                        text.replace('`', "")
+                    } else {
+                        text
+                    };
+                    // An empty selected cell still shows where the cursor is.
+                    let shown = if shown.is_empty() && selected {
+                        " ".to_string()
+                    } else {
+                        shown
+                    };
+                    spans.push(Span::styled(shown, value_style));
+                } else {
+                    for span in format_inline_markdown(&text, theme) {
+                        let style =
+                            if span.style == Style::default() || span.style == theme.text_style() {
+                                value_style
+                            } else {
+                                span.style
+                            };
+                        spans.push(Span::styled(span.content.into_owned(), style));
+                    }
+                }
+                let first_of_cell = lines.len() == cell_start;
+                lines.push(stacked_line(
+                    spans,
+                    row,
+                    col,
+                    selected_cell.filter(|_| first_of_cell),
+                    in_table_mode,
+                    has_prefix,
+                    border,
+                    theme,
+                ));
+            }
+            grid.stacked.push((cell_start..lines.len(), (row, col)));
+        }
+        grid.rows.push(row_start..lines.len());
+    }
+    lines.push(rule("└", false));
+    (lines, grid)
+}
+
+/// One line of a stacked table: the row pointer in table mode on the
+/// selected cell's first line, the left border, then `spans`.
+#[allow(clippy::too_many_arguments)]
+fn stacked_line(
+    spans: Vec<Span<'static>>,
+    row: usize,
+    col: usize,
+    selected_cell: Option<(usize, usize)>,
+    in_table_mode: bool,
+    has_prefix: bool,
+    border: Style,
+    theme: &Theme,
+) -> Line<'static> {
+    let mut line = Vec::with_capacity(spans.len() + 2);
+    if in_table_mode && selected_cell == Some((row, col)) {
+        line.push(Span::styled("→ ", theme.marker_style()));
+    } else if has_prefix {
+        line.push(Span::raw("  "));
+    }
+    line.push(Span::styled("│ ", border));
+    line.extend(spans);
+    Line::from(line)
 }
 
 /// Render a single table row with proper alignment and styling
@@ -566,6 +759,120 @@ mod tests {
 
     mod render_table_tests {
         use super::*;
+
+        fn line_text(line: &Line) -> String {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect()
+        }
+
+        /// Twelve columns in 40 cells cannot be a grid even at the narrowest
+        /// columns. Drawn as one, each row overflowed the pane and wrapped
+        /// into the next. One cell to a line, every line fits, every value
+        /// sits beside its header, and the grid finds each cell by line.
+        #[test]
+        fn a_table_too_wide_for_any_grid_is_stacked() {
+            let theme = Theme::from_name(crate::tui::theme::ThemeName::OceanDark);
+            let headers: Vec<String> = (1..=12).map(|i| format!("H{i}")).collect();
+            let rows = vec![
+                (1..=12).map(|i| format!("a{i}")).collect::<Vec<_>>(),
+                (1..=12).map(|i| format!("b{i}")).collect(),
+            ];
+            let (lines, grid) =
+                render_table_grid(&headers, &[], &rows, &theme, false, false, None, Some(40));
+            let text: Vec<String> = lines.iter().map(line_text).collect();
+            assert!(
+                text.iter().all(|line| terminal_width(line) <= 40),
+                "{text:#?}"
+            );
+            assert!(text.iter().any(|line| line == "│ H12: b12"), "{text:#?}");
+            assert_eq!(grid.rows.len(), 3, "the header and two rows");
+            assert_eq!(grid.stacked.len(), 36);
+            let (lines_of_b3, _) = grid
+                .stacked
+                .iter()
+                .find(|(_, cell)| *cell == (2, 2))
+                .unwrap();
+            assert_eq!(text[lines_of_b3.start], "│ H3: b3");
+            assert_eq!(grid.cell_at(lines_of_b3.start, 30), Some((2, 2)));
+        }
+
+        /// A header too long to leave its value room gets a line of its own,
+        /// cut to fit, and the value goes on the lines under it.
+        #[test]
+        fn a_long_header_puts_its_value_underneath() {
+            let theme = Theme::from_name(crate::tui::theme::ThemeName::OceanDark);
+            let mut headers: Vec<String> = (1..=11).map(|i| format!("H{i}")).collect();
+            headers.push("A header far too long to share a line with anything".into());
+            let rows = vec![(1..=12).map(|i| format!("v{i}")).collect::<Vec<_>>()];
+            let (lines, _) =
+                render_table_grid(&headers, &[], &rows, &theme, false, false, None, Some(30));
+            let text: Vec<String> = lines.iter().map(line_text).collect();
+            assert!(
+                text.iter().all(|line| terminal_width(line) <= 30),
+                "{text:#?}"
+            );
+            let at = text.iter().position(|line| line.ends_with("v12")).unwrap();
+            assert_eq!(text[at], "│   v12");
+            assert!(text[at - 1].starts_with("│ A header") && text[at - 1].ends_with('…'));
+        }
+
+        /// In table mode the pointer marks the selected cell's line, and the
+        /// cell is drawn selected, as in a grid.
+        #[test]
+        fn a_stacked_table_shows_the_selected_cell() {
+            let theme = Theme::from_name(crate::tui::theme::ThemeName::OceanDark);
+            let headers: Vec<String> = (1..=12).map(|i| format!("H{i}")).collect();
+            let rows = vec![(1..=12).map(|i| format!("a{i}")).collect::<Vec<_>>()];
+            let (lines, grid) = render_table_grid(
+                &headers,
+                &[],
+                &rows,
+                &theme,
+                true,
+                true,
+                Some((1, 4)),
+                Some(40),
+            );
+            let (at, _) = grid
+                .stacked
+                .iter()
+                .find(|(_, cell)| *cell == (1, 4))
+                .unwrap();
+            assert_eq!(line_text(&lines[at.start]), "→ │ H5: a5");
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| terminal_width(&line_text(line)) <= 40)
+            );
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line_text(line).starts_with("→"))
+                    .count(),
+                1
+            );
+        }
+
+        /// Narrowed so each column keeps six cells of text, a table stays a
+        /// grid. Narrower, its words would wrap a letter or two to a line,
+        /// and it is stacked.
+        #[test]
+        fn a_table_stays_a_grid_while_its_columns_can_be_read() {
+            let theme = Theme::from_name(crate::tui::theme::ThemeName::OceanDark);
+            let headers: Vec<String> = (1..=4).map(|i| format!("Header {i}")).collect();
+            let rows = vec![(1..=4).map(|i| format!("value {i}")).collect::<Vec<_>>()];
+            let (_, grid) =
+                render_table_grid(&headers, &[], &rows, &theme, false, false, None, Some(40));
+            assert!(grid.stacked.is_empty());
+            assert_eq!(grid.cols.len(), 4);
+            assert!(grid.cols.iter().all(|cols| cols.len() >= MIN_READABLE_COL));
+
+            let (_, grid) =
+                render_table_grid(&headers, &[], &rows, &theme, false, false, None, Some(36));
+            assert!(!grid.stacked.is_empty());
+        }
 
         fn text(lines: &[Line]) -> Vec<String> {
             lines
