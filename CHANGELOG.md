@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **A table too narrow to read as a grid is drawn one cell to a line.** When a pane is so narrow that a table's columns would wrap their words a letter or two to a line, or could not fit at all, each row is now a block of `Header: value` lines between rules, the header row a block of its names. Drawn as a grid, such a table was unreadable, and one too wide for any grid wrapped each row into the next, borders and all. Clicks, table mode and cell editing work on the stacked form as on the grid: `j`/`k` move between rows and `h`/`l` between a row's cells
+- **A table too narrow to read as a grid is drawn one cell to a line.** When a pane is so narrow that a table's columns would wrap their words a letter or two to a line, or could not fit at all, each row is now a block of `Header: value` lines between rules, the header row a block of its names. Drawn as a grid, such a table was unreadable, and one too wide for any grid wrapped each row into the next, borders and all. Clicks, table mode and cell editing work on the stacked form as on the grid: `j`/`k` move between rows and `h`/`l` between a row's cells. To keep every table a grid, set `narrow_tables = "grid"` under `[content]`
 
 ## [0.13.0] - 2026-12-12
 

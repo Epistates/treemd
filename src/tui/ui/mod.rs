@@ -4,7 +4,7 @@ mod screenshots;
 mod table;
 pub mod util;
 
-use crate::config::CodeFences;
+use crate::config::{CodeFences, NarrowTables};
 use crate::keybindings::{Action, KeybindingMode};
 use crate::tui::app::{App, AppMode, Focus, OutlineSearch, Overlay, Target, Targets};
 use crate::tui::content_view::{ContentView, Region, Rendered};
@@ -654,6 +654,7 @@ fn content_view(app: &mut App, theme: &Theme, width: u16) -> std::sync::Arc<Cont
         displayed_key,
         width,
         app.code_fences,
+        app.narrow_tables,
         app.interactive_state.render_state_key(),
         app.pictures.key(),
     ));
@@ -676,6 +677,7 @@ fn content_view(app: &mut App, theme: &Theme, width: u16) -> std::sync::Arc<Cont
                     Some(width),
                     &app.pictures,
                     app.code_fences,
+                    app.narrow_tables,
                 )
             });
             app.content_cache.rendered = Some((render_key, Arc::clone(&rendered)));
@@ -1661,6 +1663,7 @@ fn render_markdown_enhanced(
     available_width: Option<u16>,
     pictures: &Pictures,
     fences: CodeFences,
+    tables: NarrowTables,
 ) -> Text<'static> {
     Text::from(
         render_markdown_with_blocks(
@@ -1672,6 +1675,7 @@ fn render_markdown_enhanced(
             available_width,
             pictures,
             fences,
+            tables,
         )
         .lines,
     )
@@ -1718,6 +1722,7 @@ fn render_markdown_with_blocks(
     available_width: Option<u16>,
     pictures: &Pictures,
     fences: CodeFences,
+    tables: NarrowTables,
 ) -> Rendered {
     let mut lines = Vec::new();
     let mut regions: Vec<Region> = Vec::new();
@@ -2114,6 +2119,7 @@ fn render_markdown_with_blocks(
                             theme,
                             nested_width,
                             fences,
+                            tables,
                         );
                         let base = idx * ITEM_MULTIPLIER + nested_idx * NESTED_MULTIPLIER;
                         let offset = match nested_block {
@@ -2211,6 +2217,7 @@ fn render_markdown_with_blocks(
                             theme,
                             nested_width,
                             fences,
+                            tables,
                         );
                         for nested_line in nested_lines {
                             let mut spans = vec![Span::styled(
@@ -2278,6 +2285,7 @@ fn render_markdown_with_blocks(
                     in_table_mode,
                     selected_cell,
                     available_width,
+                    tables,
                 );
                 regions.push(Region::table(
                     ElementId::new(block_idx, None),
@@ -2428,6 +2436,7 @@ fn render_markdown_with_blocks(
                                 in_table_mode,
                                 selected_cell,
                                 nested_width,
+                                tables,
                             );
                             // Past the indent every nested line gets.
                             for cols in &mut grid.cols {
@@ -2454,6 +2463,7 @@ fn render_markdown_with_blocks(
                                 theme,
                                 block_width,
                                 fences,
+                                tables,
                             );
                             let first = lines.len();
                             let nested_id = match nested_block {
@@ -2880,6 +2890,7 @@ fn render_block_to_lines(
     theme: &Theme,
     available_width: Option<u16>,
     fences: CodeFences,
+    tables: NarrowTables,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
 
@@ -2949,8 +2960,14 @@ fn render_block_to_lines(
             for nested_block in nested {
                 // Reduce width by indent (2 spaces)
                 let nested_width = available_width.map(|w| w.saturating_sub(2));
-                let nested_lines =
-                    render_block_to_lines(nested_block, highlighter, theme, nested_width, fences);
+                let nested_lines = render_block_to_lines(
+                    nested_block,
+                    highlighter,
+                    theme,
+                    nested_width,
+                    fences,
+                    tables,
+                );
                 for nested_line in nested_lines {
                     let mut spans = vec![Span::raw("  ")];
                     spans.extend(nested_line.spans);
@@ -2973,6 +2990,7 @@ fn render_block_to_lines(
                 false,
                 None,
                 available_width,
+                tables,
             );
             lines.extend(table_lines);
         }
@@ -3002,8 +3020,14 @@ fn render_block_to_lines(
                 for nested in &item.blocks {
                     // Reduce width by indent (2 spaces)
                     let nested_width = available_width.map(|w| w.saturating_sub(2));
-                    let nested_lines =
-                        render_block_to_lines(nested, highlighter, theme, nested_width, fences);
+                    let nested_lines = render_block_to_lines(
+                        nested,
+                        highlighter,
+                        theme,
+                        nested_width,
+                        fences,
+                        tables,
+                    );
                     for nested_line in nested_lines {
                         let mut spans = vec![Span::raw("  ")];
                         spans.extend(nested_line.spans);
@@ -3038,7 +3062,7 @@ fn render_block_to_lines(
                 // Reduce width by blockquote prefix (2 chars)
                 let nested_width = available_width.map(|w| w.saturating_sub(2));
                 let nested_lines =
-                    render_block_to_lines(nested, highlighter, theme, nested_width, fences);
+                    render_block_to_lines(nested, highlighter, theme, nested_width, fences, tables);
                 for nested_line in nested_lines {
                     let mut spans = vec![Span::styled(
                         "│ ",
@@ -3820,6 +3844,7 @@ mod tests {
                     Some(80),
                     &pictures,
                     CodeFences::Full,
+                    NarrowTables::Stack,
                 )
                 .lines
                 .len();
@@ -3857,6 +3882,7 @@ mod tests {
             Some(80),
             &Pictures::default(),
             CodeFences::Full,
+            NarrowTables::Stack,
         )
         .lines
         .iter()

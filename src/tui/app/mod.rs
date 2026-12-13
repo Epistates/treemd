@@ -244,6 +244,7 @@ pub struct App {
     section_highlight: Option<(std::ops::Range<usize>, Option<std::time::Instant>)>,
     pub show_heading_markers: bool, // Show # prefixes in outline sidebar
     pub code_fences: crate::config::CodeFences, // How to delimit fenced code blocks
+    pub narrow_tables: crate::config::NarrowTables, // How to draw a table too narrow for a grid
     /// Whether terminal mouse capture is active. When on, the scroll wheel drives
     /// navigation but the terminal's native click-drag text selection is disabled.
     /// Toggling it off hands the mouse back to the terminal so text can be selected
@@ -579,6 +580,7 @@ impl App {
             section_highlight: None,
             show_heading_markers: config.ui.outline_heading_markers,
             code_fences: config.content.code_fences,
+            narrow_tables: config.content.narrow_tables,
             mouse_capture: true,
             outline_width,
             config_has_custom_outline_width,

@@ -166,6 +166,10 @@ pub struct ContentConfig {
     #[serde(default)]
     pub code_fences: CodeFences,
 
+    /// How a table too narrow to read as a grid is drawn (default: stack)
+    #[serde(default)]
+    pub narrow_tables: NarrowTables,
+
     /// How heading anchors are made, for copied anchors, `-l -o json` ids
     /// and the query language's `.slug` (default: treemd). `github` keeps
     /// `_` and numbers repeated headings, as github.com does
@@ -194,6 +198,18 @@ pub enum CodeFences {
     None,
 }
 
+/// How a table is drawn when the pane is too narrow for its columns to stay
+/// readable, each under eight cells wide, or too narrow to fit at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum NarrowTables {
+    /// One cell to a line, each row a block of `Header: value` lines.
+    #[default]
+    Stack,
+    /// Kept a grid, its columns shrunk and their text wrapped to fit.
+    Grid,
+}
+
 impl Default for ContentConfig {
     fn default() -> Self {
         Self {
@@ -201,6 +217,7 @@ impl Default for ContentConfig {
             hide_latex: default_hide_latex(),
             latex_aggressive: default_latex_aggressive(),
             code_fences: CodeFences::default(),
+            narrow_tables: NarrowTables::default(),
             slug_style: crate::parser::SlugStyle::default(),
         }
     }
