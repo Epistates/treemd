@@ -75,8 +75,11 @@ field counts output values, so the heading count above yields one value.
 Elapsed time covers query preparation and evaluation, excluding document
 loading, Markdown parsing and output formatting. Format errors, query syntax
 errors and evaluation failures provide `version`, `exit_code` and `error`.
-Earlier argument and input errors and unrelated warnings can still be plain
-text. Consumers should check the process status and tolerate extra fields.
+An input error, such as a missing or unreadable file or a failed fetch,
+gives `version`, `exit_code` (1) and `error` too. That tells it apart from
+`-e` with no match, which also exits 1 but reports `results`. Argument
+errors and unrelated warnings can still be plain text. Consumers should
+check the process status and tolerate extra fields.
 
 | Exit | Meaning |
 |---|---|

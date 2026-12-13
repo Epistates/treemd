@@ -832,6 +832,34 @@ fn input_budget_applies_to_local_files() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("3 byte limit"));
 }
 
+/// A missing file and `-e` with no match both exit 1. With the report on,
+/// its line tells a script which of the two happened.
+#[test]
+fn the_report_names_an_input_error() {
+    let result = Command::new(bin())
+        .args(["-q", ".h", "--query-report", "no-such-file.md"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    let report: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&result.stderr).trim()).unwrap();
+    assert_eq!(report["exit_code"], 1);
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("no-such-file.md")
+    );
+    assert!(report.get("results").is_none());
+
+    // Without the report the message stays plain text.
+    let plain = Command::new(bin())
+        .args(["-q", ".h", "no-such-file.md"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&plain.stderr).starts_with("Error reading"));
+}
+
 /// An empty setting is unset, and surrounding spaces are ignored; anything
 /// else that is not a byte count in range is refused.
 #[test]
