@@ -520,10 +520,19 @@ impl Config {
         let keybindings = table.remove("keybindings");
         let mut warnings = Vec::new();
         Self::drop_unreadable(&mut table, &mut warnings);
-        let mut config = match toml::Value::Table(table.clone()).try_into::<Self>() {
-            Ok(config) => config,
-            Err(e) => return unusable(&e),
-        };
+        let mut unknown = Vec::new();
+        let mut config: Self =
+            match serde_ignored::deserialize(toml::Value::Table(table.clone()), |path| {
+                unknown.push(path.to_string())
+            }) {
+                Ok(config) => config,
+                Err(e) => return unusable(&e),
+            };
+        // A misspelled key was skipped without a word, so the setting it
+        // meant quietly kept its default.
+        for key in unknown {
+            warnings.push(format!("{key}: not a setting this version of treemd knows (ignored)"));
+        }
         config.check_values(&table, &mut warnings);
 
         if let Some(keybindings) = keybindings {
@@ -1020,6 +1029,43 @@ mod tests {
         assert!(saved.contains("outline_width = 33"), "{saved}");
     }
 
+    /// A misspelled key or section kept its setting at the default without
+    /// a word. Each is named; the settings around it still apply.
+    #[test]
+    fn an_unknown_setting_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[ui]\nthemee = \"Nord\"\ntheme = \"Nord\"\n[uii]\noutline_width = 20\n",
+        )
+        .unwrap();
+        let c = Config::load_from_path(&path);
+        assert_eq!(c.theme_name(), ThemeName::Nord);
+        assert_eq!(
+            c.warnings,
+            [
+                "ui.themee: not a setting this version of treemd knows (ignored)",
+                "uii: not a setting this version of treemd knows (ignored)",
+            ]
+        );
+    }
+
+    /// Every setting the README lists, at its default, is one treemd knows.
+    #[test]
+    fn the_documented_settings_are_all_known() {
+        let readme = include_str!("../README.md");
+        let block = readme
+            .split("Every setting, with its default:\n\n```toml\n")
+            .nth(1)
+            .and_then(|rest| rest.split("```").next())
+            .expect("the README's settings block");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, block).unwrap();
+        assert_eq!(Config::load_from_path(&path).warnings, Vec::<String>::new());
+    }
+
     #[test]
     fn choosing_a_theme_replaces_auto() {
         let dir = tempfile::tempdir().unwrap();
@@ -1194,7 +1240,8 @@ something_new = "kept"
         let c = Config::load_from_path(&path);
         assert_eq!(c.ui.theme, "Gruvbox");
         assert_eq!(c.ui.outline_width, 40);
-        assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
+        assert_eq!(c.warnings.len(), 3, "{:?}", c.warnings);
+        assert!(c.warnings.iter().any(|w| w.starts_with("ui.something_new:")));
         assert!(c.warnings.iter().any(|w| w.contains("NoSuchAction")));
         assert!(c.warnings.iter().any(|w| w.contains("Ctrl+Nope")));
         let normal = &c.keybindings.0[&crate::keybindings::KeybindingMode::Normal];
