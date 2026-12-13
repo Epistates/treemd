@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.13.0] - 2026-12-15
+## [0.13.0] - 2026-12-12
 
 Text can now be selected and copied with the mouse or the keyboard, edits are safer when another program changes the file, and scripts get a versioned JSON contract. Two opt-in settings keep your place in a document and a recovery copy of unsaved table edits. Query selectors no longer see links in front matter, which is under Changed.
 
@@ -62,7 +62,7 @@ Text can now be selected and copied with the mouse or the keyboard, edits are sa
 - **The render caches no longer depend on hash iteration order.** `Pictures::key` sorted references to hash; it now combines per-entry hashes commutatively. `InteractiveState::render_state_key` replaces formatting a `HashMap` with `Debug`, which allocated and could change with iteration order. Content identity is separate from the selected element's marker, so entering interactive mode does not invalidate a selection
 - **Heading identities are cached with the document**, rebuilt only when it is replaced, and the todo filter propagates ancestors over disjoint body ranges
 - **CI drives the built program in a pseudo-terminal and holds a memory budget**, and a weekly job fuzzes the parser, measures branch coverage and records benchmarks. `just runtime-check`, `just fuzz`, `just coverage` and `just bench` run them locally
-- **Dependencies:** ratatui-image 12, turbovault-parser 4.2.1, serde_json 1.0.157 for RUSTSEC-2026-0649, and a refreshed lockfile
+- **Dependencies:** ratatui-image 12, turbovault-parser 4.2.1, serde_json 1.0.157 for RUSTSEC-2026-0649, serde 1.0.228 in place of the yanked 1.0.229, and a refreshed lockfile
 
 ## [0.12.0] - 2026-11-29
 
