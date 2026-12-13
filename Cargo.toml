@@ -93,6 +93,9 @@ siphasher = "1"
 # Configuration persistence
 dirs = "7.0"
 toml = "1.1"
+# Names each setting in the config file that treemd does not know, which
+# serde would otherwise skip without a word
+serde_ignored = "0.1"
 # Saving a setting edits that key in the user's file, keeping its comments,
 # layout and anything treemd does not recognize
 toml_edit = "0.25"
