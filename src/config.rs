@@ -1056,7 +1056,8 @@ mod tests {
     /// Every setting the README lists, at its default, is one treemd knows.
     #[test]
     fn the_documented_settings_are_all_known() {
-        let readme = include_str!("../README.md");
+        // A Windows checkout may end the README's lines in CRLF.
+        let readme = include_str!("../README.md").replace("\r\n", "\n");
         let block = readme
             .split("Every setting, with its default:\n\n```toml\n")
             .nth(1)
