@@ -531,7 +531,9 @@ impl Config {
         // A misspelled key was skipped without a word, so the setting it
         // meant quietly kept its default.
         for key in unknown {
-            warnings.push(format!("{key}: not a setting this version of treemd knows (ignored)"));
+            warnings.push(format!(
+                "{key}: not a setting this version of treemd knows (ignored)"
+            ));
         }
         config.check_values(&table, &mut warnings);
 
@@ -1241,7 +1243,11 @@ something_new = "kept"
         assert_eq!(c.ui.theme, "Gruvbox");
         assert_eq!(c.ui.outline_width, 40);
         assert_eq!(c.warnings.len(), 3, "{:?}", c.warnings);
-        assert!(c.warnings.iter().any(|w| w.starts_with("ui.something_new:")));
+        assert!(
+            c.warnings
+                .iter()
+                .any(|w| w.starts_with("ui.something_new:"))
+        );
         assert!(c.warnings.iter().any(|w| w.contains("NoSuchAction")));
         assert!(c.warnings.iter().any(|w| w.contains("Ctrl+Nope")));
         let normal = &c.keybindings.0[&crate::keybindings::KeybindingMode::Normal];
