@@ -118,6 +118,8 @@ terminal-colorsaurus = "1.0.3"
 # Unix system calls for TTY handling
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# A save keeps the document's extended attributes: Finder tags, a Linux ACL
+xattr = "1"
 # SIGTERM / SIGHUP as flags, so the TUI exits through its own cleanup
 signal-hook = "0.4"
 

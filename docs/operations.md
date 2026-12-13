@@ -15,8 +15,10 @@ ignore advisory locks. A writer that changes a file between the final
 check and replacement can still race the save. Network filesystems can also
 differ in their locking and rename behavior.
 
-Files with multiple hard links on Unix and some destinations without rename
-support use an in-place write. Interruption can leave a partial file in
+The replacement keeps the file's permissions, group and extended
+attributes, such as Finder tags. Files with multiple hard links on Unix,
+files owned by another user, files with an attribute the new file cannot
+take, and some destinations without rename support use an in-place write. Interruption can leave a partial file in
 those cases. Keep backups of important documents.
 
 If saving fails, run `:saveas PATH` with a new destination in an existing

@@ -15,8 +15,9 @@ use std::path::Path;
 /// - A symlink is written through to the file it names. Renaming over the
 ///   link itself would replace it with a regular file, which breaks a config
 ///   kept in a dotfiles repository.
-/// - The original's permissions are kept. The temporary file is created
-///   owner-only, so without this every save turned a 0644 note into 0600.
+/// - The original's permissions, group and extended attributes are kept.
+///   The temporary file is created owner-only, so without this every save
+///   turned a 0644 note into 0600 and dropped its Finder tags.
 /// - The directory is synced after the rename, so the rename itself survives
 ///   a crash.
 /// - A read-only file is refused. Renaming over it worked whenever the
@@ -27,6 +28,8 @@ use std::path::Path;
 ///
 /// - A file with other hard links. A rename gives this name a new file and
 ///   leaves every other name holding the old contents.
+/// - A file owned by someone else, or with an attribute a new file cannot
+///   be given. Renamed over, it would change hands or lose the attribute.
 /// - A file whose directory takes no new files, such as a read-only
 ///   directory or a file bind-mounted on its own into a container, where the
 ///   temporary file cannot be made or the rename fails across mounts.
@@ -181,7 +184,7 @@ fn write_checked(
             format!("{} is read-only", target.display()),
         ));
     }
-    if original.as_ref().is_some_and(has_other_links) {
+    if original.as_ref().is_some_and(must_stay_in_place) {
         check(&target)?;
         return write_in_place(&target, contents, locked);
     }
@@ -194,6 +197,7 @@ fn write_checked(
                     io::ErrorKind::PermissionDenied
                         | io::ErrorKind::CrossesDevices
                         | io::ErrorKind::ResourceBusy
+                        | io::ErrorKind::Unsupported
                 ) =>
         {
             check(&target)?;
@@ -219,6 +223,8 @@ fn replace(
     temp.write_all(contents)?;
     if let Some(original) = original {
         fs::set_permissions(temp.path(), original.permissions())?;
+        #[cfg(unix)]
+        carry_attributes(target, original, temp.as_file())?;
     }
     temp.as_file().sync_all()?;
     check(target)?;
@@ -267,15 +273,57 @@ fn resolve_symlinks(path: &Path) -> std::path::PathBuf {
     target
 }
 
+/// Whether a rename would lose what the file is: another name for it (a
+/// hard link), or an owner the new file cannot have, since only root can
+/// give a file away.
 #[cfg(unix)]
-fn has_other_links(meta: &fs::Metadata) -> bool {
+fn must_stay_in_place(meta: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
-    meta.nlink() > 1
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    meta.nlink() > 1 || meta.uid() != unsafe { libc::geteuid() }
 }
 
 #[cfg(not(unix))]
-fn has_other_links(_meta: &fs::Metadata) -> bool {
+fn must_stay_in_place(_meta: &fs::Metadata) -> bool {
     false
+}
+
+/// Give the new file the original's group and extended attributes: Finder
+/// tags, a quarantine flag, a Linux ACL. Each save used to drop them.
+///
+/// An attribute the system already put on the new file, such as macOS's
+/// `com.apple.provenance`, counts as kept. Anything else that cannot be
+/// carried over is `Unsupported`, and the save writes the file in place.
+#[cfg(unix)]
+fn carry_attributes(target: &Path, original: &fs::Metadata, temp: &fs::File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use xattr::FileExt;
+
+    let lost = || {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "a new file cannot keep the original's attributes",
+        )
+    };
+    if temp.metadata()?.gid() != original.gid() {
+        std::os::unix::fs::fchown(temp, None, Some(original.gid())).map_err(|_| lost())?;
+    }
+    let names = match xattr::list(target) {
+        Ok(names) => names,
+        // A filesystem without attributes has none to keep.
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => return Ok(()),
+        Err(_) => return Err(lost()),
+    };
+    for name in names {
+        let Some(value) = xattr::get(target, &name).map_err(|_| lost())? else {
+            continue;
+        };
+        if temp.set_xattr(&name, &value).is_err() && temp.get_xattr(&name).ok().flatten().is_none()
+        {
+            return Err(lost());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -314,6 +362,34 @@ mod tests {
         temp.write_all(&bytes).unwrap();
         validate_bytes(temp.as_file(), content_hash(&bytes)).unwrap();
         assert!(!unchanged(temp.path(), content_hash(b"other")));
+    }
+
+    /// A Finder tag or any other extended attribute was dropped by every
+    /// save, which renamed a new file over the old. The new file now carries
+    /// it, and the save is still a replacement.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_keeps_extended_attributes() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        fs::write(&path, b"old").unwrap();
+        let name = if cfg!(target_os = "macos") {
+            "com.example.treemd-test"
+        } else {
+            "user.treemd-test"
+        };
+        if xattr::set(&path, name, b"kept").is_err() {
+            return; // This filesystem takes no attributes.
+        }
+        let before = fs::metadata(&path).unwrap().ino();
+        write_atomic(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(
+            xattr::get(&path, name).unwrap().as_deref(),
+            Some(&b"kept"[..])
+        );
+        assert_ne!(fs::metadata(&path).unwrap().ino(), before, "still atomic");
     }
 
     /// A new document is created as `fs::write` would create it, not
