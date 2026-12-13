@@ -3,6 +3,7 @@
 //! Handles rendering of markdown tables with proper alignment,
 //! borders, selection highlighting, and cell navigation.
 
+use crate::config::NarrowTables;
 use crate::parser::output::Alignment;
 use crate::tui::content_view::TableGrid;
 use crate::tui::theme::Theme;
@@ -200,6 +201,7 @@ fn calculate_column_widths(headers: &[String], rows: &[Vec<String>]) -> Vec<usiz
 /// * `in_table_mode` - Whether we're in table cell navigation mode
 /// * `selected_cell` - Currently selected cell (row, col) if in table mode
 /// * `available_width` - Optional maximum width to constrain table to
+/// * `narrow` - Whether a table too narrow for a grid is drawn stacked
 #[allow(clippy::too_many_arguments)]
 pub fn render_table(
     headers: &[String],
@@ -210,6 +212,7 @@ pub fn render_table(
     in_table_mode: bool,
     selected_cell: Option<(usize, usize)>,
     available_width: Option<u16>,
+    narrow: NarrowTables,
 ) -> Vec<Line<'static>> {
     render_table_grid(
         headers,
@@ -220,6 +223,7 @@ pub fn render_table(
         in_table_mode,
         selected_cell,
         available_width,
+        narrow,
     )
     .0
 }
@@ -236,6 +240,7 @@ pub fn render_table_grid(
     in_table_mode: bool,
     selected_cell: Option<(usize, usize)>,
     available_width: Option<u16>,
+    narrow: NarrowTables,
 ) -> (Vec<Line<'static>>, TableGrid) {
     let mut lines = Vec::new();
     let mut grid = TableGrid::default();
@@ -265,9 +270,18 @@ pub fn render_table_grid(
         // Too narrow to read as a grid: the columns would wrap a word a
         // letter or two to a line, or not fit at all, every row then wider
         // than the pane and wrapped into the next. One cell to a line reads.
-        let too_narrow = col_count * MIN_COL_WIDTH > budget
-            || fit_columns_to_budget(&mut col_widths, budget)
-                .is_some_and(|cap| cap < MIN_READABLE_COL);
+        // Unless the settings keep every table a grid.
+        let too_narrow = match narrow {
+            NarrowTables::Stack => {
+                col_count * MIN_COL_WIDTH > budget
+                    || fit_columns_to_budget(&mut col_widths, budget)
+                        .is_some_and(|cap| cap < MIN_READABLE_COL)
+            }
+            NarrowTables::Grid => {
+                fit_columns_to_budget(&mut col_widths, budget);
+                false
+            }
+        };
         if too_narrow {
             return render_stacked(
                 headers,
@@ -709,7 +723,17 @@ mod tests {
             vec!["`--verbose`".to_string(), "says more".to_string()],
             vec!["`-q`".to_string(), "says less".to_string()],
         ];
-        let lines = render_table(&headers, &[], &rows, &theme, false, false, None, Some(80));
+        let lines = render_table(
+            &headers,
+            &[],
+            &rows,
+            &theme,
+            false,
+            false,
+            None,
+            Some(80),
+            NarrowTables::Stack,
+        );
         let text: Vec<String> = lines
             .iter()
             .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
@@ -728,6 +752,7 @@ mod tests {
             true,
             Some((1, 0)),
             Some(80),
+            NarrowTables::Stack,
         );
         let row: String = lines[3].spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(row.contains(" --verbose "), "{row}");
@@ -779,8 +804,17 @@ mod tests {
                 (1..=12).map(|i| format!("a{i}")).collect::<Vec<_>>(),
                 (1..=12).map(|i| format!("b{i}")).collect(),
             ];
-            let (lines, grid) =
-                render_table_grid(&headers, &[], &rows, &theme, false, false, None, Some(40));
+            let (lines, grid) = render_table_grid(
+                &headers,
+                &[],
+                &rows,
+                &theme,
+                false,
+                false,
+                None,
+                Some(40),
+                NarrowTables::Stack,
+            );
             let text: Vec<String> = lines.iter().map(line_text).collect();
             assert!(
                 text.iter().all(|line| terminal_width(line) <= 40),
@@ -806,8 +840,17 @@ mod tests {
             let mut headers: Vec<String> = (1..=11).map(|i| format!("H{i}")).collect();
             headers.push("A header far too long to share a line with anything".into());
             let rows = vec![(1..=12).map(|i| format!("v{i}")).collect::<Vec<_>>()];
-            let (lines, _) =
-                render_table_grid(&headers, &[], &rows, &theme, false, false, None, Some(30));
+            let (lines, _) = render_table_grid(
+                &headers,
+                &[],
+                &rows,
+                &theme,
+                false,
+                false,
+                None,
+                Some(30),
+                NarrowTables::Stack,
+            );
             let text: Vec<String> = lines.iter().map(line_text).collect();
             assert!(
                 text.iter().all(|line| terminal_width(line) <= 30),
@@ -834,6 +877,7 @@ mod tests {
                 true,
                 Some((1, 4)),
                 Some(40),
+                NarrowTables::Stack,
             );
             let (at, _) = grid
                 .stacked
@@ -858,19 +902,58 @@ mod tests {
         /// Narrowed so each column keeps six cells of text, a table stays a
         /// grid. Narrower, its words would wrap a letter or two to a line,
         /// and it is stacked.
+        /// `narrow_tables = "grid"` keeps the grid however narrow the pane,
+        /// its columns shrunk as before.
+        #[test]
+        fn the_grid_setting_never_stacks() {
+            let headers: Vec<String> = (1..=4).map(|i| format!("Header {i}")).collect();
+            let rows = vec![(1..=4).map(|i| format!("value {i}")).collect::<Vec<_>>()];
+            let (_, grid) = render_table_grid(
+                &headers,
+                &[],
+                &rows,
+                &test_theme(),
+                false,
+                false,
+                None,
+                Some(20),
+                NarrowTables::Grid,
+            );
+            assert!(grid.stacked.is_empty());
+            assert_eq!(grid.cols.len(), 4);
+        }
+
         #[test]
         fn a_table_stays_a_grid_while_its_columns_can_be_read() {
             let theme = Theme::from_name(crate::tui::theme::ThemeName::OceanDark);
             let headers: Vec<String> = (1..=4).map(|i| format!("Header {i}")).collect();
             let rows = vec![(1..=4).map(|i| format!("value {i}")).collect::<Vec<_>>()];
-            let (_, grid) =
-                render_table_grid(&headers, &[], &rows, &theme, false, false, None, Some(40));
+            let (_, grid) = render_table_grid(
+                &headers,
+                &[],
+                &rows,
+                &theme,
+                false,
+                false,
+                None,
+                Some(40),
+                NarrowTables::Stack,
+            );
             assert!(grid.stacked.is_empty());
             assert_eq!(grid.cols.len(), 4);
             assert!(grid.cols.iter().all(|cols| cols.len() >= MIN_READABLE_COL));
 
-            let (_, grid) =
-                render_table_grid(&headers, &[], &rows, &theme, false, false, None, Some(36));
+            let (_, grid) = render_table_grid(
+                &headers,
+                &[],
+                &rows,
+                &theme,
+                false,
+                false,
+                None,
+                Some(36),
+                NarrowTables::Stack,
+            );
             assert!(!grid.stacked.is_empty());
         }
 
@@ -901,6 +984,7 @@ mod tests {
                 false,
                 None,
                 Some(80),
+                NarrowTables::Stack,
             );
             let lines = text(&lines);
             // Top, header, separator, two rows, bottom: no wrapped rows.
@@ -912,7 +996,17 @@ mod tests {
         #[test]
         fn test_empty_headers_returns_empty() {
             let theme = test_theme();
-            let lines = render_table(&[], &[], &[], &theme, false, false, None, None);
+            let lines = render_table(
+                &[],
+                &[],
+                &[],
+                &theme,
+                false,
+                false,
+                None,
+                None,
+                NarrowTables::Stack,
+            );
             assert!(lines.is_empty());
         }
 
@@ -932,6 +1026,7 @@ mod tests {
                 false,
                 None,
                 None,
+                NarrowTables::Stack,
             );
 
             // Should have: top border, header, separator, 2 data rows, bottom border
@@ -958,6 +1053,7 @@ mod tests {
                 false,
                 None,
                 None,
+                NarrowTables::Stack,
             );
 
             // Should have at least 6 lines
@@ -970,10 +1066,28 @@ mod tests {
             let headers = vec!["Col".to_string()];
             let rows = vec![vec!["Data".to_string()]];
 
-            let _lines_unselected =
-                render_table(&headers, &[], &rows, &theme, false, false, None, None);
-            let lines_selected =
-                render_table(&headers, &[], &rows, &theme, true, false, None, None);
+            let _lines_unselected = render_table(
+                &headers,
+                &[],
+                &rows,
+                &theme,
+                false,
+                false,
+                None,
+                None,
+                NarrowTables::Stack,
+            );
+            let lines_selected = render_table(
+                &headers,
+                &[],
+                &rows,
+                &theme,
+                true,
+                false,
+                None,
+                None,
+                NarrowTables::Stack,
+            );
 
             // Selected table should have arrow prefix on first line
             let first_selected = &lines_selected[0];
@@ -989,7 +1103,17 @@ mod tests {
             let rows = vec![vec!["Row1".to_string()], vec!["Row2".to_string()]];
 
             // Select cell at row 1, col 0
-            let lines = render_table(&headers, &[], &rows, &theme, true, true, Some((1, 0)), None);
+            let lines = render_table(
+                &headers,
+                &[],
+                &rows,
+                &theme,
+                true,
+                true,
+                Some((1, 0)),
+                None,
+                NarrowTables::Stack,
+            );
 
             // Find the row with the arrow
             assert!(
@@ -1015,6 +1139,7 @@ mod tests {
                 false,
                 None,
                 None,
+                NarrowTables::Stack,
             );
 
             // Should have: top border, header, separator, bottom border = 4 lines
@@ -1036,6 +1161,7 @@ mod tests {
                 false,
                 None,
                 Some(8),
+                NarrowTables::Stack,
             );
 
             for line in lines {
@@ -1071,6 +1197,7 @@ mod tests {
                 false,
                 None,
                 None,
+                NarrowTables::Stack,
             );
 
             // With width constraint - table will wrap
@@ -1083,6 +1210,7 @@ mod tests {
                 false,
                 None,
                 Some(40),
+                NarrowTables::Stack,
             );
 
             // Constrained version should have MORE lines due to wrapping
@@ -1141,6 +1269,7 @@ mod tests {
                     false,
                     None,
                     Some(width),
+                    NarrowTables::Stack,
                 );
                 let widths = rendered_col_widths(&lines);
                 assert_eq!(widths.len(), 4, "at {width}: {widths:?}");
@@ -1178,6 +1307,7 @@ mod tests {
                     false,
                     None,
                     Some(width),
+                    NarrowTables::Stack,
                 );
                 for line in &lines {
                     let rendered: usize =
@@ -1246,6 +1376,7 @@ mod tests {
                     false,
                     None,
                     Some(width),
+                    NarrowTables::Stack,
                 );
                 assert!(!lines.is_empty(), "Table should render at width {}", width);
             }

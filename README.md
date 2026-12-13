@@ -461,6 +461,7 @@ hide_frontmatter = true         # hide YAML (or TOML) frontmatter
 hide_latex = true               # hide $...$, $$...$$ and \begin{...}
 latex_aggressive = true         # also drop each line starting with \, outside code
 code_fences = "full"            # "full", "label" or "none"
+narrow_tables = "stack"         # "stack" or "grid"
 slug_style = "treemd"           # "treemd" or "github"
 
 [images]
@@ -507,6 +508,13 @@ code_block_bg = { rgb = [40, 40, 50] }
 `InspiredGitHub`, `Solarized (dark)` or `Solarized (light)`. For any other, put
 its `.tmTheme` file in a `code-themes` directory next to `config.toml` and use
 the file name without the extension.
+
+### Narrow tables
+
+When the pane is too narrow for a table's columns to keep six cells of text
+each, the table is drawn one cell to a line: each row a block of
+`Header: value` lines between rules. Set `narrow_tables = "grid"` under
+`[content]` to keep every table a grid, its columns shrunk to fit.
 
 ### Heading anchors
 
