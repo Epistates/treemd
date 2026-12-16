@@ -369,6 +369,9 @@ pub struct App {
     // Shared resize/encode worker. StatefulImage rendering stays non-blocking.
     image_worker: Option<ImageWorker>,
 
+    // Images named by URL, downloaded into the cache directory.
+    remote_images: crate::tui::remote_images::RemoteImages,
+
     // Cached image protocols keyed by resolved path (avoids re-decoding from disk every frame)
     /// Decoded image protocols. Bounded LRU cache: access-ordered, with
     /// the oldest entries evicted when capacity is reached. Keeping recently
@@ -671,6 +674,7 @@ impl App {
             picker,
 
             image_worker,
+            remote_images: crate::tui::remote_images::RemoteImages::new(),
 
             // Cached image protocols (populated after index_elements)
             image_protocol_cache: IndexMap::new(),
