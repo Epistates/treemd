@@ -35,6 +35,7 @@ impl App {
     /// Index the interactive elements of `blocks`, the section on screen,
     /// with the rows its pictures are given.
     pub(crate) fn index_interactive_elements(&mut self, blocks: &[crate::parser::output::Block]) {
+        self.request_remote_images(blocks);
         self.pictures = self.pictures_for(blocks);
         self.pictures_stale = false;
         self.interactive_state

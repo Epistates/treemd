@@ -54,7 +54,123 @@ pub fn own_inline(item: &ListItem) -> &[InlineElement] {
 ///
 /// A vector of parsed content blocks.
 pub fn parse_content(markdown: &str, start_line: usize) -> Vec<Block> {
-    turbovault_parser::parse_blocks_from_line(markdown, start_line)
+    match html_images_as_markdown(markdown) {
+        Some(rewritten) => turbovault_parser::parse_blocks_from_line(&rewritten, start_line),
+        None => turbovault_parser::parse_blocks_from_line(markdown, start_line),
+    }
+}
+
+/// `markdown` with each HTML `<img>` written as a markdown image, or `None`
+/// when it has none.
+///
+/// turbovault-parser keeps only the text of an HTML block, so a README's
+/// centered `<p><img ...></p>` logo was dropped. In an HTML block holding an
+/// image, the other tags are dropped and their text kept, as before; line
+/// breaks are kept, so line numbers do not move. A block in a list or a
+/// quote, or a `<details>` block, is left as it is.
+fn html_images_as_markdown(markdown: &str) -> Option<String> {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+    if !markdown.to_ascii_lowercase().contains("<img") {
+        return None;
+    }
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut nesting = 0usize;
+    for (event, range) in Parser::new_ext(markdown, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::BlockQuote(_) | Tag::List(_)) => nesting += 1,
+            Event::End(TagEnd::BlockQuote(_) | TagEnd::List(_)) => nesting -= 1,
+            Event::Start(Tag::HtmlBlock) if nesting == 0 => {
+                let html = &markdown[range.clone()];
+                let lower = html.to_ascii_lowercase();
+                if lower.contains("<img")
+                    && !lower.contains("<details")
+                    && let Some(rewritten) = html_block_as_markdown(html)
+                {
+                    edits.push((range, rewritten));
+                }
+            }
+            Event::InlineHtml(html) => {
+                if let Some(image) = img_tag_as_markdown(&html) {
+                    edits.push((range, image));
+                }
+            }
+            _ => {}
+        }
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(markdown.len());
+    let mut at = 0;
+    for (range, text) in edits {
+        out.push_str(&markdown[at..range.start]);
+        out.push_str(&text);
+        at = range.end;
+    }
+    out.push_str(&markdown[at..]);
+    Some(out)
+}
+
+/// An HTML block's lines with `<img>` tags made markdown images and other
+/// tags dropped, or `None` if it has no image. Lines are unindented so none
+/// reads as indented code.
+fn html_block_as_markdown(html: &str) -> Option<String> {
+    let mut out = String::with_capacity(html.len());
+    let mut found = false;
+    for line in html.split_inclusive('\n') {
+        let mut rest = line.trim_start();
+        while let Some(open) = rest.find('<') {
+            out.push_str(&rest[..open]);
+            let Some(close) = rest[open..].find('>') else {
+                break;
+            };
+            let tag = &rest[open..open + close + 1];
+            if let Some(image) = img_tag_as_markdown(tag) {
+                out.push_str(&image);
+                found = true;
+            }
+            rest = &rest[open + close + 1..];
+        }
+        out.push_str(rest);
+    }
+    found.then_some(out)
+}
+
+/// `![alt](<src>)` for an `<img>` tag with a `src`; `None` for anything else.
+fn img_tag_as_markdown(tag: &str) -> Option<String> {
+    static ATTR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)\s([a-z-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))"#)
+            .expect("valid regex")
+    });
+    let lower = tag.to_ascii_lowercase();
+    if !lower.starts_with("<img") || !lower[4..].starts_with(|c: char| c.is_whitespace()) {
+        return None;
+    }
+    let mut src = None;
+    let mut alt = String::new();
+    for caps in ATTR.captures_iter(tag) {
+        let value = caps
+            .get(2)
+            .or(caps.get(3))
+            .or(caps.get(4))
+            .map_or("", |m| m.as_str());
+        let value = value.replace("&amp;", "&").replace("&quot;", "\"");
+        match caps[1].to_ascii_lowercase().as_str() {
+            "src" => src = Some(value),
+            "alt" => alt = value,
+            _ => {}
+        }
+    }
+    let src = src.filter(|s| !s.is_empty() && !s.contains(['<', '>', '\n']))?;
+    let alt = alt
+        .replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .replace('\n', " ");
+    Some(format!("![{alt}](<{src}>)"))
 }
 
 /// Generate URL-friendly slug from heading text.
@@ -418,5 +534,60 @@ Also [[Another Valid]]
 
         let item = first_item("- plain\n");
         assert_eq!(own_inline(&item), item.inline.as_slice());
+    }
+
+    /// `(alt, src)` of each image `markdown` is parsed to.
+    fn images(markdown: &str) -> Vec<(String, String)> {
+        let mut found = Vec::new();
+        for block in parse_content(markdown, 1) {
+            match block {
+                Block::Image { alt, src, .. } => found.push((alt, src)),
+                Block::Paragraph { inline, .. } => {
+                    for element in inline {
+                        if let InlineElement::Image { alt, src, .. } = element {
+                            found.push((alt, src));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
+    fn pair(alt: &str, src: &str) -> (String, String) {
+        (alt.to_string(), src.to_string())
+    }
+
+    #[test]
+    fn an_img_alone_in_an_html_block_is_an_image() {
+        let md = "<p align=\"center\">\n  <img src=\"docs/logo.png\" alt=\"the logo\" width=\"180\">\n</p>\n\n# Title\n";
+        assert_eq!(images(md), vec![pair("the logo", "docs/logo.png")]);
+    }
+
+    #[test]
+    fn an_html_block_keeps_its_text_and_line_count() {
+        let md = "<div>\n<img src='a b.png' alt='x [y]'> some text\n</div>\n";
+        let rewritten = html_images_as_markdown(md).unwrap();
+        assert_eq!(rewritten.lines().count(), md.lines().count());
+        assert!(rewritten.contains("some text"));
+        assert_eq!(images(md), vec![pair("x [y]", "a b.png")]);
+    }
+
+    #[test]
+    fn an_inline_img_is_an_image() {
+        let md = "Badge: <img src=\"https://example.com/b.svg?a=1&amp;b=2\"> here\n";
+        assert_eq!(
+            images(md),
+            vec![pair("", "https://example.com/b.svg?a=1&b=2")]
+        );
+    }
+
+    #[test]
+    fn html_without_an_img_is_left_alone() {
+        assert!(html_images_as_markdown("<p>hi</p>\n\n<image-tag>\n").is_none());
+        assert!(html_images_as_markdown("`<img src=a.png>`\n").is_none());
+        assert!(html_images_as_markdown("```\n<img src=a.png>\n```\n").is_none());
+        assert!(html_images_as_markdown("<img alt=no-src>\n").is_none());
     }
 }

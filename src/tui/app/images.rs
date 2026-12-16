@@ -1,6 +1,7 @@
 //! Inline images, mermaid diagrams, and the image viewer.
 
 use super::*;
+use crate::tui::remote_images::RemoteImages;
 
 /// Modal image viewer state.
 #[derive(Default)]
@@ -783,11 +784,17 @@ impl App {
         let diagrams_arrived = false;
         let diagrams_arrived = self.process_modal_seek() | diagrams_arrived;
 
+        // A downloaded image is now a file: lay the section out again so it
+        // gets rows, and decode it.
+        let downloaded = self.remote_images.drain();
+        if downloaded {
+            self.pictures_stale = true;
+        }
         let Some(worker) = &self.image_worker else {
-            return diagrams_arrived;
+            return diagrams_arrived || downloaded;
         };
         let decoded = worker.drain_decoded();
-        let images_arrived = !decoded.is_empty();
+        let images_arrived = downloaded || !decoded.is_empty();
         for still in decoded {
             self.receive_decoded_image(still);
         }
@@ -841,9 +848,23 @@ impl App {
         if !self.mermaid_pending.is_empty() {
             return true;
         }
-        self.image_worker
-            .as_ref()
-            .is_some_and(ImageWorker::has_pending)
+        self.remote_images.has_pending()
+            || self
+                .image_worker
+                .as_ref()
+                .is_some_and(ImageWorker::has_pending)
+    }
+
+    /// Start downloading the images `blocks` name by URL.
+    pub(super) fn request_remote_images(&mut self, blocks: &[crate::parser::output::Block]) {
+        if self.picker.is_none() || !self.images_enabled || !self.config.images.fetch_remote {
+            return;
+        }
+        for src in crate::tui::interactive::image_sources(blocks) {
+            if RemoteImages::is_remote(src) {
+                self.remote_images.request(src);
+            }
+        }
     }
 
     /// Get time until next GIF frame should be displayed.
@@ -885,6 +906,16 @@ impl App {
     /// - `../assets/logo.png` → `/assets/logo.png`
     /// - `/etc/hosts` → `/etc/hosts`
     pub fn resolve_image_path(&self, src: &str) -> Result<std::path::PathBuf, String> {
+        // An image on the web is drawn from its downloaded copy.
+        if RemoteImages::is_remote(src) {
+            if !self.config.images.fetch_remote {
+                return Err("images.fetch_remote is off".to_string());
+            }
+            return self
+                .remote_images
+                .path_for(src)
+                .ok_or_else(|| "No cache directory for downloaded images".to_string());
+        }
         // A document fetched from the web names its images relative to where
         // it came from, not to this machine. Resolved locally, a remote page
         // could display any image file on disk by its absolute path.

@@ -130,12 +130,17 @@ pub struct ImageConfig {
     /// When disabled, images are skipped entirely
     #[serde(default = "default_images_enabled")]
     pub enabled: bool,
+    /// Whether to download images named by `http://` or `https://` URL
+    /// (default: true). They are kept in treemd's cache directory.
+    #[serde(default = "default_images_enabled")]
+    pub fetch_remote: bool,
 }
 
 impl Default for ImageConfig {
     fn default() -> Self {
         Self {
             enabled: default_images_enabled(),
+            fetch_remote: default_images_enabled(),
         }
     }
 }

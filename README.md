@@ -466,6 +466,7 @@ slug_style = "treemd"           # "treemd" or "github"
 
 [images]
 enabled = true
+fetch_remote = true             # download images named by http(s) URL
 
 [editor]
 editor = "nvim"                 # instead of $VISUAL / $EDITOR
