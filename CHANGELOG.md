@@ -7,9 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-20
+
+### Added
+
+- Fenced code blocks now use the extended two-face syntax set, including SystemVerilog (`systemverilog`, `sv`) and Verilog (`verilog`, `v`). [#126](https://github.com/Epistates/treemd/issues/126)
+- The README now includes a terminal walkthrough and links to a [reference guide](docs/reference.md) for keyboard shortcuts, queries, and configuration.
+
 ### Changed
 
-- **A table too narrow to read as a grid is drawn one cell to a line.** When a pane is so narrow that a table's columns would wrap their words a letter or two to a line, or could not fit at all, each row is now a block of `Header: value` lines between rules, the header row a block of its names. Drawn as a grid, such a table was unreadable, and one too wide for any grid wrapped each row into the next, borders and all. Clicks, table mode and cell editing work on the stacked form as on the grid: `j`/`k` move between rows and `h`/`l` between a row's cells. To keep every table a grid, set `narrow_tables = "grid"` under `[content]`
+- **Narrow tables stack automatically.** When the pane is too narrow for a readable grid, each row becomes a block of `Header: value` lines. Click a cell to select it, or use `j` and `k` to move between rows and `h` and `l` to move between cells in table mode. To keep the grid at every width, set `narrow_tables = "grid"` under `[content]`.
+
+### Fixed
+
+- If a syntax grammar fails to parse a line, treemd displays the original line as plain text.
 
 ## [0.13.0] - 2026-12-12
 

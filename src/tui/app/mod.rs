@@ -22,6 +22,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 mod actions;
+#[cfg(all(test, unix, feature = "mermaid"))]
+mod demo;
 mod editing;
 mod elements;
 mod file_picker;

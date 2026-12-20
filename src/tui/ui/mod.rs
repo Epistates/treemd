@@ -1,6 +1,6 @@
 mod popups;
 #[cfg(test)]
-mod screenshots;
+pub(crate) mod screenshots;
 mod table;
 pub mod util;
 
@@ -4300,7 +4300,7 @@ mod screen_tests {
     #[test]
     fn a_picture_that_is_not_drawn_takes_no_rows_and_is_named() {
         let mut app = app_with(
-            "# A\n\n![build status](https://img.shields.io/x.svg)\n\nafter the badge\n\n\
+            "# A\n\n![build status](missing-badge.svg)\n\nafter the badge\n\n\
              text ![inline](missing.png) more\n\n```mermaid\ngraph TD\n  A --> B\n```\n",
         );
         let screen = draw(&mut app, 80, 24);

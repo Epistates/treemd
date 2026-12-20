@@ -45,6 +45,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Check the separate fuzz workspace lockfile
+        run: cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 > /dev/null
       - name: Clippy
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - name: Clippy on the minimal feature set
@@ -159,13 +161,26 @@ jobs:
         run: |
           mkdir -p builds/x86_64-unknown-linux-gnu
           cp target/debug/treemd builds/x86_64-unknown-linux-gnu/
+          # Exercise the Windows ZIP path with a fixture. The release job
+          # runs the actual Windows binary on its native runner.
+          mkdir -p builds/x86_64-pc-windows-msvc
+          printf 'Windows packaging fixture\n' > builds/x86_64-pc-windows-msvc/treemd.exe
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
           export SOURCE_DATE_EPOCH
           scripts/package-release.sh builds first
           sleep 1
           scripts/package-release.sh builds second
           diff -r first second
-          cat first/SHA256SUMS
+          (cd first && sha256sum --check SHA256SUMS)
+          mkdir extracted windows
+          tar -xzf first/treemd-x86_64-unknown-linux-gnu.tar.gz -C extracted
+          cmp LICENSE extracted/LICENSE
+          cmp builds/x86_64-unknown-linux-gnu/treemd extracted/treemd-x86_64-unknown-linux-gnu
+          unzip first/treemd-x86_64-pc-windows-msvc.exe.zip -d windows
+          cmp LICENSE windows/LICENSE
+          cmp builds/x86_64-pc-windows-msvc/treemd.exe windows/treemd-x86_64-pc-windows-msvc.exe
+          (cd extracted && sha256sum --check ../first/treemd-x86_64-unknown-linux-gnu.sha256)
+          (cd windows && sha256sum --check ../first/treemd-x86_64-pc-windows-msvc.exe.sha256)
         shell: bash
 
   # Advisories (the RustSec database cargo-audit reads), licenses, banned
@@ -202,11 +217,16 @@ jobs:
         with:
           toolchain: nightly
           components: llvm-tools-preview
+      # The locked cargo-fuzz CLI depends on a rustix version that fails
+      # to build with recent nightly compilers. Only the target needs nightly.
+      - name: Install stable for the fuzz CLI
+        if: matrix.check == 'fuzz'
+        run: rustup toolchain install stable --profile minimal
       - name: Fuzz document parsing
         if: matrix.check == 'fuzz'
         run: |
-          cargo install --locked cargo-fuzz --version 0.13.1
-          cargo fuzz run markdown -- -max_total_time=120 -max_len=8192 -timeout=10
+          cargo +stable install --locked cargo-fuzz --version 0.13.1
+          cargo +nightly fuzz run markdown -- -max_total_time=120 -max_len=8192 -timeout=10
       - name: Branch coverage
         if: matrix.check == 'coverage'
         run: |

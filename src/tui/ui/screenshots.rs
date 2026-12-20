@@ -76,8 +76,8 @@ fn escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// `buffer` as an SVG, one rect per background run and one text per cell.
-pub(crate) fn svg(buffer: &Buffer) -> String {
+/// `buffer` as an SVG, one rect per cell and one text per cell.
+pub(crate) fn svg(buffer: &Buffer, picker: Option<&ratatui_image::picker::Picker>) -> String {
     let area = buffer.area;
     let width = f64::from(area.width) * CELL_W;
     let height = f64::from(area.height) * CELL_H;
@@ -90,6 +90,11 @@ pub(crate) fn svg(buffer: &Buffer) -> String {
         out,
         r#"<rect width="{width}" height="{height}" fill="{TERMINAL_BG}"/>"#
     );
+    // Paint all backgrounds before glyphs. A half-pixel overlap covers
+    // rounding gaps when Chromium scales fractional cell widths in the GIF.
+    let mut glyphs = String::new();
+    // iTerm2 paints inline PNGs over the cells reserved for the image.
+    let mut images = String::new();
     for y in 0..area.height {
         for x in 0..area.width {
             let cell = &buffer[(x, y)];
@@ -100,13 +105,32 @@ pub(crate) fn svg(buffer: &Buffer) -> String {
                 (hex(cell.fg, TERMINAL_FG), hex(cell.bg, TERMINAL_BG))
             };
             let (px, py) = (f64::from(x) * CELL_W, f64::from(y) * CELL_H);
-            if bg != TERMINAL_BG {
+            {
                 let _ = writeln!(
                     out,
-                    r#"<rect x="{px}" y="{py}" width="{CELL_W}" height="{CELL_H}" fill="{bg}"/>"#
+                    r#"<rect x="{px}" y="{py}" width="{}" height="{CELL_H}" fill="{bg}"/>"#,
+                    CELL_W + 0.5
                 );
             }
             let symbol = cell.symbol();
+            if let Some((_, file)) = symbol.split_once("]1337;File=inline=1;") {
+                let (attrs, data) = file.split_once(':').unwrap();
+                let png = data.split_once('\x07').unwrap().0;
+                let pixels = |key: &str| {
+                    attrs
+                        .split(';')
+                        .find_map(|attr| attr.strip_prefix(key))
+                        .unwrap()
+                        .trim_end_matches("px")
+                        .parse::<f64>()
+                        .unwrap()
+                };
+                let font = picker.unwrap().font_size();
+                let w = pixels("width=") * CELL_W / f64::from(font.width);
+                let h = pixels("height=") * CELL_H / f64::from(font.height);
+                writeln!(images, r#"<image x="{px}" y="{py}" width="{w}" height="{h}" href="data:image/png;base64,{png}"/>"#).unwrap();
+                continue;
+            }
             if symbol.trim().is_empty() {
                 continue;
             }
@@ -124,13 +148,15 @@ pub(crate) fn svg(buffer: &Buffer) -> String {
                 attrs.push_str(r#" opacity="0.6""#);
             }
             let _ = writeln!(
-                out,
+                glyphs,
                 r#"<text x="{px}" y="{}" fill="{fg}"{attrs}>{}</text>"#,
                 py + CELL_H * 0.75,
                 escape(symbol)
             );
         }
     }
+    out.push_str(&glyphs);
+    out.push_str(&images);
     out.push_str("</svg>\n");
     out
 }
@@ -138,7 +164,7 @@ pub(crate) fn svg(buffer: &Buffer) -> String {
 fn shot(app: &mut App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|frame| render(frame, app)).unwrap();
-    svg(terminal.backend().buffer())
+    svg(terminal.backend().buffer(), app.picker.as_ref())
 }
 
 const SAMPLE: &str = "# treemd\n\nA markdown navigator with **tree-based** structural navigation.\n\n\
@@ -150,92 +176,6 @@ See the [README](https://github.com/epistates/treemd) and [Install](#install).\n
 ### Navigation\n\nMove with `j` and `k`.\n\n### Search\n\nPress `/`.\n\n\
 ## Install\n\n### Cargo\n\n```sh\ncargo install treemd\n```\n\n### Homebrew\n\n```sh\nbrew install treemd\n```\n\n\
 ## Configuration\n\n### Themes\n\nSeventeen of them.\n\n### Keybindings\n\nRemap any key.\n\n## License\n\nMIT\n";
-
-/// The README's first picture: a handbook a team might keep, open at one of
-/// its sections, with two parts of the outline folded.
-const HERO: &str = r##"# Atlas Handbook
-
-How the Atlas team builds, ships and runs the service.
-
-## Getting started
-
-### Access
-
-### Local setup
-
-### Your first week
-
-## Development
-
-### Branches and reviews
-
-### Testing
-
-#### Unit tests
-
-#### Integration tests
-
-### Code style
-
-## Deploying
-
-Every change reaches production through staging.
-
-### Staging
-
-### Production
-
-Production deploys run from `main` once staging has been **green for an hour**.
-
-> [!WARNING]
-> No deploys after 15:00 on a Friday without someone on call.
-
-- [x] Staging green for an hour
-- [x] Release notes posted
-- [ ] Support told what changes
-
-```bash
-atlas deploy --env production --tag v2.14.0
-atlas status --watch
-```
-
-| Region | Window (UTC) | Owner |
-|--------|--------------|-------|
-| eu-west | 06:00-08:00 | Platform |
-| us-east | 13:00-15:00 | Platform |
-| ap-south | 22:00-00:00 | SRE |
-
-If anything looks wrong, follow [Rollback](#rollback) and ask questions later.
-After a deploy, keep the [Dashboards](#dashboards) open for half an hour.
-
-### Rollback
-
-### Feature flags
-
-## Incidents
-
-### Severity levels
-
-### On-call
-
-### Postmortems
-
-## Observability
-
-### Dashboards
-
-### Alerts
-
-### Logs
-
-## Reference
-
-### Configuration
-
-### Environment variables
-
-## Glossary
-"##;
 
 fn app(theme: ThemeName) -> App {
     app_in(theme, ColorMode::Rgb)
@@ -258,26 +198,6 @@ fn app_on(markdown: &str, name: &str, theme: ThemeName, mode: ColorMode) -> App 
         mode,
         false,
     )
-}
-
-/// The hero: `HERO` with "Getting started" and "Reference" folded and
-/// "Production" selected.
-fn hero() -> App {
-    let mut app = app_on(HERO, "HANDBOOK.md", ThemeName::OceanDark, ColorMode::Rgb);
-    let select = |app: &mut App, text: &str| {
-        let index = app
-            .outline_items
-            .iter()
-            .position(|item| item.text == text)
-            .unwrap_or_else(|| panic!("no heading {text:?} in the outline"));
-        app.jump_to_heading(index);
-    };
-    for folded in ["Getting started", "Reference"] {
-        select(&mut app, folded);
-        app.collapse();
-    }
-    select(&mut app, "Production");
-    app
 }
 
 #[test]
@@ -338,8 +258,6 @@ fn screenshots() {
         let file = dir.join(format!("mono-{name}.svg"));
         std::fs::write(file, shot(&mut app, 120, 34)).unwrap();
     }
-    // The README's first picture.
-    std::fs::write(dir.join("hero.svg"), shot(&mut hero(), 120, 34)).unwrap();
     // A narrow terminal, where the footer has to choose.
     for (name, setup) in scenes {
         let mut app = app(ThemeName::OceanDark);
