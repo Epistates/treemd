@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>treemd • Markdown walkthrough</title>
+<script src="gsap.min.js"></script>
+<style>
+* { box-sizing: border-box }
+body { margin: 0 }
+#root {
+  width: 1200px; height: 828px; position: relative; overflow: hidden;
+  background: radial-gradient(ellipse at 0 0, #193d41, transparent 65%),
+              linear-gradient(120deg, #0c1622, #192039);
+  color: #f5faff; font: 22px Menlo, monospace;
+}
+header, footer { position: absolute; left: 34px; right: 34px; display: flex; align-items: center }
+header { top: 0; height: 79px; gap: 16px }
+strong { font-size: 32px; letter-spacing: -1px }
+svg { overflow: visible; width: 36px; height: 40px; color: #77f1cd }
+#launch { color: #78eed1; margin-left: 25px; font-size: 23px; letter-spacing: 0 }
+#caret { display: inline-block; vertical-align: middle; width: 11px; height: 23px; background: currentColor }
+small { margin-left: auto; color: #b1c2d8; font-size: 19px; letter-spacing: 2px }
+article {
+  position: absolute; inset: 79px 33px auto; height: 675px;
+  box-shadow: 0 12px 28px #050b1655; background: #16181d;
+}
+img { position: absolute; inset: 0; width: 100%; height: 100% }
+img:not(:first-child), #mouse, .shell, .shell span { opacity: 0 }
+#mouse { position: absolute; top: 0; left: 0; pointer-events: none }
+.shell {
+  position: absolute; inset: 0; padding: 48px 32px; margin: 0;
+  background: #182030; color: #e3eaf2; font: 24px/1.62 Menlo, monospace; white-space: pre-wrap;
+}
+.shell.compact { font-size: 20px; line-height: 1.58 }
+.shell b { color: #78eed1 }
+.editor { font-size: 19px; line-height: 1.8; white-space: pre; padding: 40px 36px }
+.editor b { display: block; margin-bottom: 22px }
+.editor em { font-style: normal; color: #95a8bf }
+.editor div:first-of-type { background: #274844; color: #78eed1 }
+.editor div:first-of-type em { border-right: 3px solid #78eed1 }
+.shell span { display: block; color: #c6d5e7 }
+footer { bottom: 0; height: 74px; gap: 20px }
+kbd {
+  font: bold 22px Menlo, monospace; padding: 6px 15px;
+  background: #78eed1; color: #10272d; border-radius: 7px;
+  box-shadow: 0 3px #35867d;
+}
+#action { font: 500 25px system-ui, sans-serif }
+#track { position: absolute; bottom: 0; width: 100%; height: 4px; background: #78eed1; transform-origin: left }
+</style>
+</head>
+<body>
+<div id="root" data-composition-id="main" data-start="0" data-duration="DURATION" data-width="1200" data-height="828">
+  <header>
+    <svg viewBox="0 0 36 40" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round">
+      <path d="M6 5v26h20M6 15h20"/><circle cx="28" cy="15" r="3"/><circle cx="28" cy="31" r="3"/>
+    </svg>
+    <strong>treemd</strong>
+    <span id="launch">❯ treemd README.md <span id="caret"></span></span>
+    <small>README.md</small>
+  </header>
+  <article>
+    <!-- SCREENS -->
+    <svg id="mouse" viewBox="0 0 36 40">
+      <circle id="ring" cx="5" cy="5" r="4" fill="none" stroke="#7affda" stroke-width="1" opacity="0"/>
+      <path d="M4 3 L5 31 L12 24 L18 36 L24 33 L18 21 L29 21 Z" fill="white" stroke="#0c1428" stroke-width="2" stroke-linejoin="round"/>
+    </svg>
+  </article>
+  <footer><kbd>j / k</kbd><div id="action">Browse the README by heading</div></footer>
+  <div id="track"></div>
+</div>
+<script>
+const frames = /* FRAMES */;
+const tl = gsap.timeline({paused: true});
+const duration = Number(document.querySelector("#root").dataset.duration);
+tl.fromTo("#track", {scaleX: 0}, {scaleX: 1, duration, ease: "none"}, 0);
+// Keep the launch prompt visible alongside the actual TUI on the poster frame.
+tl.to("#caret", {opacity: 0, duration: .08, repeat: 3, repeatDelay: .24, yoyo: true}, .15);
+tl.to("#launch", {opacity: 0, duration: .18}, frames[0].seconds - .18);
+tl.to("#launch", {opacity: 1, duration: .2}, duration - .3);
+function caption(at, key, label, file) {
+  tl.set("small", {textContent: file}, at);
+  tl.set("kbd", {textContent: key}, at);
+  tl.set("#action", {textContent: label}, at);
+  tl.fromTo("#action", {x: 12, opacity: 0}, {
+    x: 0, opacity: 1, immediateRender: false, duration: .2
+  }, at);
+}
+let time = 0;
+frames.forEach(({seconds, pointer, key, label, file}, i) => {
+  const previous = frames[i - 1];
+  if (previous) {
+    tl.set("#frame-" + (i - 1), {opacity: 0}, time);
+    tl.set("#frame-" + i, {opacity: 1}, time);
+    if (label !== previous.label) caption(time, key, label, file);
+    else if (key !== previous.key) tl.set("kbd", {textContent: key}, time);
+  }
+  if (frames[i].shell) {
+    tl.fromTo("#frame-" + i + " span", {opacity: 0, y: 8}, {
+      opacity: 1, y: 0, immediateRender: false, duration: .24
+    }, time + .65);
+  }
+  if (pointer) {
+    const [col, row] = pointer;
+    const x = (col + .5) * 1134 / 108 - 5;
+    const y = (row + .5) * 675 / 30 - 5;
+    const travel = Math.min(.38, previous.seconds);
+    if (!previous.pointer) {
+      tl.set("#mouse", {x: x + 45, y: y + 28}, time - travel);
+    }
+    tl.to("#mouse", {x, y, opacity: 1, duration: travel, ease: key === "Drag" ? "none" : "power2.out"}, time - travel);
+    if (key.includes("lick")) {
+      tl.fromTo("#ring", {scale: 1, opacity: 1}, {
+        scale: 6, opacity: 0, transformOrigin: "50% 50%", duration: .34, immediateRender: false
+      }, time);
+    }
+  } else if (previous?.pointer) {
+    tl.to("#mouse", {opacity: 0, duration: .16}, time);
+  }
+  time += seconds;
+});
+tl.to("#frame-" + (frames.length - 1), {opacity: 0, duration: .3}, duration - .4);
+tl.set("#frame-0", {opacity: 1}, duration - .4);
+caption(duration - .4, frames[0].key, frames[0].label, frames[0].file);
+window.__timelines = {main: tl};
+</script>
+</body>
+</html>

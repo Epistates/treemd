@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -36,7 +37,6 @@ const CACHE_LIMIT: usize = 256;
 const MAX_HIGHLIGHTED_LINE: usize = 4096;
 
 pub struct SyntaxHighlighter {
-    syntax_set: SyntaxSet,
     theme: Theme,
     /// Background for the code block area, or `None` to leave it unpainted.
     /// Config override if one was given, otherwise the code theme's own
@@ -113,7 +113,6 @@ impl SyntaxHighlighter {
         color_mode: ColorMode,
     ) -> Self {
         let mut highlighter = Self {
-            syntax_set: SyntaxSet::load_defaults_newlines(),
             theme: Theme::default(),
             code_block_bg: None,
             background,
@@ -160,10 +159,10 @@ impl SyntaxHighlighter {
         // Replace tabs with spaces once at cache-miss time, not every render.
         let code_owned = code.replace('\t', "    ");
 
-        let syntax = self
-            .syntax_set
+        static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
+        let syntax = SYNTAXES
             .find_syntax_by_token(language)
-            .unwrap_or_else(|| self.syntax_set.find_syntax_plain_text());
+            .unwrap_or_else(|| SYNTAXES.find_syntax_plain_text());
 
         let mut highlighter = HighlightLines::new(syntax, &self.theme);
         let mut lines = Vec::new();
@@ -174,13 +173,14 @@ impl SyntaxHighlighter {
             // cost on a single line of hundreds of kilobytes stalled the
             // frame. The lines after it may be colored a little off, since
             // the highlighter carries its state from line to line.
-            if line.len() > MAX_HIGHLIGHTED_LINE {
+            // A grammar error must never hide the source line either.
+            let Some(ranges) = (line.len() <= MAX_HIGHLIGHTED_LINE)
+                .then(|| highlighter.highlight_line(line, &SYNTAXES).ok())
+                .flatten()
+            else {
                 lines.push(Line::from(line.trim_end_matches(['\n', '\r']).to_string()));
                 continue;
-            }
-            let ranges = highlighter
-                .highlight_line(line, &self.syntax_set)
-                .unwrap_or_default();
+            };
 
             let spans: Vec<Span> = ranges
                 .into_iter()
@@ -251,6 +251,24 @@ mod tests {
             CodeBlockBackground::Off,
             ColorMode::Rgb,
         )
+    }
+
+    #[test]
+    fn hardware_description_fences_color_keywords_and_comments() {
+        let highlighter = highlighter();
+        for language in ["systemverilog", "sv", "verilog", "v"] {
+            let lines = highlighter.highlight_code("module adder; // example\nendmodule", language);
+            let colors: std::collections::HashSet<_> =
+                lines[0].spans.iter().map(|span| span.style.fg).collect();
+            assert!(colors.len() > 1, "{language}: {lines:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_fences_preserve_the_source() {
+        let lines = highlighter().highlight_code("one\r\n  two", "not-a-language");
+        assert_eq!(lines[0].to_string(), "one");
+        assert_eq!(lines[1].to_string(), "  two");
     }
 
     #[test]

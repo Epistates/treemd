@@ -34,10 +34,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # Compare tagged commits with main and the preceding release.
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
+
+      - name: Check release ancestry and dependency cooldown
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          # main may have advanced while this tag was waiting for a runner.
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::The release commit is not on origin/main"
+            exit 1
+          fi
+          # The default base would be the new tag itself, skipping every change.
+          previous=$(git describe --tags --abbrev=0 --match 'v*' HEAD^)
+          scripts/dependency-cooldown.sh "$previous"
+        shell: bash
 
       - name: Tag, Cargo.toml, and CHANGELOG must agree
         if: startsWith(github.ref, 'refs/tags/v')
@@ -84,7 +98,7 @@ jobs:
       #   alpine   in an Alpine container, the musl users' platform (#42)
       #   glibc    in a Debian 10 container, which has glibc 2.28
       #   rosetta  under Rosetta 2, an x86_64 binary on an arm64 runner
-      #   none     the runner cannot execute it (aarch64 Linux on x86_64)
+      #   arm64    in the arm64-smoke job after artifact upload
       matrix:
         include:
           # Linux x86_64 (glibc)
@@ -101,12 +115,12 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-latest
             builder: zigbuild
-            smoke: none
+            smoke: arm64
           # Linux ARM64 (musl - for Alpine/static linking)
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-latest
             builder: cross
-            smoke: none
+            smoke: arm64
           # macOS x86_64
           - target: x86_64-apple-darwin
             runner: macos-latest
@@ -165,7 +179,7 @@ jobs:
         shell: bash
 
       # Every glibc symbol the binary uses has to exist in 2.28, the oldest
-      # glibc it claims to run on. This also covers aarch64, which is not run.
+      # glibc it claims to run on. This also covers aarch64, before its native smoke test.
       - name: Check the glibc floor
         if: matrix.builder == 'zigbuild'
         env:
@@ -245,6 +259,7 @@ jobs:
 
       # After signing, so the binary run is the one that ships.
       - name: Smoke test
+        if: matrix.smoke != 'arm64'
         env:
           TARGET: ${{ matrix.target }}
           SMOKE: ${{ matrix.smoke }}
@@ -274,9 +289,6 @@ jobs:
                 echo "::warning::Rosetta 2 is not installed on this runner, so $TARGET was not run"
               fi
               ;;
-            none)
-              echo "$TARGET cannot run on this runner, so it is not smoke-tested"
-              ;;
             *)
               echo "::error::unknown smoke mode '$SMOKE'"
               exit 1
@@ -296,6 +308,39 @@ jobs:
           # the others' binaries having expired.
           retention-days: 7
 
+  # Run the cross-built binaries on native ARM hardware before packaging.
+  arm64-smoke:
+    name: Smoke test ${{ matrix.target }}
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-gnu
+            image: debian:10
+          - target: aarch64-unknown-linux-musl
+            image: alpine:3.25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-${{ matrix.target }}
+          path: smoke
+      - name: Run the release binary on ARM64
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          chmod +x smoke/treemd
+          cp scripts/smoke-test.sh smoke/
+          docker run --rm --network none --platform linux/arm64 \
+            -v "$PWD/smoke:/smoke:ro" -w /smoke "$IMAGE" sh smoke-test.sh ./treemd
+        shell: bash
+
   # Archives for every target, built reproducibly (see
   # scripts/package-release.sh): timestamps come from the release commit, so
   # anyone with the same binaries gets byte-identical archives. Runs for
@@ -303,7 +348,7 @@ jobs:
   package:
     name: Package
     runs-on: ubuntu-latest
-    needs: build
+    needs: [build, arm64-smoke]
     timeout-minutes: 15
     # id-token and attestations are for the provenance step alone; this is
     # the only job that holds them.

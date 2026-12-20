@@ -108,14 +108,26 @@ ci: gate deny release
 screenshots DIR="target/screenshots":
     TREEMD_SCREENSHOTS={{DIR}} cargo test --quiet --lib screenshots -- --ignored
 
-# Regenerate the README images from the screenshots (needs rsvg-convert and
+# Render the README with HyperFrames, using the actual TUI screens.
+demo DIR="target/demo":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dir="{{DIR}}"
+    mkdir -p "$dir/scene"
+    TREEMD_DEMO="$dir/scene" cargo test --locked --lib capture_readme_demo -- --ignored
+    bun assets/demo/compose.mjs "$dir/scene"
+    cp assets/demo/package.json "$dir/"
+    (cd "$dir" && bun install --ignore-scripts)
+    cp "$dir/node_modules/gsap/dist/gsap.min.js" "$dir/scene/"
+    "$dir/node_modules/.bin/hyperframes" lint "$dir/scene"
+    "$dir/node_modules/.bin/hyperframes" render "$dir/scene" --format gif --fps 12 --gif-loop 0 --output assets/demo.gif
+
+# Regenerate the theme grid from the screenshots (needs rsvg-convert and
 # ImageMagick; the labels use macOS's Menlo)
 readme-images: (screenshots "target/screenshots")
     #!/usr/bin/env bash
     set -euo pipefail
     dir=target/screenshots
-    rsvg-convert -z 2 "$dir/hero.svg" -o "$dir/hero.png"
-    magick "$dir/hero.png" -strip +dither -colors 256 PNG8:assets/screenshot.png
     tiles=()
     for theme in Nord:Nord Dracula:Dracula Gruvbox:Gruvbox \
         CatppuccinMocha:"Catppuccin Mocha" Kanagawa:Kanagawa RosePine:"Rose Pine" \
@@ -127,7 +139,7 @@ readme-images: (screenshots "target/screenshots")
         -background '#0d1117' -fill '#c9d1d9' \
         -font /System/Library/Fonts/Menlo.ttc -pointsize 28 "$dir/themes.png"
     magick "$dir/themes.png" -resize 50% -strip +dither -colors 256 PNG8:assets/themes.png
-    ls -lh assets/screenshot.png assets/themes.png
+    ls -lh assets/themes.png
 
 # Quick test of link following feature
 test-links: install

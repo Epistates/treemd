@@ -1,6 +1,6 @@
 [package]
 name = "treemd"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 authors = ["epistates, inc. <nick@epistates.com>"]
 description = "A markdown navigator with tree-based structural navigation and syntax highlighting"
@@ -19,7 +19,8 @@ exclude = [
     "justfile",
     "scripts/",
     "tests/docs/",
-    "docs/",
+    "docs/*",
+    "!docs/reference.md", # compiled into the config example test
     "fuzz/",
     "skills/",
 ]
@@ -76,7 +77,8 @@ gif = "0.14"
 base64 = "0.23"
 
 # Syntax highlighting
-syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "plist-load", "regex-onig"] }
+two-face = "0.5.3"
+syntect = { version = "5.3", default-features = false, features = ["default-themes", "plist-load", "regex-onig"] }
 
 # Clipboard support
 arboard = { version = "3.6", features = ["wayland-data-control"] }

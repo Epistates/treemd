@@ -1073,17 +1073,22 @@ mod tests {
     /// Every setting the README lists, at its default, is one treemd knows.
     #[test]
     fn the_documented_settings_are_all_known() {
-        // A Windows checkout may end the README's lines in CRLF.
-        let readme = include_str!("../README.md").replace("\r\n", "\n");
-        let block = readme
-            .split("Every setting, with its default:\n\n```toml\n")
-            .nth(1)
-            .and_then(|rest| rest.split("```").next())
-            .expect("the README's settings block");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(&path, block).unwrap();
-        assert_eq!(Config::load_from_path(&path).warnings, Vec::<String>::new());
+        for doc in [
+            include_str!("../README.md"),
+            include_str!("../docs/reference.md"),
+        ] {
+            let doc = doc.replace("\r\n", "\n");
+            let mut examples = doc.split("```toml\n").skip(1).peekable();
+            assert!(examples.peek().is_some(), "missing TOML examples");
+            for example in examples {
+                let (block, _) = example.split_once("```").expect("unclosed TOML block");
+                std::fs::write(&path, block).unwrap();
+                let warnings = Config::load_from_path(&path).warnings;
+                assert!(warnings.is_empty(), "{block}\n{warnings:?}");
+            }
+        }
     }
 
     #[test]
