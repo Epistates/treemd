@@ -6,7 +6,6 @@ mod gif_player;
 mod help_text;
 mod image_cache;
 mod interactive;
-mod iterm_animation;
 #[cfg(all(feature = "mermaid", unix))]
 mod mermaid;
 mod preview;
@@ -175,13 +174,6 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
         if signals::should_exit() {
             return Ok(());
         }
-        if app.sync_native_animation_activation() {
-            // Direct terminal images outlive Ratatui buffer cells. Clear once
-            // when their target changes so a deselected or moved GIF cannot
-            // remain painted at its old location.
-            repaint(terminal)?;
-            needs_redraw = true;
-        }
         needs_redraw |= app.poll_tools();
         if app.process_image_results() {
             needs_redraw = true;
@@ -191,7 +183,6 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
         }
 
         if needs_redraw {
-            app.prepare_iterm_animation_frame();
             // Each frame is one synchronized update. Besides not tearing, it
             // keeps images in tmux: tmux passes cells on one by one without
             // the marks that place a kitty image's rows, and only redraws the
@@ -206,14 +197,6 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
                 crossterm::terminal::EndSynchronizedUpdate
             )?;
             draw_result?;
-
-            let mut output = stdout();
-            if let Err(error) = app.transmit_staged_iterm_animation(&mut output) {
-                app.disable_iterm_animation(&error);
-                repaint(terminal)?;
-                needs_redraw = true;
-                continue;
-            }
 
             // If what is drawn as pictures changed during this frame (a
             // diagram's size arrived), draw again at once, so the rows it

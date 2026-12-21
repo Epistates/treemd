@@ -277,7 +277,6 @@ impl App {
             ElementType::Image { src, .. } => {
                 self.open_image_viewer(src, true);
                 if self.is_image_modal_open() {
-                    self.exit_interactive_mode();
                     Ok(())
                 } else {
                     self.inspect_focused_widget(Panel::Gallery)

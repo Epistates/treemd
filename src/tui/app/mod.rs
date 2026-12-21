@@ -6,7 +6,6 @@ use crate::tui::image_cache::{
     AsyncProtocol, DecodedStill, FileStamp, ImageWorker, StreamingGif, file_stamp,
 };
 use crate::tui::interactive::{ElementType, InteractiveState};
-use crate::tui::iterm_animation;
 use crate::tui::syntax::{CodeBlockBackground, SyntaxHighlighter};
 use crate::tui::terminal_compat::ColorMode;
 use crate::tui::theme::{Theme, ThemeName};
@@ -17,7 +16,7 @@ use ratatui::widgets::ListState;
 #[cfg(all(feature = "mermaid", unix))]
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::io::{self, Write};
+use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -48,8 +47,6 @@ pub(crate) use selection::{SelectionMotion, SelectionOrigin};
 pub use editing::PendingEdit;
 pub use file_picker::FilePickerState;
 pub use images::ImageModalState;
-pub(crate) use images::ItermAnimationSurface;
-use images::{ItermAnimationPlacement, ItermAnimationTarget};
 pub(crate) use mouse::{Target, Targets, handle_mouse};
 pub(crate) use navigation::is_openable_url;
 use navigation::link_root_for;
@@ -409,12 +406,7 @@ pub struct App {
     // Image modal viewing state (path, current frame, GIF playback).
     pub image_modal: ImageModalState,
 
-    // Native iTerm2 GIF playback. The original file is transferred after the
-    // Ratatui frame is flushed, so no large OSC payload enters a buffer cell.
-    iterm_animation_target: Option<ItermAnimationTarget>,
-    iterm_animation_staged: Option<ItermAnimationPlacement>,
-    iterm_animation_sent: Option<ItermAnimationPlacement>,
-    iterm_animation_failed: bool,
+    viewer_loader: images::ViewerLoader,
 
     // Image rendering control (can be disabled via config or CLI)
     pub images_enabled: bool,
@@ -704,10 +696,7 @@ impl App {
             image_modal: ImageModalState::default(),
             gallery_preview: Default::default(),
 
-            iterm_animation_target: None,
-            iterm_animation_staged: None,
-            iterm_animation_sent: None,
-            iterm_animation_failed: false,
+            viewer_loader: Default::default(),
 
             // Image rendering control
             images_enabled,

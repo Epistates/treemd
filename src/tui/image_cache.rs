@@ -675,32 +675,17 @@ impl ImageCache {
         }
     }
 
-    /// Read GIF timing without decoding any frame.
-    ///
-    /// Only the frames' headers are read: decompressing each frame just to
-    /// learn its delay cost about half a second on a 66 MB recording, on the
-    /// UI thread, as the viewer opened.
-    pub fn extract_gif_frame_delays(path: &Path) -> Result<Vec<u32>, ImageError> {
+    /// Iterate over timing headers without allocating or decompressing pixels.
+    /// Stop as soon as the viewer is closed or no further timing is needed.
+    pub(crate) fn gif_delays(path: &Path) -> Result<impl Iterator<Item = u32> + use<>, ImageError> {
         let mut options = gif::DecodeOptions::new();
         options.skip_frame_decoding(true);
         let mut decoder = read_gif_with(path, options)?
             .ok_or_else(|| ImageError::InvalidFormat("not a GIF".to_string()))?;
-        let mut delays = Vec::new();
-
-        while let Some(frame) = decoder
-            .next_frame_info()
-            .map_err(|error| ImageError::InvalidFormat(error.to_string()))?
-        {
-            delays.push((u32::from(frame.delay) * 10).max(20));
-        }
-
-        if delays.is_empty() {
-            Err(ImageError::InvalidFormat(
-                "GIF contains no image frames".to_string(),
-            ))
-        } else {
-            Ok(delays)
-        }
+        Ok(std::iter::from_fn(move || {
+            let frame = decoder.next_frame_info().ok()??;
+            Some((u32::from(frame.delay) * 10).max(20))
+        }))
     }
 
     fn clear_gif_rect(canvas: &mut RgbaImage, rect: (u32, u32, u32, u32)) {
@@ -931,7 +916,9 @@ mod tests {
         }
 
         assert_eq!(
-            ImageCache::extract_gif_frame_delays(file.path()).unwrap(),
+            ImageCache::gif_delays(file.path())
+                .unwrap()
+                .collect::<Vec<_>>(),
             vec![20, 70]
         );
         let (mut stream, first) = StreamingGif::open(file.path()).unwrap();
@@ -968,7 +955,7 @@ mod tests {
 
         assert!(StreamingGif::open(path).is_err());
         assert!(ImageCache::extract_first_frame(path).is_err());
-        assert!(ImageCache::extract_gif_frame_delays(path).is_err());
+        assert!(ImageCache::gif_delays(path).is_err());
     }
 
     /// Opening a FIFO blocks until something writes to it, which on the UI

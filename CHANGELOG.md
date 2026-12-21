@@ -32,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- The gallery plays animated previews and zooms the source image. The GIF viewer prepares the next frame in the background, skips expired frames on slow terminals and stops redrawing while paused.
+- The gallery plays animated previews and zooms the source image. GIF playback starts while treemd reads the timing headers. All terminals, including iTerm2, receive one frame at a time. You can pause or close the viewer during loading.
 - Tables in expanded `<details>` sections support navigation, copying and edits to the correct source rows.
 
 ## [0.14.0] - 2026-12-20

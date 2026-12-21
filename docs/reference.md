@@ -204,6 +204,9 @@ to review pending changes or `:w` to save them.
 In the full-screen image viewer, `Space` plays or pauses a GIF and `h` / `l`
 pause playback and step one frame at a time. During playback, treemd can skip
 late frames to keep up with the GIF’s timing. Inline images show the first frame.
+The viewer starts with the first frame and prepares one ahead, including on
+iTerm2. The frame total appears when the background timing scan finishes.
+You can pause or close the viewer while it loads.
 
 </details>
 

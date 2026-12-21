@@ -1143,8 +1143,20 @@ fn render_mermaid_images(frame: &mut Frame, app: &mut App, area: Rect) {
 fn render_image_modal(frame: &mut Frame, app: &mut App, area: Rect) {
     use ratatui_image::{FilterType, Resize, StatefulImage};
 
-    // Must have frames available
-    if !app.is_image_modal_open() || app.image_modal_frame_count() == 0 {
+    if app.image_modal.state.is_none() {
+        let label = if app.image_modal.animation_paused {
+            "Loading image…  ⏸  ·  Esc to close"
+        } else {
+            "Loading image…  ·  Esc to close"
+        };
+        frame.render_widget(Block::default().style(app.theme.content_style()), area);
+        let line = Rect::new(
+            area.x,
+            area.y + area.height / 2,
+            area.width,
+            area.height.min(1),
+        );
+        frame.render_widget(Paragraph::new(label).centered(), line);
         return;
     }
 
@@ -1155,7 +1167,7 @@ fn render_image_modal(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let frame_count = app.image_modal_frame_count();
     let is_multi_frame = frame_count > 1;
-    let modal_path = app.image_modal.path.clone();
+    let indexing = app.image_modal.is_loading();
 
     // Calculate modal area - centered on screen with padding
     // (u32 math: u16 multiplication can overflow on very wide terminals)
@@ -1178,8 +1190,6 @@ fn render_image_modal(frame: &mut Frame, app: &mut App, area: Rect) {
         width: modal_area.width.saturating_sub(2),
         height: modal_area.height.saturating_sub(2),
     };
-
-    let iterm_animating = app.has_native_iterm_modal_animation();
 
     // Get the active protocol for sizing
     if let Some(protocol_state) = &mut app.image_modal.state {
@@ -1211,12 +1221,15 @@ fn render_image_modal(frame: &mut Frame, app: &mut App, area: Rect) {
             } else {
                 "▶"
             };
-            let mode = if iterm_animating { "iTerm" } else { "GIF" };
+            let total = if indexing {
+                "…".to_string()
+            } else {
+                frame_count.to_string()
+            };
             format!(
-                " {} {}/{} {} | ←/→:step Space:play/pause q:close ",
-                mode,
+                " GIF {}/{} {} | ←/→:step Space:play/pause q:close ",
                 app.image_modal.frame_index + 1,
-                frame_count,
+                total,
                 state
             )
         } else {
@@ -1236,22 +1249,14 @@ fn render_image_modal(frame: &mut Frame, app: &mut App, area: Rect) {
 
         frame.render_widget(modal_border, modal_area);
 
-        let first_frame_ready = protocol_state.has_completed_frame();
-
-        // Keep identical image cells in Ratatui's virtual buffer after iTerm
-        // takes over. Removing them would make the diff engine print clearing
-        // cells across the native animation on the following title redraw.
-        // Because the encoded still is unchanged, Ratatui emits it only once.
-        let img_widget = StatefulImage::new().resize(resize);
-        frame.render_stateful_widget(img_widget, image_area, protocol_state);
-
-        if first_frame_ready && let Some(path) = modal_path {
-            app.stage_iterm_animation(
-                &path,
-                crate::tui::app::ItermAnimationSurface::Modal,
-                image_area,
-            );
+        if !protocol_state.has_completed_frame() {
+            frame.render_widget(Paragraph::new("Preparing image…").centered(), inner_area);
         }
+        frame.render_stateful_widget(
+            StatefulImage::new().resize(resize),
+            image_area,
+            protocol_state,
+        );
     }
 }
 
