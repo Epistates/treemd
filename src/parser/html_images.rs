@@ -119,6 +119,22 @@ mod tests {
     }
 
     #[test]
+    fn an_html_block_keeps_its_text_and_line_count() {
+        let md = "<div>\n<img src='a b.png' alt='x [y]'> some text\n</div>\n";
+        let rewritten = normalize(md);
+        assert_eq!(rewritten.lines().count(), md.lines().count());
+        assert!(rewritten.contains("some text"));
+        let blocks = parse_content(md, 1);
+        let [crate::parser::Block::Paragraph { inline, .. }] = blocks.as_slice() else {
+            panic!("expected a paragraph, got {blocks:?}");
+        };
+        assert!(inline.iter().any(|item| matches!(item,
+            crate::parser::InlineElement::Image { alt, src, .. }
+                if alt == "x [y]" && src == "a b.png"
+        )));
+    }
+
+    #[test]
     fn examples_are_not_pictures() {
         let md = "`<img src=x>`\n\n~~~html\n<img src=y>\n~~~\n\n<!-- <img src=z> -->\n\n<pre><img src=w></pre>\n";
         assert_eq!(normalize(md), md);
