@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.15.0] - 2026-12-20
+## [0.15.0] - 2026-12-21
 
 ### Changed
 
@@ -21,9 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Click a header to sort, use `/` to filter and press `z` to switch between inline and expanded tables with the same selection. Edit cells with `Enter` and headers with `H`. The `:table` command opens the expanded layout.
 - Drag in the code inspector to copy a snippet or drag down the line numbers for whole lines. Extend selections with Shift and the arrow keys. Open the inspector with `:code`.
-- Review pending Markdown edits with `:diff` before saving. Clicking outside a table cancels only the current draft and leaves applied changes pending.
+- Review pending table edits with `:diff` before saving. Clicking outside a table cancels only the current draft and leaves applied changes pending.
 - Browse thumbnails with `:gallery`, preview links with `:inspect` and revisit headings with clickable breadcrumbs or `:history`.
-- Track completion and toggle checkboxes with `:tasks`. The outline filter remains available as `:todo`.
+- Track completion with `:tasks`. Pressing `Enter` toggles and immediately saves the selected task. Pending table edits stay in memory. Use `:todo` to filter the outline.
 - Open `:map` to compare section lengths, filter headings and jump through folds. Preview tql expressions with `:query` and copy the output or a shell command.
 - Click the filename to open the file picker. Preview headings and source line numbers or browse a folder’s contents before opening it.
 - Find search matches on the section scrollbar and see command examples and configured shortcuts in the palette.
@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Linked image badges show their label once. The image icon and the link text remain separate click targets.
 - The gallery plays animated previews and zooms the source image. GIF playback starts while treemd reads the timing headers. All terminals, including iTerm2, receive one frame at a time. You can pause or close the viewer during loading.
 - Tables in expanded `<details>` sections support navigation, copying and edits to the correct source rows.
 

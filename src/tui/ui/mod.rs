@@ -3386,7 +3386,19 @@ fn inline_spans(
             // out all the same, so a paragraph that was only a badge was
             // an empty line.
             InlineElement::Image { alt, .. } => {
-                let name = if alt.is_empty() { "image" } else { alt };
+                // turbovault emits a linked image and its enclosing link as
+                // siblings. Keep the icon as the image target and let the
+                // link draw the shared label with its own style and target.
+                let name = if alt.is_empty() {
+                    "image"
+                } else if matches!(
+                    elements.get(idx + 1),
+                    Some(InlineElement::Link { text, .. }) if text == alt
+                ) {
+                    ""
+                } else {
+                    alt
+                };
                 links.push((idx, spans.len()));
                 spans.push(Span::styled(
                     format!("🖼 {name}"),
@@ -4106,6 +4118,21 @@ mod tests {
         .iter()
         .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
         .collect()
+    }
+
+    #[test]
+    fn linked_badges_show_each_label_once() {
+        let rows = drawn_rows(
+            "[![Crates.io](crate.svg)](https://crates.io)\n\
+             [![Rust CI](ci.svg)](https://example.org)\n\
+             ![diagram](a.png)[details](b)",
+            None,
+        );
+        let text = rows.join("\n");
+        for label in ["Crates.io", "Rust CI", "diagram", "details"] {
+            assert_eq!(text.matches(label).count(), 1, "{text}");
+        }
+        assert_eq!(text.matches('🖼').count(), 3);
     }
 
     /// Since turbovault-parser 2.2.0 a nested list is its own block in the
