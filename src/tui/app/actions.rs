@@ -27,13 +27,7 @@ impl App {
                     KeybindingMode::Normal
                 }
             }
-            AppMode::Interactive => {
-                if self.interactive_state.is_in_table_mode() {
-                    KeybindingMode::InteractiveTable
-                } else {
-                    KeybindingMode::Interactive
-                }
-            }
+            AppMode::Focused => KeybindingMode::Interactive,
             AppMode::TextSelection => KeybindingMode::TextSelection,
             AppMode::LinkFollow => {
                 if self.link_picker.active {
@@ -48,6 +42,9 @@ impl App {
             | AppMode::ConfirmSaveBeforeQuit
             | AppMode::ConfirmSaveBeforeNav => KeybindingMode::ConfirmDialog,
             AppMode::DocSearch => KeybindingMode::DocSearch,
+            AppMode::CommandPalette if self.table_open() && !self.tools.inspector.filtering => {
+                KeybindingMode::InteractiveTable
+            }
             AppMode::CommandPalette => KeybindingMode::CommandPalette,
             AppMode::FilePicker => {
                 if self.file_picker.active {
@@ -87,6 +84,9 @@ impl App {
     pub fn execute_action(&mut self, action: Action) -> ActionResult {
         use Action::*;
 
+        if self.table_action(action) {
+            return ActionResult::Continue;
+        }
         match action {
             // === Miscellaneous ===
             Noop => {}
@@ -143,7 +143,7 @@ impl App {
                 self.clear_count();
                 if self.overlay == Some(Overlay::Help) {
                     self.help_scroll = 0;
-                } else if self.mode == AppMode::Interactive {
+                } else if self.mode == AppMode::Focused {
                     self.select_interactive_end(false);
                 } else if self.mode == AppMode::DocSearch {
                     self.content_scroll = 0;
@@ -155,7 +155,7 @@ impl App {
                 self.clear_count();
                 if self.overlay == Some(Overlay::Help) {
                     self.help_scroll = self.help_max_scroll;
-                } else if self.mode == AppMode::Interactive {
+                } else if self.mode == AppMode::Focused {
                     self.select_interactive_end(true);
                 } else if self.mode == AppMode::DocSearch {
                     self.content_scroll = self.max_content_scroll();
@@ -167,7 +167,7 @@ impl App {
                 self.clear_count();
                 if self.overlay == Some(Overlay::Help) {
                     self.scroll_help_page_down();
-                } else if self.mode == AppMode::Interactive {
+                } else if self.mode == AppMode::Focused {
                     self.scroll_page_down_interactive();
                     self.select_element_at_scroll();
                 } else if self.mode == AppMode::DocSearch {
@@ -180,7 +180,7 @@ impl App {
                 self.clear_count();
                 if self.overlay == Some(Overlay::Help) {
                     self.scroll_help_page_up();
-                } else if self.mode == AppMode::Interactive {
+                } else if self.mode == AppMode::Focused {
                     self.scroll_page_up_interactive();
                     self.select_element_at_scroll();
                 } else if self.mode == AppMode::DocSearch {
@@ -206,8 +206,17 @@ impl App {
             Collapse => self.collapse(),
             ToggleExpand if self.is_outline_popup_open() => self.close_outline_popup(true),
             ToggleExpand => self.toggle_expand(),
-            ToggleFocus => self.toggle_focus(),
-            ToggleFocusBack => self.toggle_focus_back(),
+            ToggleFocus | ToggleFocusBack => {
+                if self.mode == AppMode::Focused {
+                    self.exit_interactive_mode();
+                    self.focus = Focus::Content;
+                }
+                if action == ToggleFocus {
+                    self.toggle_focus();
+                } else {
+                    self.toggle_focus_back();
+                }
+            }
             ToggleOutline => self.toggle_outline(),
             OutlineWidthIncrease => self.cycle_outline_width(true),
             OutlineWidthDecrease => self.cycle_outline_width(false),
@@ -265,92 +274,23 @@ impl App {
                 _ => {}
             },
 
-            // === Interactive Mode ===
-            InteractiveNext => {
-                let count = self.take_count();
-                if self.interactive_state.is_in_table_mode() {
-                    // In table mode, move down within table
-                    let (rows, _) = self.get_table_dimensions();
-                    for _ in 0..count {
-                        self.interactive_state.table_move_down(rows);
-                    }
-                    self.scroll_to_interactive_element(self.content_viewport_height);
-                    self.status_message = None;
-                } else {
-                    // Normal interactive mode, move to next element
-                    for _ in 0..count {
-                        self.interactive_state.next();
-                    }
-                    self.scroll_to_interactive_element(self.content_viewport_height);
-                    self.status_message = None;
-                }
-            }
-            InteractivePrevious => {
-                let count = self.take_count();
-                if self.interactive_state.is_in_table_mode() {
-                    // In table mode, move up within table
-                    for _ in 0..count {
-                        self.interactive_state.table_move_up();
-                    }
-                    self.scroll_to_interactive_element(self.content_viewport_height);
-                    self.status_message = None;
-                } else {
-                    // Normal interactive mode, move to previous element
-                    for _ in 0..count {
-                        self.interactive_state.previous();
-                    }
-                    self.scroll_to_interactive_element(self.content_viewport_height);
-                    self.status_message = None;
-                }
-            }
+            // Widget traversal also works while a table owns the arrow keys.
+            FocusNextWidget | InteractiveNextLink => self.step_widget(true),
+            FocusPreviousWidget | InteractivePreviousLink => self.step_widget(false),
+            InteractiveNext | InteractivePrevious => self.step_widget(action == InteractiveNext),
             InteractiveActivate => {
                 self.clear_count();
-                // In table mode, Enter edits the cell; otherwise activate the element
-                if self.interactive_state.is_in_table_mode() {
-                    if let Err(e) = self.enter_cell_edit_mode() {
-                        self.status_message = Some(format!("✗ Error: {}", e));
-                    }
-                } else if let Err(e) = self.activate_interactive_element() {
+                if let Err(e) = self.activate_interactive_element() {
                     self.status_message = Some(format!("✗ Error: {}", e));
                 }
                 self.update_content_metrics();
             }
-            InteractiveNextLink => {
-                let count = self.take_count();
-                for _ in 0..count {
-                    self.interactive_state.next();
-                }
-                self.scroll_to_interactive_element(self.content_viewport_height);
-                self.status_message = None;
+            // These actions only apply to an open explorer (handled above).
+            InteractiveLeft | InteractiveRight | CopyTableCell | CopyTableRow | EditTableHeader => {
             }
-            InteractivePreviousLink => {
-                let count = self.take_count();
-                for _ in 0..count {
-                    self.interactive_state.previous();
-                }
-                self.scroll_to_interactive_element(self.content_viewport_height);
-                self.status_message = None;
-            }
-            InteractiveLeft => {
-                let count = self.take_count();
-                for _ in 0..count {
-                    self.table_navigate_left();
-                }
-            }
-            InteractiveRight => {
-                let count = self.take_count();
-                for _ in 0..count {
-                    self.table_navigate_right();
-                }
-            }
-            CopyTableCell => {
-                if let Err(e) = self.copy_table_cell() {
-                    self.set_status_message(&format!("✗ {}", e));
-                }
-            }
-            CopyTableRow => {
-                if let Err(e) = self.copy_table_row() {
-                    self.set_status_message(&format!("✗ {}", e));
+            ExploreTable => {
+                if let Some(item) = self.interactive_state.current_element() {
+                    self.open_inline_table(item.id);
                 }
             }
             CopyTableMarkdown => {
@@ -433,7 +373,7 @@ impl App {
                     );
                     return ActionResult::Continue;
                 }
-                let line = if self.mode == AppMode::Interactive {
+                let line = if self.mode == AppMode::Focused {
                     // In interactive mode, jump to the current element's source line
                     self.interactive_element_source_line()
                         .or_else(|| self.selected_heading_source_line())
@@ -560,7 +500,7 @@ impl App {
         // search prompt or outline popup opened since: Esc closes that first.
         if self.mode == AppMode::TextSelection
             || (self.text_selection.is_some()
-                && matches!(self.mode, AppMode::Normal | AppMode::Interactive)
+                && matches!(self.mode, AppMode::Normal | AppMode::Focused)
                 && self.outline_search != OutlineSearch::Typing
                 && !self.is_outline_popup_open())
         {
@@ -568,8 +508,15 @@ impl App {
             return;
         }
 
-        // Handle outline search - clear everything
-        if self.outline_search.is_on() {
+        // A table can be explored within an already filtered outline.
+        if self.table_open() {
+            self.close_command_palette();
+            return;
+        }
+
+        // A draft takes priority over an applied outline filter.
+        if !matches!(self.mode, AppMode::Focused | AppMode::CellEdit) && self.outline_search.is_on()
+        {
             self.clear_outline_search();
             return;
         }
@@ -580,15 +527,7 @@ impl App {
         }
 
         match self.mode {
-            AppMode::Interactive => {
-                // If in table mode, exit table mode first (stay in interactive)
-                if self.interactive_state.is_in_table_mode() {
-                    self.interactive_state.exit_table_mode();
-                    self.status_message = None;
-                } else {
-                    self.exit_interactive_mode();
-                }
-            }
+            AppMode::Focused => self.exit_interactive_mode(),
             AppMode::LinkFollow => {
                 if self.link_picker.active {
                     self.stop_link_search();
@@ -607,7 +546,7 @@ impl App {
             }
             AppMode::CommandPalette => self.close_command_palette(),
             AppMode::CellEdit => {
-                self.mode = AppMode::Interactive;
+                self.finish_cell_edit(false);
                 self.status_message = Some("Editing cancelled".to_string());
             }
             AppMode::FilePicker => {
@@ -701,9 +640,9 @@ impl App {
             }
             AppMode::CellEdit => {
                 if let Err(e) = self.save_edited_cell() {
-                    self.status_message = Some(format!("✗ Error saving: {}", e));
+                    self.status_message = Some(format!("✗ Error applying edit: {}", e));
                 } else {
-                    self.mode = AppMode::Interactive;
+                    self.finish_cell_edit(true);
                 }
             }
             _ => {}
@@ -743,7 +682,10 @@ impl App {
     /// move it, and over the link picker it threw the picker away.
     pub(super) fn leave_dialog(&mut self) {
         self.mode = match self.mode_before_dialog {
-            mode @ (AppMode::Interactive | AppMode::LinkFollow | AppMode::FilePicker) => mode,
+            AppMode::CommandPalette if self.tools.active == Tool::Inspect(Panel::Table) => {
+                AppMode::CommandPalette
+            }
+            mode @ (AppMode::Focused | AppMode::LinkFollow | AppMode::FilePicker) => mode,
             _ => AppMode::Normal,
         };
     }
@@ -817,43 +759,6 @@ impl App {
             }
             None => {}
         }
-    }
-
-    /// Navigate table left
-    pub(super) fn table_navigate_left(&mut self) {
-        if !self.interactive_state.is_in_table_mode() {
-            return;
-        }
-
-        let (_, cols) = self.get_table_dimensions();
-        if cols > 0 {
-            self.interactive_state.table_move_left();
-            self.status_message = None;
-        }
-    }
-
-    /// Navigate table right
-    pub(super) fn table_navigate_right(&mut self) {
-        if !self.interactive_state.is_in_table_mode() {
-            return;
-        }
-
-        let (_, cols) = self.get_table_dimensions();
-        if cols > 0 {
-            self.interactive_state.table_move_right(cols);
-            self.status_message = None;
-        }
-    }
-
-    /// Get table dimensions for current interactive element
-    pub(super) fn get_table_dimensions(&self) -> (usize, usize) {
-        if let Some(element) = self.interactive_state.current_element()
-            && let crate::tui::interactive::ElementType::Table { rows, cols, .. } =
-                &element.element_type
-        {
-            return (*rows, *cols);
-        }
-        (0, 0)
     }
 
     /// Jump to link by index in filtered list

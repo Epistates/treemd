@@ -1,5 +1,6 @@
 mod app;
 mod content_view;
+mod downloads;
 mod edits;
 mod help_text;
 mod image_cache;
@@ -7,6 +8,7 @@ mod interactive;
 mod iterm_animation;
 #[cfg(all(feature = "mermaid", unix))]
 mod mermaid;
+mod preview;
 pub mod signals;
 mod syntax;
 pub mod terminal_compat;
@@ -179,6 +181,7 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
             repaint(terminal)?;
             needs_redraw = true;
         }
+        needs_redraw |= app.poll_tools();
         if app.process_image_results() {
             needs_redraw = true;
         }
@@ -220,6 +223,11 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
             }
 
             needs_redraw = false;
+        }
+
+        if app.file_picker.poll_preview() {
+            needs_redraw = true;
+            continue;
         }
 
         // Update file watcher if the current file changed (e.g., via navigation)
@@ -307,7 +315,7 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
                     app.cancel_text_selection();
                 }
                 // Save state before reload
-                let was_interactive = app.mode == app::AppMode::Interactive;
+                let was_interactive = app.mode == app::AppMode::Focused;
                 let saved_scroll = app.content_scroll;
                 let saved_element_idx = app.interactive_state.current_index;
 
@@ -334,6 +342,8 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
                                 && idx < app.interactive_state.elements.len()
                             {
                                 app.interactive_state.current_index = Some(idx);
+                            } else {
+                                app.exit_interactive_mode();
                             }
                         }
                         // Restore scroll position
@@ -545,6 +555,9 @@ fn handle_text_input(
     use crate::tui::app::TextInputEdit;
     use crossterm::event::KeyModifiers;
 
+    if app.cell_cursor_key(code, modifiers) || app.inspector_key(code, modifiers) {
+        return true;
+    }
     let chorded =
         modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
 

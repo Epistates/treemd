@@ -251,10 +251,8 @@ pub struct InteractiveState {
     pub elements: Vec<InteractiveElement>,
     /// Current selected element index
     pub current_index: Option<usize>,
-    /// Per-element state (expanded/collapsed, selected cell, etc.)
+    /// Per-element state (expanded/collapsed)
     pub element_states: HashMap<ElementId, ElementState>,
-    /// Current detail navigation mode (for tables/lists)
-    pub detail_mode: Option<DetailMode>,
     /// Rows the last `index_elements` pass walked over.
     ///
     /// Every element's `line_range` is an offset into this, so it has to equal
@@ -292,6 +290,14 @@ pub struct InteractiveElement {
     pub line_range: (usize, usize),
 }
 
+impl InteractiveElement {
+    /// Only tables with an independent grid have a cell-to-source mapping.
+    pub(crate) fn explorable_table(&self) -> bool {
+        matches!(self.element_type, ElementType::Table { details_child, .. }
+            if self.id.sub_idx.is_none() || details_child.is_some())
+    }
+}
+
 /// Types of interactive elements
 #[derive(Debug, Clone)]
 pub enum ElementType {
@@ -317,6 +323,8 @@ pub enum ElementType {
         block_idx: usize,
     },
     Table {
+        /// Child block within an expanded details section, if applicable.
+        details_child: Option<usize>,
         rows: usize,
         cols: usize,
         block_idx: usize,
@@ -331,23 +339,8 @@ pub enum ElementType {
 /// Per-element state
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ElementState {
-    Details {
-        expanded: bool,
-    },
-    Table {
-        selected_row: usize,
-        selected_col: usize,
-    },
-    List {
-        selected_item: usize,
-    },
-}
-
-/// Fine-grained navigation mode for complex elements
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum DetailMode {
-    Table { element_idx: usize },
-    List { element_idx: usize },
+    Details { expanded: bool },
+    List { selected_item: usize },
 }
 
 impl InteractiveState {
@@ -356,7 +349,6 @@ impl InteractiveState {
             elements: Vec::new(),
             current_index: None,
             element_states: HashMap::new(),
-            detail_mode: None,
             total_lines: 0,
             block_lines: Vec::new(),
         }
@@ -375,7 +367,7 @@ impl InteractiveState {
             states = states.wrapping_add(hasher.finish());
         }
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (self.element_states.len(), states, &self.detail_mode).hash(&mut hasher);
+        (self.element_states.len(), states).hash(&mut hasher);
         hasher.finish()
     }
 
@@ -422,11 +414,7 @@ impl InteractiveState {
                         line_range: (start_line, start_line + lines),
                     });
 
-                    // Initialize state if not exists, replacing any stale entry
-                    // from a previous section that mapped this `block_idx` to a
-                    // non-Details variant (e.g., Table). Without this, a stale
-                    // `Table` state silently blocks `toggle_details` since it
-                    // only matches `Details {..}`.
+                    // Another section can reuse this element ID.
                     if !matches!(
                         self.element_states.get(&id),
                         Some(ElementState::Details { .. })
@@ -457,6 +445,7 @@ impl InteractiveState {
                                     self.elements.push(InteractiveElement {
                                         id: nested_id,
                                         element_type: ElementType::Table {
+                                            details_child: Some(nested_idx),
                                             rows: rows.len(),
                                             cols: headers.len(),
                                             block_idx,
@@ -466,19 +455,6 @@ impl InteractiveState {
                                             nested_start_line + table_lines,
                                         ),
                                     });
-
-                                    if !matches!(
-                                        self.element_states.get(&nested_id),
-                                        Some(ElementState::Table { .. })
-                                    ) {
-                                        self.element_states.insert(
-                                            nested_id,
-                                            ElementState::Table {
-                                                selected_row: 0,
-                                                selected_col: 0,
-                                            },
-                                        );
-                                    }
 
                                     current_line += table_lines;
                                 }
@@ -754,25 +730,13 @@ impl InteractiveState {
                                     self.elements.push(InteractiveElement {
                                         id,
                                         element_type: ElementType::Table {
+                                            details_child: None,
                                             rows: rows.len(),
                                             cols: headers.len(),
                                             block_idx,
                                         },
                                         line_range: (nested_start_line, nested_start_line + lines),
                                     });
-
-                                    if !matches!(
-                                        self.element_states.get(&id),
-                                        Some(ElementState::Table { .. })
-                                    ) {
-                                        self.element_states.insert(
-                                            id,
-                                            ElementState::Table {
-                                                selected_row: 0,
-                                                selected_col: 0,
-                                            },
-                                        );
-                                    }
 
                                     current_line += lines;
                                 }
@@ -828,26 +792,13 @@ impl InteractiveState {
                     self.elements.push(InteractiveElement {
                         id,
                         element_type: ElementType::Table {
+                            details_child: None,
                             rows: rows.len(),
                             cols: headers.len(),
                             block_idx,
                         },
                         line_range: (current_line, current_line + lines),
                     });
-
-                    // Initialize table state, replacing any stale wrong-variant entry.
-                    if !matches!(
-                        self.element_states.get(&id),
-                        Some(ElementState::Table { .. })
-                    ) {
-                        self.element_states.insert(
-                            id,
-                            ElementState::Table {
-                                selected_row: 0,
-                                selected_col: 0,
-                            },
-                        );
-                    }
 
                     current_line += lines;
                 }
@@ -1031,19 +982,7 @@ impl InteractiveState {
             ElementType::CodeBlock { language, .. } => {
                 format!("Code: {}", language.as_deref().unwrap_or("code"))
             }
-            ElementType::Table { rows, cols, .. } => {
-                let selected = self
-                    .current_element()
-                    .filter(|current| current.id == element.id)
-                    .and_then(|_| self.selected_cell());
-                match selected {
-                    Some((0, col)) => format!("Table {rows}×{cols}, header {}", col + 1),
-                    Some((row, col)) => {
-                        format!("Table {rows}×{cols}, row {row} column {}", col + 1)
-                    }
-                    None => format!("Table {rows}×{cols}"),
-                }
-            }
+            ElementType::Table { rows, cols, .. } => format!("Table {rows}×{cols}"),
             ElementType::Image { alt, .. } => {
                 format!("Image: {}", truncate_with_ellipsis(alt, 20))
             }
@@ -1095,173 +1034,11 @@ impl InteractiveState {
     /// Exit interactive mode
     pub fn exit(&mut self) {
         self.current_index = None;
-        self.detail_mode = None;
     }
 
     /// Check if in interactive mode
     pub fn is_active(&self) -> bool {
         self.current_index.is_some()
-    }
-
-    /// Enter table navigation mode
-    pub fn enter_table_mode(&mut self) -> Result<(), String> {
-        if let Some(idx) = self.current_index
-            && let Some(element) = self.elements.get(idx)
-            && matches!(element.element_type, ElementType::Table { .. })
-        {
-            self.detail_mode = Some(DetailMode::Table { element_idx: idx });
-            return Ok(());
-        }
-        Err("Not on a table element".to_string())
-    }
-
-    /// Exit table navigation mode
-    pub fn exit_table_mode(&mut self) {
-        self.detail_mode = None;
-    }
-
-    /// Check if in table navigation mode
-    pub fn is_in_table_mode(&self) -> bool {
-        matches!(self.detail_mode, Some(DetailMode::Table { .. }))
-    }
-
-    /// Move to next cell (right)
-    pub fn table_move_right(&mut self, cols: usize) {
-        if let Some(DetailMode::Table { element_idx }) = &self.detail_mode
-            && let Some(element) = self.elements.get(*element_idx)
-        {
-            let id = element.id;
-            if let Some(ElementState::Table {
-                selected_row: _,
-                selected_col,
-            }) = self.element_states.get_mut(&id)
-                && *selected_col < cols - 1
-            {
-                *selected_col += 1;
-            }
-        }
-    }
-
-    /// Move to previous cell (left)
-    pub fn table_move_left(&mut self) {
-        if let Some(DetailMode::Table { element_idx }) = &self.detail_mode
-            && let Some(element) = self.elements.get(*element_idx)
-        {
-            let id = element.id;
-            if let Some(ElementState::Table { selected_col, .. }) = self.element_states.get_mut(&id)
-                && *selected_col > 0
-            {
-                *selected_col -= 1;
-            }
-        }
-    }
-
-    /// Move to next row (down)
-    pub fn table_move_down(&mut self, rows: usize) {
-        if let Some(DetailMode::Table { element_idx }) = &self.detail_mode
-            && let Some(element) = self.elements.get(*element_idx)
-        {
-            let id = element.id;
-            if let Some(ElementState::Table { selected_row, .. }) = self.element_states.get_mut(&id)
-            {
-                // rows is data row count; row 0 is header, so valid rows are 0..=rows
-                if *selected_row < rows {
-                    *selected_row += 1;
-                }
-            }
-        }
-    }
-
-    /// Move to previous row (up)
-    pub fn table_move_up(&mut self) {
-        if let Some(DetailMode::Table { element_idx }) = &self.detail_mode
-            && let Some(element) = self.elements.get(*element_idx)
-        {
-            let id = element.id;
-            if let Some(ElementState::Table { selected_row, .. }) = self.element_states.get_mut(&id)
-                && *selected_row > 0
-            {
-                *selected_row -= 1;
-            }
-        }
-    }
-
-    /// The selected cell in table mode, as (row, column), row 0 being the
-    /// header.
-    pub fn selected_cell(&self) -> Option<(usize, usize)> {
-        let Some(DetailMode::Table { element_idx }) = &self.detail_mode else {
-            return None;
-        };
-        let id = self.elements.get(*element_idx)?.id;
-        match self.element_states.get(&id)? {
-            ElementState::Table {
-                selected_row,
-                selected_col,
-            } => Some((*selected_row, *selected_col)),
-            _ => None,
-        }
-    }
-
-    /// Put the table cursor on `cell`, as (row, column), row 0 being the
-    /// header.
-    pub fn select_cell(&mut self, (row, col): (usize, usize)) {
-        let Some(DetailMode::Table { element_idx }) = &self.detail_mode else {
-            return;
-        };
-        if let Some(element) = self.elements.get(*element_idx) {
-            self.element_states.insert(
-                element.id,
-                ElementState::Table {
-                    selected_row: row,
-                    selected_col: col,
-                },
-            );
-        }
-    }
-
-    /// Get the currently selected table cell content
-    pub fn get_table_cell(&self, headers: &[String], rows: &[Vec<String>]) -> Option<String> {
-        match self.selected_cell()? {
-            (0, col) => headers.get(col).cloned(),
-            (row, col) => rows.get(row - 1).and_then(|row| row.get(col).cloned()),
-        }
-    }
-
-    /// Get the currently selected table row
-    pub fn get_table_row(&self, headers: &[String], rows: &[Vec<String>]) -> Option<Vec<String>> {
-        if let Some(DetailMode::Table { element_idx }) = &self.detail_mode
-            && let Some(element) = self.elements.get(*element_idx)
-        {
-            let id = element.id;
-            if let Some(ElementState::Table { selected_row, .. }) = self.element_states.get(&id) {
-                if *selected_row == 0 {
-                    // Header row
-                    return Some(headers.to_vec());
-                } else {
-                    // Data row
-                    let data_row = *selected_row - 1;
-                    return rows.get(data_row).cloned();
-                }
-            }
-        }
-        None
-    }
-
-    /// Get the selected cell position (row, col)
-    pub fn get_table_position(&self) -> Option<(usize, usize)> {
-        if let Some(DetailMode::Table { element_idx }) = &self.detail_mode
-            && let Some(element) = self.elements.get(*element_idx)
-        {
-            let id = element.id;
-            if let Some(ElementState::Table {
-                selected_row,
-                selected_col,
-            }) = self.element_states.get(&id)
-            {
-                return Some((*selected_row, *selected_col));
-            }
-        }
-        None
     }
 }
 
@@ -1583,10 +1360,7 @@ fn main() {}
             block_idx: 0,
             sub_idx: None,
         };
-        assert!(matches!(
-            state.element_states.get(&table_id),
-            Some(ElementState::Table { .. })
-        ));
+        assert!(!state.element_states.contains_key(&table_id));
 
         // Section B: a Details at the same block_idx.
         let details_md = "<details>\n<summary>S</summary>\n\nbody\n\n</details>\n";
@@ -1628,10 +1402,7 @@ fn main() {}
 
         assert_eq!(first.key(), second.key());
 
-        let table = ElementState::Table {
-            selected_row: 1,
-            selected_col: 2,
-        };
+        let table = ElementState::Details { expanded: false };
         let details = ElementState::Details { expanded: true };
         let first_id = ElementId::new(0, None);
         let second_id = ElementId::new(1, Some(2));
@@ -1639,12 +1410,10 @@ fn main() {}
         let mut first = InteractiveState::new();
         first.element_states.insert(first_id, table.clone());
         first.element_states.insert(second_id, details.clone());
-        first.detail_mode = Some(DetailMode::Table { element_idx: 0 });
 
         let mut second = InteractiveState::new();
         second.element_states.insert(second_id, details);
         second.element_states.insert(first_id, table);
-        second.detail_mode = Some(DetailMode::Table { element_idx: 0 });
 
         assert_eq!(first.render_state_key(), second.render_state_key());
     }

@@ -79,7 +79,7 @@ impl KeybindingMode {
             KeybindingMode::Normal => "Normal",
             KeybindingMode::Help => "Help",
             KeybindingMode::ThemePicker => "Theme Picker",
-            KeybindingMode::Interactive => "Interactive",
+            KeybindingMode::Interactive => "Widget focus",
             KeybindingMode::InteractiveTable => "Table Navigation",
             KeybindingMode::TextSelection => "Text Selection",
             KeybindingMode::LinkFollow => "Link Follow",

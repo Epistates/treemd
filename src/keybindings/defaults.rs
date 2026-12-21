@@ -98,8 +98,10 @@ fn add_normal_mode(kb: &mut Keybindings) {
     // Outline
     bind(kb, Normal, "Enter", ToggleExpand);
     bind(kb, Normal, "Space", ToggleExpand);
-    bind(kb, Normal, "Tab", ToggleFocus);
-    bind(kb, Normal, "Shift+Tab", ToggleFocusBack);
+    bind(kb, Normal, "Tab", FocusNextWidget);
+    bind(kb, Normal, "Shift+Tab", FocusPreviousWidget);
+    bind(kb, Normal, "F6", ToggleFocus);
+    bind(kb, Normal, "Shift+F6", ToggleFocusBack);
     bind(kb, Normal, "h", Collapse);
     bind(kb, Normal, "Left", Collapse);
     bind(kb, Normal, "l", Expand);
@@ -229,6 +231,8 @@ fn add_interactive_mode(kb: &mut Keybindings) {
     // Exit
     bind(kb, Interactive, "Escape", ExitInteractiveMode);
     bind(kb, Interactive, "i", ExitInteractiveMode);
+    bind(kb, Interactive, "F6", ToggleFocus);
+    bind(kb, Interactive, "Shift+F6", ToggleFocusBack);
 
     // Navigation
     bind(kb, Interactive, "j", InteractiveNext);
@@ -236,7 +240,7 @@ fn add_interactive_mode(kb: &mut Keybindings) {
     bind(kb, Interactive, "k", InteractivePrevious);
     bind(kb, Interactive, "Up", InteractivePrevious);
 
-    // Link navigation within element
+    // Keep the original action names for custom focus bindings.
     bind(kb, Interactive, "Tab", InteractiveNextLink);
     bind(kb, Interactive, "Shift+Tab", InteractivePreviousLink);
 
@@ -284,8 +288,12 @@ fn add_interactive_table_mode(kb: &mut Keybindings) {
     use Action::*;
     use KeybindingMode::InteractiveTable;
 
-    // Exit table mode
     bind(kb, InteractiveTable, "Escape", ExitMode);
+    bind(kb, InteractiveTable, "i", ExitInteractiveMode);
+    bind(kb, InteractiveTable, "Tab", FocusNextWidget);
+    bind(kb, InteractiveTable, "Shift+Tab", FocusPreviousWidget);
+    bind(kb, InteractiveTable, "F6", ToggleFocus);
+    bind(kb, InteractiveTable, "Shift+F6", ToggleFocusBack);
 
     // Table navigation
     bind(kb, InteractiveTable, "h", InteractiveLeft);
@@ -298,6 +306,11 @@ fn add_interactive_table_mode(kb: &mut Keybindings) {
     bind(kb, InteractiveTable, "Up", InteractivePrevious);
 
     // Clipboard
+    bind(kb, InteractiveTable, "H", EditTableHeader);
+    bind(kb, InteractiveTable, "z", ExploreTable);
+    bind(kb, InteractiveTable, "f", ExploreTable);
+    bind(kb, InteractiveTable, "/", EnterSearchMode);
+    bind(kb, InteractiveTable, "s", CommandPaletteAutocomplete);
     bind(kb, InteractiveTable, "y", CopyTableCell);
     bind(kb, InteractiveTable, "Y", CopyTableRow);
     bind(kb, InteractiveTable, "r", CopyTableMarkdown);

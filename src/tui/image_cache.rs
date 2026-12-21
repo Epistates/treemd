@@ -51,8 +51,26 @@ struct DecodeJob {
     generation: u64,
 }
 
+pub(crate) struct Thumbnail {
+    pub size: (u32, u32),
+    pub pixels: image::RgbaImage,
+}
+
+impl Thumbnail {
+    pub(crate) fn new(image: &image::DynamicImage) -> Self {
+        use image::GenericImageView;
+        Self {
+            size: image.dimensions(),
+            pixels: image
+                .resize(240, 144, image::imageops::FilterType::Nearest)
+                .into_rgba8(),
+        }
+    }
+}
+
 /// An inline image decoded off the UI thread.
 pub(crate) struct DecodedStill {
+    pub thumbnail: Option<Thumbnail>,
     pub(crate) path: PathBuf,
     pub(crate) stamp: FileStamp,
     /// `None` when the job was skipped, because the section it was for was
@@ -97,11 +115,15 @@ impl ImageWorker {
             .name("treemd-image-decode".to_string())
             .spawn(move || {
                 while let Ok(job) = decode_rx.recv() {
+                    let mut thumbnail = None;
                     let image = (job.generation >= current.load(Ordering::Acquire)).then(|| {
                         // Inline, a GIF is a still of its first frame; it
                         // plays in the image viewer.
                         crate::tui::tty::catch_isolated(|| {
-                            ImageCache::extract_first_frame(&job.path).map(fit_for_inline)
+                            ImageCache::extract_first_frame(&job.path).map(|image| {
+                                thumbnail = Some(Thumbnail::new(&image));
+                                fit_for_inline(image)
+                            })
                         })
                         .unwrap_or_else(|_| {
                             Err(ImageError::InvalidFormat("decoder panicked".into()))
@@ -109,6 +131,7 @@ impl ImageWorker {
                         .map_err(|error| error.to_string())
                     });
                     let decoded = DecodedStill {
+                        thumbnail,
                         path: job.path,
                         stamp: job.stamp,
                         image,
@@ -444,10 +467,29 @@ fn require_gif(
 /// input frozen, and 840 MB held, for a file anyone can drop in a folder.
 const MAX_STILL_PIXELS: u64 = 64 * 1024 * 1024;
 
+pub(super) const MAX_SVG_BYTES: u64 = 2 * 1024 * 1024;
+
 /// Decode a still image in any supported format, refusing one over
 /// [`MAX_STILL_PIXELS`] from the size in its header, before decoding it.
 fn decode_still(path: &Path) -> Result<image::DynamicImage, ImageError> {
     let invalid = |error: &dyn std::fmt::Display| ImageError::InvalidFormat(error.to_string());
+    #[cfg(all(feature = "mermaid", unix))]
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+    {
+        use std::io::Read;
+        let mut svg = String::new();
+        open_image_file(path)?
+            .take(MAX_SVG_BYTES + 1)
+            .read_to_string(&mut svg)
+            .map_err(|e| invalid(&e))?;
+        if svg.len() as u64 > MAX_SVG_BYTES {
+            return Err(invalid(&"SVG exceeds 2 MiB"));
+        }
+        return super::mermaid::rasterize_svg(&svg, MAX_INLINE_SIDE)
+            .map_err(ImageError::InvalidFormat);
+    }
     let reader = || -> Result<_, ImageError> {
         image::ImageReader::new(BufReader::new(open_image_file(path)?))
             .with_guessed_format()
@@ -682,6 +724,25 @@ impl ImageCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "mermaid", unix))]
+    #[test]
+    fn svg_color_transparency_and_extreme_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logo.SVG");
+        std::fs::write(&path, r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4"><rect width="8" height="4" fill="red" opacity="0.5"/></svg>"#).unwrap();
+        let image = ImageCache::extract_first_frame(&path).unwrap().to_rgba8();
+        assert_eq!(image.dimensions(), (16, 8));
+        let px = image.get_pixel(1, 1);
+        assert_eq!(px[0], 255);
+        assert!((127..=128).contains(&px[3]));
+        std::fs::write(
+            &path,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1000000000"/>"#,
+        )
+        .unwrap();
+        assert!(decode_still(&path).is_err());
+    }
 
     /// A BMP header declaring 10000x10000, with no pixels behind it. The
     /// size in the header is enough to refuse it, before any decoding.

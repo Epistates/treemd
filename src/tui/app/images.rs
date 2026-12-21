@@ -234,7 +234,12 @@ impl App {
     pub(super) fn receive_decoded_image(&mut self, decoded: DecodedStill) {
         const IMAGE_CACHE_LIMIT: usize = 32;
 
-        let DecodedStill { path, stamp, image } = decoded;
+        let DecodedStill {
+            path,
+            stamp,
+            image,
+            thumbnail,
+        } = decoded;
         // Asked for again since, for a newer file; that answer is to come.
         if self.image_decoding.get(&path) != Some(&stamp) {
             return;
@@ -251,6 +256,7 @@ impl App {
                 return;
             }
             Some(Err(_)) => {
+                self.thumbnails.remove(&path);
                 self.image_failures.insert(path, stamp);
                 // It is not going to be drawn, so its rows are given back.
                 self.pictures_stale = true;
@@ -265,6 +271,9 @@ impl App {
         let protocol = worker.wrap(picker.new_resize_protocol(image));
         self.image_protocol_cache.shift_remove(&path);
         self.image_protocol_cache.insert(path.clone(), protocol);
+        if let Some(thumb) = thumbnail {
+            self.thumbnails.insert(path.clone(), thumb);
+        }
         self.image_stamps.insert(path, stamp);
 
         // Evict the least recently used entry when over capacity, but never
@@ -280,6 +289,7 @@ impl App {
                 break;
             };
             if let Some((evicted, _)) = self.image_protocol_cache.shift_remove_index(oldest) {
+                self.thumbnails.remove(&evicted);
                 self.image_stamps.remove(&evicted);
             }
         }
@@ -781,7 +791,9 @@ impl App {
         let diagrams_arrived = self.process_mermaid_results();
         #[cfg(not(all(feature = "mermaid", unix)))]
         let diagrams_arrived = false;
-        let diagrams_arrived = self.process_modal_seek() | diagrams_arrived;
+        let downloaded = self.downloads.drain();
+        self.pictures_stale |= downloaded;
+        let diagrams_arrived = self.process_modal_seek() | diagrams_arrived | downloaded;
 
         let Some(worker) = &self.image_worker else {
             return diagrams_arrived;
@@ -834,7 +846,7 @@ impl App {
     }
 
     pub fn has_pending_image_work(&self) -> bool {
-        if self.image_modal.seek.is_some() {
+        if self.downloads.pending() || self.image_modal.seek.is_some() {
             return true;
         }
         #[cfg(all(feature = "mermaid", unix))]
@@ -885,6 +897,12 @@ impl App {
     /// - `../assets/logo.png` → `/assets/logo.png`
     /// - `/etc/hosts` → `/etc/hosts`
     pub fn resolve_image_path(&self, src: &str) -> Result<std::path::PathBuf, String> {
+        if crate::tui::downloads::is_url(src) {
+            return self
+                .downloads
+                .path(src)
+                .ok_or_else(|| "Remote image is unavailable".into());
+        }
         // A document fetched from the web names its images relative to where
         // it came from, not to this machine. Resolved locally, a remote page
         // could display any image file on disk by its absolute path.
@@ -955,6 +973,47 @@ mod image_picker_tests {
 mod image_modal_tests {
     use super::*;
 
+    #[test]
+    fn only_opted_in_images_are_requested_and_completed_pictures_are_drawn() {
+        use std::time::Duration;
+        let url = "https://example.invalid/logo";
+        let text =
+            format!("# Gallery\n\n<img src='{url}'>\n\n![failed](https://example.invalid/missing)");
+        let mut app = App::new(
+            crate::parser::parse_markdown(&text),
+            "test.md".into(),
+            "test.md".into(),
+            Config::default(),
+            ColorMode::Rgb,
+            false,
+        );
+        app.downloads = crate::tui::downloads::Downloads::fixture();
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.image_worker = Some(ImageWorker::new());
+        app.images_enabled = true;
+        app.select_outline_index(0);
+        app.reindex_interactive_elements();
+        assert!(!app.downloads.pending());
+        app.config.images.fetch_remote = true;
+        app.images_enabled = false;
+        app.reindex_interactive_elements();
+        assert!(!app.downloads.pending());
+        app.images_enabled = true;
+        app.reindex_interactive_elements();
+        assert!(app.downloads.pending());
+        let end = Instant::now() + Duration::from_secs(5);
+        while app.downloads.pending() {
+            assert!(Instant::now() < end);
+            app.process_image_results();
+            app.reindex_if_pictures_changed();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        settle_images(&mut app);
+        assert!(app.pictures.shows(url));
+        assert!(!app.pictures.shows("https://example.invalid/missing"));
+        assert_eq!(app.image_protocol_cache.len(), 1);
+    }
+
     /// The cache held 32 images and evicted the oldest as it decoded each
     /// new one, so in a section with more, the first ones were evicted by
     /// the last and never drawn.
@@ -998,6 +1057,43 @@ mod image_modal_tests {
             app.process_image_results();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn gallery_uses_the_worker_preview_and_returns_from_full_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("local.png");
+        image::RgbaImage::from_pixel(12, 8, image::Rgba([45, 140, 200, 255]))
+            .save(&file)
+            .unwrap();
+        let mut app = App::new(
+            crate::parser::parse_markdown(
+                "# Local\n\n![small](local.png)\n\n![missing](https://example.invalid/remote.png)",
+            ),
+            "index.md".into(),
+            root.join("index.md"),
+            Config::default(),
+            ColorMode::Rgb,
+            false,
+        );
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.image_worker = Some(ImageWorker::new());
+        app.images_enabled = true;
+        app.open_tool(Tool::Inspect(Panel::Gallery), String::new());
+        settle_images(&mut app);
+        assert_eq!(app.thumbnails.len(), 1);
+        assert_eq!(app.thumbnails[&file].size, (12, 8));
+        app.inspector_key(KeyCode::Right, KeyModifiers::NONE);
+        assert_eq!(app.tools.inspector.zoom, 1);
+        app.execute_selected_command();
+        assert!(app.is_image_modal_open());
+        app.close_image_modal();
+        assert_eq!(app.tools.active, Tool::Inspect(Panel::Gallery));
+        app.command_palette_next();
+        app.execute_selected_command();
+        assert!(!app.is_image_modal_open());
+        assert_eq!(app.thumbnails.len(), 1);
     }
 
     /// Images are decoded on the image worker, so entering a section with

@@ -34,7 +34,7 @@ pub(super) fn link_root_for(path: &std::path::Path, trust_piped: bool) -> PathBu
 
 /// Whether a link from a document may be handed to the system opener: web
 /// links only. Every place that opens a URL checks this one.
-pub(super) fn is_openable_url(url: &str) -> bool {
+pub(crate) fn is_openable_url(url: &str) -> bool {
     let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
 }
@@ -358,13 +358,13 @@ impl App {
         }
     }
 
-    /// Select the heading an in-document link points at, by anchor
+    /// Find the heading an in-document link points at, by anchor
     /// (`#mixed-links-test`) or heading text (`[[#Mixed Links Test]]`).
     ///
     /// Every heading is searched, not just the outline's visible rows, so a
     /// heading under a collapsed one is found (its ancestors are expanded).
     /// As on GitHub, `#name-1` is the second heading whose anchor is `name`.
-    pub(super) fn jump_to_anchor(&mut self, anchor: &str) -> Result<(), String> {
+    pub(crate) fn anchor_index(&self, anchor: &str) -> Option<usize> {
         use crate::parser::SlugStyle;
 
         let anchor_lower = anchor.to_lowercase();
@@ -393,7 +393,7 @@ impl App {
                     .iter()
                     .position(|heading| heading.text.eq_ignore_ascii_case(anchor))
             });
-        let found = found.or_else(|| {
+        found.or_else(|| {
             let (base, n) = anchor_lower.rsplit_once('-')?;
             let n: usize = n.parse().ok()?;
             anchors
@@ -402,9 +402,12 @@ impl App {
                 .filter(|(_, a)| *a == base)
                 .nth(n)
                 .map(|(index, _)| index)
-        });
-
-        let index = found.ok_or_else(|| format!("Heading '{}' not found", anchor))?;
+        })
+    }
+    pub(super) fn jump_to_anchor(&mut self, anchor: &str) -> Result<(), String> {
+        let index = self
+            .anchor_index(anchor)
+            .ok_or_else(|| format!("Heading '{}' not found", anchor))?;
         self.go_to_heading(index);
         Ok(())
     }

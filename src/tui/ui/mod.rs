@@ -1,19 +1,20 @@
 mod popups;
 #[cfg(test)]
 pub(crate) mod screenshots;
-mod table;
+pub(crate) mod table;
 pub mod util;
+mod widgets;
 
-use crate::config::{CodeFences, NarrowTables};
+use crate::config::CodeFences;
 use crate::keybindings::{Action, KeybindingMode};
 use crate::tui::app::{App, AppMode, Focus, OutlineSearch, Overlay, Target, Targets};
 use crate::tui::content_view::{ContentView, Region, Rendered};
 use crate::tui::interactive::{ElementId, Pictures};
 use crate::tui::theme::Theme;
 use popups::{
-    render_cell_edit_overlay, render_command_palette, render_file_create_confirm,
-    render_file_picker, render_help_popup, render_link_picker, render_save_before_nav_confirm,
-    render_save_before_quit_confirm, render_save_width_confirm, render_theme_picker,
+    render_command_palette, render_file_create_confirm, render_file_picker, render_help_popup,
+    render_link_picker, render_save_before_nav_confirm, render_save_before_quit_confirm,
+    render_save_width_confirm, render_theme_picker,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -23,7 +24,7 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, HighlightSpacing, List, ListItem, Paragraph, Scrollbar,
     ScrollbarOrientation, ScrollbarState,
 };
-use table::{render_table, render_table_grid};
+use table::document_table;
 use util::detect_checkbox_in_text;
 
 /// The narrowest the outline is drawn, and the narrowest the content beside
@@ -69,7 +70,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     });
 
     // Render title bar
-    render_title_bar(frame, app, title);
+    render_title_bar(frame, app, title, &mut targets);
 
     // Update viewport height for scroll calculations (subtract 2 for block borders)
     app.set_viewport_height(content_area.height.saturating_sub(2));
@@ -128,7 +129,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
 
     // Render status bar at bottom
-    render_status_bar(frame, app, status);
+    render_status_bar(frame, app, status, &mut targets);
 
     // Render keybinding hints footer
     render_footer(frame, app, footer, &mut targets);
@@ -140,11 +141,6 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         None => {}
     }
 
-    // Render cell edit overlay if in cell edit mode
-    if matches!(app.mode, crate::tui::app::AppMode::CellEdit) {
-        render_cell_edit_overlay(frame, app, area, &mut targets);
-    }
-
     // Render image modal if viewing an image
     render_image_modal(frame, app, area);
 
@@ -154,6 +150,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
 
     // Render file picker modal (FileSearch is only used as a fallback for old code)
+    app.file_picker.preview_visible =
+        app.mode == AppMode::FilePicker && area.width >= 88 && area.height >= 16;
     if app.mode == AppMode::FilePicker {
         render_file_picker(frame, app, area, &mut targets);
     }
@@ -181,40 +179,74 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
 
     // Render command palette
-    if matches!(app.mode, AppMode::CommandPalette) {
+    if (app.mode == AppMode::CommandPalette || app.editing_explorer()) && !app.is_image_modal_open()
+    {
         render_command_palette(frame, app, &mut targets);
     }
 
+    if app.mode == AppMode::CellEdit {
+        let rect = targets.area(if app.cell_edit_row == 0 {
+            Target::Sort(app.cell_edit_col)
+        } else {
+            Target::Cell(app.command_palette.selected, app.cell_edit_col)
+        });
+        let area = rect.filter(|r| !r.is_empty()).unwrap_or(status);
+        // Keep the draft in the explorer’s active cell.
+        targets.add(area, Target::Popup);
+        popups::render_cell_input(frame, app, area);
+    }
     app.targets = targets;
 }
 
 /// The top row: the app and the document on the left, its size on the right.
-fn render_title_bar(frame: &mut Frame, app: &App, area: Rect) {
+fn render_title_bar(frame: &mut Frame, app: &App, area: Rect, targets: &mut Targets) {
     let theme = &app.theme;
-    let muted = Style::default().fg(theme.help_desc_fg);
-    let left = Line::from(vec![
-        Span::styled(
-            " treemd",
-            Style::default()
-                .fg(theme.title_bar_fg)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("  ", muted),
-        Span::styled(
-            app.filename.clone(),
-            Style::default()
-                .fg(theme.bold_fg)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]);
+    let brand = Span::styled(
+        " treemd  ",
+        Style::default()
+            .fg(theme.title_bar_fg)
+            .add_modifier(Modifier::BOLD),
+    );
     let count = app.document.headings.len();
-    let right = Line::from(Span::styled(
+    let right = Span::styled(
         format!("{count} heading{} ", if count == 1 { "" } else { "s" }),
-        muted,
-    ))
-    .right_aligned();
-    frame.render_widget(Paragraph::new(left), area);
-    frame.render_widget(Paragraph::new(right), area);
+        Style::default().fg(theme.help_desc_fg),
+    );
+    // Draw and hit-test the same clipped filename. Reserve a gap before
+    // the heading count and give the filename priority on small screens.
+    let prefix = brand.width() as u16;
+    let available = area.width.saturating_sub(prefix);
+    let show_count = available as usize >= right.width() + 9;
+    let room = if show_count {
+        available as usize - right.width() - 1
+    } else {
+        available as usize
+    };
+    let name = util::truncate_with_ellipsis(&app.filename, room);
+    if matches!(
+        app.current_keybinding_mode(),
+        KeybindingMode::Normal | KeybindingMode::Interactive | KeybindingMode::InteractiveTable
+    ) {
+        targets.add(
+            Rect::new(
+                area.x.saturating_add(prefix),
+                area.y,
+                util::terminal_width(&name) as u16,
+                area.height,
+            ),
+            Target::Filename,
+        );
+    }
+    let filename = Span::styled(
+        name,
+        Style::default()
+            .fg(theme.bold_fg)
+            .add_modifier(Modifier::BOLD),
+    );
+    frame.render_widget(Line::from(vec![brand, filename]), area);
+    if show_count {
+        frame.render_widget(Line::from(right).right_aligned(), area);
+    }
 }
 
 /// A pane's frame: rounded, its border in the focus color, and the focused
@@ -460,7 +492,9 @@ fn render_outline(frame: &mut Frame, app: &mut App, area: Rect, targets: &mut Ta
         .block(pane_block(
             theme,
             "Outline".to_string(),
-            app.focus == Focus::Outline,
+            app.focus == Focus::Outline
+                && app.selected_interactive_element_id().is_none()
+                && !app.tools.inspector.inline,
         ))
         .style(theme.content_style())
         .highlight_style(theme.selection_style())
@@ -542,8 +576,10 @@ fn render_content(frame: &mut Frame, app: &mut App, area: Rect, targets: &mut Ta
     // border. Images and diagrams are placed in the same area.
     // With the outline hidden, by the user or for want of width, the keys
     // act on what is left, and this pane looks it.
-    let focused =
-        app.focus == Focus::Content || targets.area(Target::Pane(Focus::Outline)).is_none();
+    let focused = app.focus == Focus::Content
+        || app.tools.inspector.inline
+        || app.selected_interactive_element_id().is_some()
+        || targets.area(Target::Pane(Focus::Outline)).is_none();
     let block =
         pane_block(&theme, title, focused).padding(ratatui::widgets::Padding::horizontal(1));
     let text_area = block.inner(area);
@@ -555,8 +591,27 @@ fn render_content(frame: &mut Frame, app: &mut App, area: Rect, targets: &mut Ta
     app.validate_text_selection();
     app.content_height = view.rows.len();
     app.apply_scroll_restore();
+    // A reflow can put the focused cell or link outside the new viewport.
+    // Leave ordinary wheel scrolling alone when the pane has not resized.
+    if app.selected_interactive_element_id().is_some()
+        && app
+            .targets
+            .area(Target::Text)
+            .is_some_and(|old| old.width != text_area.width || old.height != text_area.height)
+    {
+        app.scroll_to_interactive_element(text_area.height);
+    }
     app.apply_element_scroll();
     app.apply_popup_scroll();
+
+    // Keep the expanded widget within its own table, even after resizing
+    // or jumping to a different table with Page Up / Page Down.
+    if let Some((top, bottom)) = app.inline_table_rows() {
+        let height = text_area.height as usize;
+        app.content_scroll = app
+            .content_scroll
+            .clamp(bottom.saturating_sub(height).min(top), top);
+    }
 
     // Clamp scroll so we stop when last line reaches viewport bottom
     let max_scroll = app.max_content_scroll();
@@ -574,6 +629,56 @@ fn render_content(frame: &mut Frame, app: &mut App, area: Rect, targets: &mut Ta
         .style(theme.content_style());
     frame.render_widget(paragraph, area);
 
+    // Mark the visible edge of a widget in the existing padding. Pointer
+    // movement never changes line wrapping or invalidates the layout.
+    if text_area.width > 0 && text_area.x > area.x {
+        let hover = app.hovered_element().map(|e| e.id);
+        let focus = app.selected_interactive_element_id();
+        for (id, mark, color) in [
+            (hover, "▏", theme.border_focused),
+            (focus, "┃", theme.heading_2),
+        ] {
+            let Some(id) = id else { continue };
+            let Some((first, last)) = view
+                .rows_of(id)
+                .or_else(|| view.span_of(id).map(|(row, _)| (row, row + 1)))
+            else {
+                continue;
+            };
+            let row = first.max(start);
+            if row < last.min(end) {
+                frame.buffer_mut()[(text_area.x - 1, text_area.y + (row - start) as u16)]
+                    .set_symbol(mark)
+                    .set_fg(color);
+            }
+        }
+    }
+
+    if let Some((row, col)) = app.hover_cell
+        && let Some(element) = app.hovered_element()
+        && let Some(bands) = view.table_crosshair(element.id, row, col)
+    {
+        for (rows, cols) in bands {
+            let x = cols.start.min(text_area.width as usize);
+            let y = rows.start.max(start);
+            let width = cols.end.min(text_area.width as usize).saturating_sub(x);
+            let height = rows.end.min(end).saturating_sub(y);
+            if width > 0 && height > 0 {
+                let area = Rect::new(
+                    text_area.x + x as u16,
+                    text_area.y + (y - start) as u16,
+                    width as u16,
+                    height as u16,
+                );
+                frame.buffer_mut().set_style(
+                    area,
+                    Style::default()
+                        .bg(theme.inline_code_bg)
+                        .fg(theme.heading_2),
+                );
+            }
+        }
+    }
     // The section chosen in the outline popup, or just jumped to
     if let Some(rows) = app.section_highlight_rows() {
         for row in rows.start.max(start)..rows.end.min(end) {
@@ -615,9 +720,40 @@ fn render_content(frame: &mut Frame, app: &mut App, area: Rect, targets: &mut Ta
 
     if max_scroll > 0 {
         render_pane_scrollbar(frame, &theme, area, max_scroll, app.content_scroll);
+        if app.mode == AppMode::DocSearch && !app.doc_search.query.is_empty() {
+            frame.render_widget(
+                widgets::SearchMarks {
+                    view: &view,
+                    search: &app.doc_search,
+                    theme: &theme,
+                },
+                scrollbar_column(area),
+            );
+        }
     }
 
     targets.add(text_area, Target::Text);
+    if matches!(app.mode, AppMode::Normal | AppMode::Focused)
+        && app.outline_search != OutlineSearch::Typing
+        && text_area.width >= 12
+    {
+        let first = view.tables.partition_point(|entry| entry.0 < start);
+        for &(row, id, _) in view.tables[first..]
+            .iter()
+            .take_while(|entry| entry.0 < end)
+        {
+            let indent = if id.sub_idx.is_some() { 2 } else { 0 };
+            targets.add(
+                Rect::new(
+                    text_area.x + 1 + indent,
+                    text_area.y + (row - start) as u16,
+                    8,
+                    1,
+                ),
+                Target::TableFilter(id),
+            );
+        }
+    }
     if max_scroll > 0 {
         targets.add(scrollbar_column(area), Target::Scrollbar(Focus::Content));
     }
@@ -654,7 +790,6 @@ fn content_view(app: &mut App, theme: &Theme, width: u16) -> std::sync::Arc<Cont
         displayed_key,
         width,
         app.code_fences,
-        app.narrow_tables,
         app.interactive_state.render_state_key(),
         app.pictures.key(),
     ));
@@ -677,7 +812,6 @@ fn content_view(app: &mut App, theme: &Theme, width: u16) -> std::sync::Arc<Cont
                     Some(width),
                     &app.pictures,
                     app.code_fences,
-                    app.narrow_tables,
                 )
             });
             app.content_cache.rendered = Some((render_key, Arc::clone(&rendered)));
@@ -1124,12 +1258,29 @@ fn mode_chip(app: &App) -> (&'static str, Color) {
     use crate::keybindings::KeybindingMode as M;
     let theme = &app.theme;
     match app.current_keybinding_mode() {
-        M::Interactive => (" INTERACTIVE ", theme.heading_2),
-        M::InteractiveTable => (" TABLE ", theme.heading_2),
+        M::Interactive => {
+            use crate::tui::interactive::ElementType::*;
+            let label = match app
+                .interactive_state
+                .current_element()
+                .map(|e| &e.element_type)
+            {
+                Some(Link { .. }) => " LINK ",
+                Some(CodeBlock { .. }) => " CODE ",
+                Some(Details { .. }) => " DETAILS ",
+                Some(Image { .. }) => " IMAGE ",
+                Some(Checkbox { .. }) => " TASK ",
+                Some(Table { .. }) => " TABLE ",
+                None => " READ ",
+            };
+            (label, theme.heading_2)
+        }
+        M::InteractiveTable => (" CELL ", theme.heading_2),
         M::TextSelection => (" SELECT ", theme.selection_bg),
         M::LinkFollow | M::LinkSearch => (" LINKS ", theme.heading_3),
         M::DocSearch => (" SEARCH ", theme.heading_4),
         M::CellEdit => (" EDIT ", theme.heading_5),
+        M::CommandPalette if app.table_open() => (" FILTER ", theme.heading_2),
         M::CommandPalette => (" COMMAND ", theme.heading_1),
         M::FilePicker | M::FileSearch => (" FILES ", theme.heading_3),
         M::Help => (" HELP ", theme.heading_1),
@@ -1140,19 +1291,19 @@ fn mode_chip(app: &App) -> (&'static str, Color) {
         // its own.
         M::Search => (" FILTER ", theme.heading_4),
         M::Normal if app.outline_search.is_on() => (" FILTER ", theme.heading_4),
-        M::Normal => (" NORMAL ", theme.border_focused),
+        M::Normal => (" READ ", theme.border_focused),
     }
 }
 
 /// The headings above and including the selected one, as `A › B › C`.
-fn breadcrumb(app: &App) -> Option<String> {
-    let index = app.selected_heading_index()?;
+fn breadcrumb(app: &App) -> Option<Vec<usize>> {
+    let index = app.reading_heading()?;
     let headings = &app.document.headings;
     let mut level = headings.get(index)?.level;
-    let mut path = vec![headings[index].text.as_str()];
-    for heading in headings[..index].iter().rev() {
+    let mut path = vec![index];
+    for (i, heading) in headings[..index].iter().enumerate().rev() {
         if heading.level < level {
-            path.push(heading.text.as_str());
+            path.push(i);
             level = heading.level;
         }
         if level == 1 {
@@ -1160,14 +1311,14 @@ fn breadcrumb(app: &App) -> Option<String> {
         }
     }
     path.reverse();
-    Some(path.join(" › "))
+    Some(path)
 }
 
 /// Where the selection or the view is, for the right end of the status bar.
 fn position(app: &App) -> String {
     use crate::tui::app::AppMode;
     match app.mode {
-        AppMode::Interactive => {
+        AppMode::Focused => {
             let total = app.interactive_state.elements.len();
             let current = app.interactive_state.current_index.map_or(0, |i| i + 1);
             format!("{current}/{total}")
@@ -1203,7 +1354,7 @@ fn position(app: &App) -> String {
 /// keeping in view (unsaved edits, the todo filter, a bookmark), and the
 /// position pinned to the right. A status message takes the middle while it
 /// lasts.
-fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
+fn render_status_bar(frame: &mut Frame, app: &App, area: Rect, targets: &mut Targets) {
     use crate::tui::app::AppMode;
 
     let theme = &app.theme;
@@ -1214,6 +1365,7 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     let chip = |label: String, color: Color| Span::styled(label, theme.chip_style(color));
 
     let (mode, mode_color) = mode_chip(app);
+    let mut crumbs = None;
     let mut left: Vec<Span> = vec![chip(mode.to_string(), mode_color), Span::raw(" ")];
     if app.filter_by_todos {
         left.push(chip(" TODO ".to_string(), theme.heading_4));
@@ -1231,12 +1383,28 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
                 .fg(theme.status_bar_fg)
                 .add_modifier(Modifier::BOLD),
         ));
+    } else if app.mode == AppMode::CellEdit {
+        let label = if app.cell_edit_row == 0 {
+            "Header".to_owned()
+        } else {
+            format!("Row {}", app.cell_edit_row)
+        };
+        let label = format!("{label} · Column {}", app.cell_edit_col + 1);
+        let room = (area.width as usize).saturating_sub(label.len() + 20);
+        left.push(Span::styled(label, bar));
+        if !app.editing_explorer() && room > 0 {
+            left.push(Span::styled("  ·  ", muted));
+            left.push(Span::styled(
+                util::tail_with_ellipsis(&app.cell_edit_value, room),
+                bar,
+            ));
+        }
     } else if let Some(element) = app.hovered_element() {
         // What the pointer is over: where a link goes, before it is clicked.
         left.push(Span::styled(app.interactive_state.describe(element), bar));
     } else {
         let context = match app.mode {
-            AppMode::Interactive => app.interactive_state.get_status_hint(),
+            AppMode::Focused => app.interactive_state.get_status_hint(),
             AppMode::TextSelection => app
                 .selection_summary()
                 .map(|summary| format!("{summary} · y copy · Esc clear"))
@@ -1259,7 +1427,18 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
                     format!("{} → {target}", link.text)
                 })
                 .unwrap_or_else(|| "No links in this section".to_string()),
-            _ => breadcrumb(app).unwrap_or_else(|| app.filename.clone()),
+            _ => {
+                crumbs = breadcrumb(app);
+                crumbs
+                    .as_ref()
+                    .map(|path| {
+                        path.iter()
+                            .map(|&i| app.document.headings[i].text.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" › ")
+                    })
+                    .unwrap_or_else(|| app.filename.clone())
+            }
         };
         left.push(Span::styled(context, bar));
     }
@@ -1312,6 +1491,34 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
             context.content = util::tail_with_ellipsis(&context.content, room).into();
         }
     }
+    if app.mode == AppMode::Normal
+        && let Some(path) = crumbs
+        && let Some(context) = left.last()
+    {
+        let mut end = left_area.x
+            + left
+                .iter()
+                .map(Span::width)
+                .sum::<usize>()
+                .min(left_area.width as usize) as u16;
+        let start = end.saturating_sub(context.width() as u16);
+        for i in path.into_iter().rev() {
+            let x = end
+                .saturating_sub(
+                    util::terminal_width(&app.document.headings[i].text).min(u16::MAX as usize)
+                        as u16,
+                )
+                .max(start);
+            targets.add(
+                Rect::new(x, area.y, end.saturating_sub(x), 1),
+                Target::Crumb(i),
+            );
+            if x <= start + 3 {
+                break;
+            }
+            end = x - 3;
+        }
+    }
     frame.render_widget(Paragraph::new(Line::from(left)).style(bar), left_area);
     frame.render_widget(Paragraph::new(right.right_aligned()).style(bar), right_area);
 }
@@ -1350,7 +1557,8 @@ fn footer_hints(app: &App) -> Vec<Hint> {
                 Keys(M::Normal, &[ToggleExpand], "fold"),
                 Keys(M::Normal, &[EnterDocSearch], "search"),
                 Keys(M::Normal, &[EnterSearchMode], "filter"),
-                Keys(M::Normal, &[EnterInteractiveMode], "interact"),
+                Keys(M::Normal, &[ToggleFocus], "content"),
+                Keys(M::Normal, &[FocusNextWidget], "focus"),
                 Keys(M::Normal, &[EnterLinkFollowMode], "links"),
                 Keys(M::Normal, &[OpenFilePicker], "files"),
                 Keys(M::Normal, &[ToggleThemePicker], "theme"),
@@ -1359,7 +1567,7 @@ fn footer_hints(app: &App) -> Vec<Hint> {
             Focus::Content => vec![
                 Keys(M::Normal, &[Next, Previous], "scroll"),
                 Keys(M::Normal, &[EnterDocSearch], "search"),
-                Keys(M::Normal, &[EnterInteractiveMode], "interact"),
+                Keys(M::Normal, &[FocusNextWidget], "focus"),
                 Keys(M::Normal, &[EnterLinkFollowMode], "links"),
                 Keys(M::Normal, &[CopyContent], "copy"),
                 Keys(M::Normal, &[ToggleFocus], "outline"),
@@ -1401,8 +1609,8 @@ fn footer_hints(app: &App) -> Vec<Hint> {
         M::Interactive => {
             let nav = Keys(
                 M::Interactive,
-                &[InteractiveNext, InteractivePrevious],
-                "move",
+                &[InteractiveNextLink, InteractivePreviousLink],
+                "focus",
             );
             let act = |what| Keys(M::Interactive, &[InteractiveActivate], what);
             let mut hints = vec![nav];
@@ -1411,12 +1619,13 @@ fn footer_hints(app: &App) -> Vec<Hint> {
                 .current_element()
                 .map(|elem| &elem.element_type)
             {
-                Some(ElementType::Checkbox { .. }) => hints.push(act("toggle")),
+                Some(ElementType::Checkbox { .. }) => hints.push(act("toggle & save")),
                 Some(ElementType::Table { .. }) => hints.push(act("cells")),
                 Some(ElementType::Link { .. }) => hints.push(act("follow")),
-                Some(ElementType::Details { .. }) => hints.push(act("expand")),
-                Some(ElementType::Image { .. }) => hints.push(act("view")),
-                Some(ElementType::CodeBlock { .. }) | None => {}
+                Some(ElementType::Details { .. }) => hints.push(act("toggle")),
+                Some(ElementType::Image { .. }) => hints.push(act("gallery")),
+                Some(ElementType::CodeBlock { .. }) => hints.push(act("inspect")),
+                None => {}
             }
             hints.push(Keys(M::Interactive, &[CopyContent], "copy"));
             hints.push(Keys(M::Interactive, &[OpenInEditor], "edit"));
@@ -1435,6 +1644,18 @@ fn footer_hints(app: &App) -> Vec<Hint> {
                 "column",
             ),
             Keys(M::InteractiveTable, &[InteractiveActivate], "edit"),
+            Keys(M::InteractiveTable, &[EnterSearchMode], "filter"),
+            Keys(M::InteractiveTable, &[CommandPaletteAutocomplete], "sort"),
+            Keys(
+                M::InteractiveTable,
+                &[ExploreTable],
+                if app.tools.inspector.inline {
+                    "expand"
+                } else {
+                    "inline"
+                },
+            ),
+            Keys(M::InteractiveTable, &[FocusNextWidget], "focus"),
             Keys(M::InteractiveTable, &[CopyTableCell], "copy"),
             Keys(M::InteractiveTable, &[ExitMode], "done"),
         ],
@@ -1483,6 +1704,62 @@ fn footer_hints(app: &App) -> Vec<Hint> {
             Keys(M::FileSearch, &[FollowLink], "open"),
             Keys(M::FileSearch, &[ExitMode], "stop"),
         ],
+        M::CommandPalette if matches!(app.tools.active, crate::tui::app::Tool::Inspect(_)) => {
+            let crate::tui::app::Tool::Inspect(panel) = app.tools.active else {
+                unreachable!()
+            };
+            use crate::tui::app::Panel::*;
+            let (enter, tab) = match panel {
+                Code => ("copy", "mark range"),
+                Table => ("apply", "sort"),
+                Tasks => ("toggle & save", "open/all"),
+                Links => ("follow", "copy target"),
+                Gallery => ("full screen", "copy path"),
+                History => ("jump", ""),
+                Diff => ("", ""),
+            };
+            let mut hints = vec![];
+            if !enter.is_empty() {
+                hints.push(Keys(M::CommandPalette, &[ConfirmAction], enter));
+            }
+            if !tab.is_empty() {
+                hints.push(Keys(M::CommandPalette, &[CommandPaletteAutocomplete], tab));
+            }
+            hints.push(Keys(
+                M::CommandPalette,
+                &[CommandPaletteNext, CommandPalettePrev],
+                "move",
+            ));
+            hints.push(Keys(M::CommandPalette, &[ExitMode], "close"));
+            if panel == Table {
+                hints.push(Note("← → column   Ctrl+Y copy   PgUp/PgDn tables"));
+            }
+            hints
+        }
+        M::CommandPalette if app.tools.active == crate::tui::app::Tool::Map => vec![
+            Note("filter headings"),
+            Keys(
+                M::CommandPalette,
+                &[CommandPaletteNext, CommandPalettePrev],
+                "move",
+            ),
+            Keys(M::CommandPalette, &[ConfirmAction], "jump"),
+            Keys(M::CommandPalette, &[ExitMode], "close"),
+        ],
+        M::CommandPalette if app.tools.active == crate::tui::app::Tool::Query => vec![
+            Keys(M::CommandPalette, &[ConfirmAction], "copy CLI"),
+            Keys(
+                M::CommandPalette,
+                &[CommandPaletteAutocomplete],
+                "copy output",
+            ),
+            Keys(
+                M::CommandPalette,
+                &[CommandPaletteNext, CommandPalettePrev],
+                "scroll",
+            ),
+            Keys(M::CommandPalette, &[ExitMode], "close"),
+        ],
         M::CommandPalette => vec![
             Note("type a command"),
             Keys(
@@ -1495,9 +1772,9 @@ fn footer_hints(app: &App) -> Vec<Hint> {
             Keys(M::CommandPalette, &[ExitMode], "cancel"),
         ],
         M::CellEdit => vec![
-            Note("type the new value"),
-            Keys(M::CellEdit, &[ConfirmAction], "save"),
+            Keys(M::CellEdit, &[ConfirmAction], "apply"),
             Keys(M::CellEdit, &[CancelAction], "cancel"),
+            Note("← → move   Ctrl+U clear"),
         ],
         M::ConfirmDialog => vec![
             Keys(M::ConfirmDialog, &[ConfirmAction], "yes"),
@@ -1663,7 +1940,6 @@ fn render_markdown_enhanced(
     available_width: Option<u16>,
     pictures: &Pictures,
     fences: CodeFences,
-    tables: NarrowTables,
 ) -> Text<'static> {
     Text::from(
         render_markdown_with_blocks(
@@ -1675,7 +1951,6 @@ fn render_markdown_enhanced(
             available_width,
             pictures,
             fences,
-            tables,
         )
         .lines,
     )
@@ -1722,7 +1997,6 @@ fn render_markdown_with_blocks(
     available_width: Option<u16>,
     pictures: &Pictures,
     fences: CodeFences,
-    tables: NarrowTables,
 ) -> Rendered {
     let mut lines = Vec::new();
     let mut regions: Vec<Region> = Vec::new();
@@ -2119,7 +2393,6 @@ fn render_markdown_with_blocks(
                             theme,
                             nested_width,
                             fences,
-                            tables,
                         );
                         let base = idx * ITEM_MULTIPLIER + nested_idx * NESTED_MULTIPLIER;
                         let offset = match nested_block {
@@ -2217,7 +2490,6 @@ fn render_markdown_with_blocks(
                             theme,
                             nested_width,
                             fences,
-                            tables,
                         );
                         for nested_line in nested_lines {
                             let mut spans = vec![Span::styled(
@@ -2260,32 +2532,13 @@ fn render_markdown_with_blocks(
                 alignments,
                 rows,
             } => {
-                // Get selected cell position if in table navigation mode
-                let (in_table_mode, selected_cell) = if is_block_selected {
-                    let in_mode = interactive_state
-                        .map(|state| state.is_in_table_mode())
-                        .unwrap_or(false);
-                    let cell = if in_mode {
-                        interactive_state.and_then(|state| state.get_table_position())
-                    } else {
-                        None
-                    };
-                    (in_mode, cell)
-                } else {
-                    (false, None)
-                };
-
-                // Use available_width for smart table collapsing
-                let (table_lines, grid) = render_table_grid(
+                let (table_lines, grid) = document_table(
                     headers,
                     alignments,
                     rows,
                     theme,
-                    is_block_selected,
-                    in_table_mode,
-                    selected_cell,
                     available_width,
-                    tables,
+                    is_block_selected,
                 );
                 regions.push(Region::table(
                     ElementId::new(block_idx, None),
@@ -2411,34 +2664,16 @@ fn render_markdown_with_blocks(
                                 })
                                 .unwrap_or(false);
 
-                            let (in_table_mode, selected_cell) = if is_this_table_selected {
-                                let in_mode = interactive_state
-                                    .map(|state| state.is_in_table_mode())
-                                    .unwrap_or(false);
-                                let cell = if in_mode {
-                                    interactive_state.and_then(|state| state.get_table_position())
-                                } else {
-                                    None
-                                };
-                                (in_mode, cell)
-                            } else {
-                                (false, None)
-                            };
-
                             // Reduce available width by indent (2 spaces)
                             let nested_width = available_width.map(|w| w.saturating_sub(2));
-                            let (table_lines, mut grid) = render_table_grid(
+                            let (table_lines, mut grid) = document_table(
                                 nested_headers,
                                 nested_alignments,
                                 nested_rows,
                                 theme,
-                                is_this_table_selected,
-                                in_table_mode,
-                                selected_cell,
                                 nested_width,
-                                tables,
+                                is_this_table_selected,
                             );
-                            // Past the indent every nested line gets.
                             for cols in &mut grid.cols {
                                 *cols = cols.start + 2..cols.end + 2;
                             }
@@ -2463,7 +2698,6 @@ fn render_markdown_with_blocks(
                                 theme,
                                 block_width,
                                 fences,
-                                tables,
                             );
                             let first = lines.len();
                             let nested_id = match nested_block {
@@ -2890,7 +3124,6 @@ fn render_block_to_lines(
     theme: &Theme,
     available_width: Option<u16>,
     fences: CodeFences,
-    tables: NarrowTables,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
 
@@ -2960,14 +3193,8 @@ fn render_block_to_lines(
             for nested_block in nested {
                 // Reduce width by indent (2 spaces)
                 let nested_width = available_width.map(|w| w.saturating_sub(2));
-                let nested_lines = render_block_to_lines(
-                    nested_block,
-                    highlighter,
-                    theme,
-                    nested_width,
-                    fences,
-                    tables,
-                );
+                let nested_lines =
+                    render_block_to_lines(nested_block, highlighter, theme, nested_width, fences);
                 for nested_line in nested_lines {
                     let mut spans = vec![Span::raw("  ")];
                     spans.extend(nested_line.spans);
@@ -2980,18 +3207,8 @@ fn render_block_to_lines(
             alignments,
             rows,
         } => {
-            // Render table (non-interactive, no selection)
-            let table_lines = render_table(
-                headers,
-                alignments,
-                rows,
-                theme,
-                false,
-                false,
-                None,
-                available_width,
-                tables,
-            );
+            let (table_lines, _) =
+                document_table(headers, alignments, rows, theme, available_width, false);
             lines.extend(table_lines);
         }
         ContentBlock::List { ordered, items } => {
@@ -3020,14 +3237,8 @@ fn render_block_to_lines(
                 for nested in &item.blocks {
                     // Reduce width by indent (2 spaces)
                     let nested_width = available_width.map(|w| w.saturating_sub(2));
-                    let nested_lines = render_block_to_lines(
-                        nested,
-                        highlighter,
-                        theme,
-                        nested_width,
-                        fences,
-                        tables,
-                    );
+                    let nested_lines =
+                        render_block_to_lines(nested, highlighter, theme, nested_width, fences);
                     for nested_line in nested_lines {
                         let mut spans = vec![Span::raw("  ")];
                         spans.extend(nested_line.spans);
@@ -3062,7 +3273,7 @@ fn render_block_to_lines(
                 // Reduce width by blockquote prefix (2 chars)
                 let nested_width = available_width.map(|w| w.saturating_sub(2));
                 let nested_lines =
-                    render_block_to_lines(nested, highlighter, theme, nested_width, fences, tables);
+                    render_block_to_lines(nested, highlighter, theme, nested_width, fences);
                 for nested_line in nested_lines {
                     let mut spans = vec![Span::styled(
                         "│ ",
@@ -3844,7 +4055,6 @@ mod tests {
                     Some(80),
                     &pictures,
                     CodeFences::Full,
-                    NarrowTables::Stack,
                 )
                 .lines
                 .len();
@@ -3882,7 +4092,6 @@ mod tests {
             Some(80),
             &Pictures::default(),
             CodeFences::Full,
-            NarrowTables::Stack,
         )
         .lines
         .iter()
@@ -4007,6 +4216,153 @@ mod screen_tests {
                     .collect::<String>()
             })
             .collect()
+    }
+
+    #[test]
+    fn inspectors_render_at_small_sizes_and_filter_to_empty() {
+        let mut app = app_with(
+            "# Start\n\n[link](#start)\n\n![cat](cat.png)\n\n- [ ] Task\n\n| Key | Cost |\n|---|---|\n| 你好 | 42 |\n\n```rust\nfn main() {}\n```",
+        );
+        for (cmd, label) in [
+            ("code", "Code inspector"),
+            ("table", "Table explorer"),
+            ("gallery", "Image gallery"),
+            ("tasks", "Task dashboard"),
+            ("inspect", "Link inspector"),
+            ("diff", "Diff viewer"),
+            ("history", "Reading history"),
+        ] {
+            app.open_command_palette();
+            app.apply_text_input_paste(cmd);
+            app.execute_selected_command();
+            let screen = draw(&mut app, 100, 28).join("\n");
+            assert!(screen.contains(label), "{screen}");
+            if cmd != "diff" {
+                assert!(!app.command_palette.filtered.is_empty(), "{screen}");
+            }
+            for (w, h) in [(1, 1), (9, 6), (35, 12), (72, 18)] {
+                draw(&mut app, w, h);
+            }
+            if cmd == "table" {
+                app.execute_action(Action::EnterSearchMode);
+            }
+            app.apply_text_input_paste("nomatches");
+            assert!(draw(&mut app, 90, 22).join("\n").contains("No matches"));
+            app.close_command_palette();
+        }
+    }
+
+    #[test]
+    fn command_hint_tracks_the_selected_command_and_fits_a_short_terminal() {
+        let mut app = app_with("# T");
+        app.open_command_palette();
+        for c in "open".chars() {
+            app.apply_text_input_edit(crate::tui::app::TextInputEdit::Insert(c));
+        }
+        let wide = draw(&mut app, 108, 30).join("\n");
+        assert!(wide.contains(":open   Normal  o"), "{wide}");
+        let compact = draw(&mut app, 80, 20).join("\n");
+        assert!(compact.contains("Browse and open"), "{compact}");
+    }
+
+    #[test]
+    fn file_preview_is_only_requested_when_there_is_room() {
+        let mut app = app_with("# T");
+        app.mode = AppMode::FilePicker;
+        app.file_picker.files.push("notes.md".into());
+        app.file_picker.filtered_file_indices.push(0);
+        app.file_picker.selected = Some(0);
+        let wide = draw(&mut app, 100, 25).join("\n");
+        assert!(wide.contains("Reading preview"), "{wide}");
+        let narrow = draw(&mut app, 80, 24).join("\n");
+        assert!(narrow.contains("notes.md") && !narrow.contains("Reading preview"));
+        assert!(!app.file_picker.preview_visible);
+    }
+
+    #[test]
+    fn search_marks_follow_matches_inside_one_wrapped_line() {
+        let mut app = app_with(&format!("# T\n\nneedle {} needle", long_paragraph(600)));
+        draw(&mut app, 80, 20);
+        app.enter_doc_search();
+        for c in "needle".chars() {
+            app.apply_text_input_edit(crate::tui::app::TextInputEdit::Insert(c));
+        }
+        let first = draw(&mut app, 80, 20).join("\n");
+        assert!(
+            first.find('◆').unwrap() < first.find('•').unwrap(),
+            "{first}"
+        );
+        app.next_doc_match();
+        let last = draw(&mut app, 96, 24).join("\n");
+        assert!(last.find('◆').unwrap() > last.find('•').unwrap(), "{last}");
+    }
+
+    fn wait_for_preview(app: &mut App) {
+        let start = std::time::Instant::now();
+        while app.tools.preview.is_none() {
+            app.poll_tools();
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+    }
+
+    #[test]
+    fn map_filters_and_reveals_the_right_duplicate_inside_a_fold() {
+        let mut app = app_with("# Parent\n## Repeat\nfirst\n## Repeat\nsecond\n");
+        app.collapse_all();
+        app.open_command_palette();
+        app.apply_text_input_paste("map");
+        app.execute_selected_command();
+        wait_for_preview(&mut app);
+        app.apply_text_input_paste("repeat");
+        app.command_palette_next();
+        let screen = draw(&mut app, 80, 20).join("\n");
+        assert!(screen.contains("2 / 3 headings"), "{screen}");
+        app.execute_selected_command();
+        assert_eq!(app.selected_heading_index(), Some(2));
+        assert_eq!(app.mode, AppMode::Normal);
+        assert!(draw(&mut app, 80, 20).join("\n").contains("second"));
+    }
+
+    #[test]
+    fn live_query_recovers_from_a_parse_error_and_tracks_reloads() {
+        let mut app = app_with("# One\n## Two\n");
+        app.open_command_palette();
+        app.apply_text_input_paste("query .h2 |");
+        wait_for_preview(&mut app);
+        assert!(draw(&mut app, 80, 20).join("\n").contains("error:"));
+        app.apply_text_input_paste(" text");
+        wait_for_preview(&mut app);
+        let screen = draw(&mut app, 80, 20).join("\n");
+        assert!(screen.contains("▸ Two"), "{screen}");
+        app.document = crate::parser::parse_markdown("# One\n## New\n");
+        app.document_revision += 1;
+        app.poll_tools();
+        assert!(app.tools.preview.is_none());
+        wait_for_preview(&mut app);
+        let screen = draw(&mut app, 80, 20).join("\n");
+        assert!(screen.contains("▸ New"), "{screen}");
+        app.close_command_palette();
+        app.open_command_palette();
+        app.apply_text_input_paste("q");
+        assert_eq!(
+            crate::tui::app::PALETTE_COMMANDS[app.command_palette.filtered[0]].name,
+            "Quit"
+        );
+    }
+
+    #[test]
+    fn a_superseded_map_cannot_replace_query_results() {
+        let mut app = app_with("# A\n# B\n");
+        app.open_command_palette();
+        app.apply_text_input_paste("map ");
+        app.poll_tools();
+        app.close_command_palette();
+        app.open_command_palette();
+        app.apply_text_input_paste("query .h | count");
+        wait_for_preview(&mut app);
+        let screen = draw(&mut app, 54, 14).join("\n");
+        assert!(screen.contains("▸ 2"), "{screen}");
     }
 
     fn popup_app_with(md: &str) -> App {
@@ -4159,6 +4515,12 @@ mod screen_tests {
         app.scroll_to_interactive_element(app.content_viewport_height);
         let screen = draw(&mut app, 80, 20).join("\n");
         assert!(screen.contains("target link"), "{screen}");
+        let resized = draw(&mut app, 52, 14);
+        assert!(
+            resized
+                .iter()
+                .any(|line| line.contains("target link") && line.contains('┃'))
+        );
     }
 
     /// With frontmatter hidden, the index parsed the unfiltered section while
@@ -4356,23 +4718,84 @@ mod screen_tests {
         assert_eq!(app.content_scroll, 1);
     }
 
-    /// A cell longer than the editor's box was shown from its start, so
-    /// what was typed at its end was off the edge of the box.
     #[test]
     fn a_long_cell_is_edited_where_its_end_is() {
-        let mut app = app_with("# T\n\n| a |\n|---|\n| x |\n");
-        app.mode = AppMode::CellEdit;
-        app.cell_edit_value = format!("{} the end", "start of a long cell ".repeat(6));
+        let mut app = app_with("# T\n\n| Description | Owner |\n|---|---|\n| original | Ada |\n");
+        draw(&mut app, 80, 24);
+        app.enter_interactive_mode();
+        app.execute_action(Action::InteractiveActivate);
+        app.execute_action(Action::InteractiveNext);
+        app.execute_action(Action::InteractiveActivate);
+        assert_eq!(app.mode, AppMode::CellEdit);
+        app.apply_text_input_paste(&format!("{} the end", "start of a long cell ".repeat(6)));
         let screen = draw(&mut app, 80, 24);
         let row = screen
             .iter()
             .find(|row| row.contains("the end"))
             .unwrap_or_else(|| panic!("the end of the cell is not shown:\n{}", screen.join("\n")));
-        assert!(row.contains('…'), "{row}");
+        assert!(row.contains('…') && row.contains("Ada"), "{row}");
 
         assert_eq!(util::tail_with_ellipsis("short", 10), "short");
         assert_eq!(util::tail_with_ellipsis("0123456789", 5), "…6789");
         assert_eq!(util::tail_with_ellipsis("日本語日本語", 5), "…本語");
+    }
+
+    #[test]
+    fn cell_edits_keep_the_explorer_and_track_the_sorted_source() {
+        use crate::tui::app::TextInputEdit;
+        for inline in [true, false] {
+            let mut app = app_with(
+                "# T\n\n| Person | Points |\n|---|---|\n| Amy | 10 |\n| Ali | 4 |\n| Bob | 8 |\n",
+            );
+            draw(&mut app, 100, 28);
+            if inline {
+                app.open_inline_table(app.content_view.tables[0].1);
+            } else {
+                app.open_command_palette();
+                app.apply_text_input_paste("table");
+                app.execute_selected_command();
+            }
+            app.execute_action(Action::EnterSearchMode);
+            app.apply_text_input_paste("A");
+            app.execute_action(Action::ConfirmAction);
+            app.tools.inspector.column = 1;
+            app.command_palette_autocomplete();
+            assert_eq!(app.command_palette.filtered, [1, 0]);
+            app.execute_action(Action::ConfirmAction);
+            app.poll_tools();
+            assert!(app.editing_explorer());
+            app.apply_text_input_edit(TextInputEdit::Clear);
+            app.apply_text_input_paste("3");
+            let screen = draw(&mut app, 100, 28);
+            assert!(
+                screen.iter().any(|r| r.contains("Amy") && r.contains('3')),
+                "{screen:#?}"
+            );
+            assert!(!screen.iter().any(|r| r.contains("Edit cell")));
+            assert_eq!(screen.iter().any(|r| r.contains("Table explorer")), !inline);
+            app.execute_action(Action::ConfirmAction);
+            app.poll_tools();
+            assert_eq!(app.mode, AppMode::CommandPalette);
+            assert_eq!(app.tools.inspector.inline, inline);
+            assert_eq!(app.command_palette.query, "A");
+            assert_eq!(app.command_palette.filtered, [0, 1]);
+            assert_eq!(app.command_palette.selected, 0);
+            assert_eq!(app.tools.inspector.rows[0][1], "3");
+            assert!(app.document.content.contains("| Amy | 3 |"));
+            app.execute_action(Action::ConfirmAction);
+            app.apply_text_input_paste("99");
+            app.execute_action(Action::CancelAction);
+            assert_eq!(app.mode, AppMode::CommandPalette);
+            assert_eq!(app.pending_edits.len(), 1);
+            assert_eq!(app.tools.inspector.rows[0][1], "3");
+            app.tools.inspector.column = 0;
+            app.execute_action(Action::ConfirmAction);
+            app.apply_text_input_edit(TextInputEdit::Clear);
+            app.apply_text_input_paste("Zoe");
+            app.execute_action(Action::ConfirmAction);
+            assert_eq!(app.command_palette.filtered, [1]);
+            assert_eq!(app.command_palette.selected, 0);
+        }
     }
 
     /// In a table taller than the screen the cursor walked off the bottom:
@@ -4384,16 +4807,16 @@ mod screen_tests {
         draw(&mut app, 80, 24);
         app.enter_interactive_mode();
         let _ = app.execute_action(Action::InteractiveActivate);
-        assert!(app.interactive_state.is_in_table_mode());
+        assert!(app.table_open());
         for _ in 0..40 {
             let _ = app.execute_action(Action::InteractiveNext);
         }
         let screen = draw(&mut app, 80, 24);
-        assert!(app.content_scroll > 0);
+        assert_eq!(app.command_palette.selected, 40);
         assert!(
             screen
                 .iter()
-                .any(|row| row.contains("→") && row.contains("row 39")),
+                .any(|row| row.contains("›") && row.contains("row 40")),
             "{screen:#?}"
         );
     }

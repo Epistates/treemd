@@ -9,6 +9,7 @@
 pub mod builder;
 pub mod content;
 mod document;
+mod html_images;
 pub mod links;
 pub mod output;
 pub mod utils;
