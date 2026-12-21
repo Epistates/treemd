@@ -198,6 +198,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_http_and_https_are_remote() {
+        assert!(is_url("https://example.invalid/a.png"));
+        assert!(is_url("HTTP://example.invalid/a.png"));
+        assert!(!is_url("docs/a.png"));
+        assert!(!is_url("file:///etc/a.png"));
+        assert!(!is_url("http"));
+    }
+
+    #[test]
     fn response_status_and_media_type_are_checked_without_network_access() {
         let response = |status| {
             ureq::http::Response::builder()

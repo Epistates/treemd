@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The reader recognizes inline HTML images and images in simple HTML containers. Unix builds with default features can also display self-contained SVGs.
 - Set `fetch_remote = true` under `[images]` to load absolute HTTP and HTTPS image URLs. Downloads are off by default. See the [image settings and limits](docs/reference.md#images).
 
+Thanks to [Kito Cheng](https://github.com/kito-cheng) for contributing remote image loading and HTML `<img>` support in [#127](https://github.com/Epistates/treemd/pull/127).
+
 ### Fixed
 
 - Linked image badges show their label once. The image icon and the link text remain separate click targets.
