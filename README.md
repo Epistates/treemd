@@ -53,17 +53,35 @@ Use `/` to search the text of the current section.
 | --- | --- |
 | `j` / `k` or ↓ / ↑ | Move through headings in the outline |
 | `Enter` | Fold or unfold the selected heading |
-| `Tab` | Switch between outline and content |
+| `F6` | Switch between outline and content |
+| `Tab` / `Shift+Tab` | Focus the next or previous widget |
 | `f` | Show numbered links in the section |
 | `y` / `Y` | Copy the section or its heading link |
-| `i` | Step through tasks, tables, links, and code blocks |
+| `i` / `Esc` | Focus a nearby widget or return to reading |
 | `t` | Preview themes |
 | `:` / `?` | Open the command palette or help |
 | `q` | Quit |
 
-Press `o` to browse files from the open document’s directory. Use `Enter` to
+Click the filename at the top left or press `o` to browse files in the
+open document’s directory. Use `Enter` to
 open a file or folder, `/` to filter names, and `Backspace` to go up a level.
 Use `b` and `F` to go back and forward through your reading history.
+
+Type `:map` and press `Enter` to see section lengths and find code, tables,
+images, and tasks. Filter by heading name and press `Enter` to jump.
+Click a parent heading in the status bar or use `:history` to revisit a section.
+
+Try the [section tools](docs/reference.md#section-tools) on this page.
+Every table opens in the explorer layout. Click a header to sort or click
+`/ Filter` to search rows. Press `Enter` to finish filtering. Press `z` to
+expand the table and again to return with the same cell selected. Use
+`:table` to start in the expanded view.
+
+Click code and drag across a snippet to copy it. Drag the line numbers for
+whole lines. Click an animated GIF to play it full screen. Click a still image
+or run `:gallery` to browse and zoom. Click a link to preview its destination
+and again to follow it. With the keyboard, use `Tab` to focus a widget and `Enter` to activate it.
+The footer shows the shortcuts for the focused widget.
 
 Drag to copy text, or press `v` to select by character and `V` to select
 whole lines. See the [full controls](docs/reference.md#the-tui) for mouse
@@ -71,18 +89,22 @@ gestures, bookmarks, and navigation history.
 
 ### Edit a local file
 
-Press `e` to open the current heading in your editor. In interactive mode,
-`e` jumps to the selected element’s source line in supported editors.
+Press `e` to open the current heading in your editor. With a widget
+focused, `e` jumps to its source line in supported editors.
 
-Press `i` and move to a checkbox or table. **Toggling a checkbox saves
-immediately.** In a table, press `Enter` to navigate cells and `Enter` again
-to edit one. Use `:w` to save pending changes or `:u` to undo the last edit.
+Click a checkbox or focus it and press `Enter`. **Toggling a checkbox saves
+immediately.** Click a cell twice to edit in place. From a focused table, press
+`Enter` to navigate cells and `Enter` again to edit. Press `Enter` to apply the
+draft or `Esc` to cancel.
+Leave the table and use `:w` to save pending changes or `:u` to undo the last edit.
 
 If the file changes on disk, treemd refuses to overwrite it. Use
 `:saveas draft.md` to keep a separate copy. See [storage and recovery](docs/operations.md)
 for details.
 
-Try these tasks in a **copy** of this README. Click a box to mark it complete.
+Try these tasks in a **copy** of this README. Click a box or use `:tasks` to
+track progress. After editing a table cell, use `:diff` to review the changed
+Markdown before saving.
 
 - [ ] Copy an install command
 - [ ] Find a shortcut in the navigation table
@@ -113,6 +135,10 @@ treemd -s Install README.md | treemd -q '.link | url' --query-output json-pretty
 treemd -q '.h2' --query-output json-v1 README.md
 git show HEAD:CHANGELOG.md | treemd -l -L 2
 ```
+
+In the reader, type `:query .h2 | text` to preview the same query as you
+type. Press `Enter` to copy a shell command or `Tab` to copy the results.
+See the [query playground](docs/reference.md#query-playground) for limits.
 
 For scripts, `--query-output json-v1` returns a versioned object with a
 `results` array. Add `-e` to exit with status 1 on an empty result.

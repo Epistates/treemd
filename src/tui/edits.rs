@@ -10,30 +10,70 @@
 
 use std::ops::Range;
 
-/// `markdown` with the inside of every `<details>` block blanked out, byte
-/// for byte, so offsets into it are offsets into `markdown`.
-///
-/// turbovault-parser lifts each `<details>` block out before it parses, by
-/// the same scan: from `<details` to the first `</details>` after it. What
-/// is inside belongs to the block, so a table or a task there is not a
-/// top-level one. Read straight through, as pulldown-cmark reads it, they
-/// were counted as top-level, and an edit to the table after a `<details>`
-/// block was written into the table inside it.
-fn without_details(markdown: &str) -> std::borrow::Cow<'_, str> {
-    const CLOSE: &str = "</details>";
+/// Inner byte ranges of outermost details blocks. Match the block parser's
+/// tag pairing, including nested tags, attributes and literal examples in code.
+fn details_ranges(markdown: &str) -> Vec<Range<usize>> {
+    use pulldown_cmark::{Event, Parser, Tag};
+    if !markdown.contains("<details") {
+        return Vec::new();
+    }
+    let code: Vec<_> = Parser::new_ext(markdown, parser_options())
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            matches!(event, Event::Code(_) | Event::Start(Tag::CodeBlock(_))).then_some(range)
+        })
+        .collect();
+    let mut opened = Vec::new();
+    let mut bodies: Vec<Range<usize>> = Vec::new();
+    for (at, _) in markdown.match_indices('<') {
+        let tag = &markdown[at..];
+        if !tag.starts_with("<details") && !tag.starts_with("</details>") {
+            continue;
+        }
+        let i = code.partition_point(|r| r.start <= at);
+        if i > 0 && code[i - 1].contains(&at) {
+            continue;
+        }
+        if let Some(attrs) = tag.strip_prefix("<details")
+            && attrs.starts_with(|c: char| c == '>' || c.is_whitespace())
+            && let Some(end) = tag[1..].find(['<', '>'])
+            && tag.as_bytes()[end + 1] == b'>'
+        {
+            opened.push(at + end + 2);
+        } else if tag.starts_with("</details>")
+            && let Some(start) = opened.pop()
+        {
+            while bodies.last().is_some_and(|body| body.start > start) {
+                bodies.pop();
+            }
+            bodies.push(start..at);
+        }
+    }
+    bodies
+}
 
+/// The block parser trims the Markdown following the summary before
+/// parsing its children. Keep the offset into the original file.
+pub(super) fn details_body(markdown: &str, index: usize, count: usize) -> Option<Range<usize>> {
+    let ranges = details_ranges(markdown);
+    if ranges.len() != count {
+        return None;
+    }
+    let range = ranges.get(index)?;
+    let inner = &markdown[range.clone()];
+    let body = inner
+        .split_once("</summary>")
+        .map_or(inner, |(_, body)| body);
+    let start = range.end - body.trim_start().len();
+    Some(start..start + body.trim().len())
+}
+
+/// Hide the contents of details blocks without moving any source offsets.
+fn without_details(markdown: &str) -> std::borrow::Cow<'_, str> {
     let mut masked: Option<String> = None;
-    let mut from = 0;
-    while let Some(open) = markdown[from..].find("<details").map(|at| from + at) {
-        let Some(inside) = markdown[open..].find('>').map(|at| open + at + 1) else {
-            break;
-        };
-        let Some(end) = markdown[inside..]
-            .find(CLOSE)
-            .map(|at| inside + at + CLOSE.len())
-        else {
-            break;
-        };
+    for body in details_ranges(markdown) {
+        let inside = body.start;
+        let end = body.end + "</details>".len();
         let out = masked.get_or_insert_with(|| String::with_capacity(markdown.len()));
         out.push_str(&markdown[out.len()..inside]);
         // The opening tag stays: it is a block of its own where the parser
@@ -42,7 +82,6 @@ fn without_details(markdown: &str) -> std::borrow::Cow<'_, str> {
             b'\n' | b'\r' => char::from(byte),
             _ => ' ',
         }));
-        from = end;
     }
     match masked {
         Some(mut out) => {
@@ -176,6 +215,7 @@ pub fn table_cell_range(
 /// The source text of one table cell, exactly as written between its pipes:
 /// formatting, escapes and surrounding spaces included. See
 /// [`table_cell_range`] for how the cell is addressed.
+#[cfg(test)]
 pub fn table_cell_source(
     content: &str,
     section_start_line: usize,
@@ -382,6 +422,17 @@ mod tests {
             assert_eq!(toggled.matches("[x]").count(), 1, "{toggled}");
             assert_eq!(toggled.len(), content.len());
         }
+    }
+
+    #[test]
+    fn details_body_ignores_literal_tags_and_pairs_nested_sections() {
+        let md = "`<details>literal</details>`\n\n```html\n<details>code</details>\n```\n\n<details open><summary>One</summary>\n\nα <details>inner</details> β\n</details>\n\n<details>Two</details>";
+        assert_eq!(
+            &md[details_body(md, 0, 2).unwrap()],
+            "α <details>inner</details> β"
+        );
+        assert_eq!(&md[details_body(md, 1, 2).unwrap()], "Two");
+        assert!(details_body(md, 0, 1).is_none());
     }
 
     /// Blanking a `<details>` block keeps every offset, multi-byte text and

@@ -35,6 +35,11 @@ impl App {
     /// Index the interactive elements of `blocks`, the section on screen,
     /// with the rows its pictures are given.
     pub(crate) fn index_interactive_elements(&mut self, blocks: &[crate::parser::output::Block]) {
+        if self.config.images.fetch_remote && self.images_enabled && self.picker.is_some() {
+            for src in crate::tui::interactive::image_sources(blocks) {
+                self.downloads.request(src);
+            }
+        }
         self.pictures = self.pictures_for(blocks);
         self.pictures_stale = false;
         self.interactive_state
@@ -115,15 +120,7 @@ impl App {
         if !std::mem::take(&mut self.pending_element_scroll) {
             return;
         }
-        // In a table it is the row the cursor is on that has to show. The
-        // table was scrolled to as a whole, which is its top, so the cursor
-        // walked off the bottom of the screen in any table taller than it.
-        let cursor_row = self
-            .interactive_state
-            .current_element()
-            .zip(self.interactive_state.selected_cell())
-            .and_then(|(element, (row, _))| self.content_view.table_row(element.id, row));
-        let Some((start, end)) = cursor_row.or_else(|| self.current_element_rows()) else {
+        let Some((start, end)) = self.current_element_rows() else {
             return;
         };
         let viewport = usize::from(self.content_viewport_height.max(1));
@@ -161,7 +158,15 @@ impl App {
 
     /// The screen rows of the selected element, in the current layout.
     pub(crate) fn current_element_rows(&self) -> Option<(usize, usize)> {
-        self.element_rows(self.interactive_state.current_element()?)
+        let element = self.interactive_state.current_element()?;
+        self.content_view
+            .rows_of(element.id)
+            .or_else(|| {
+                self.content_view
+                    .span_of(element.id)
+                    .map(|(row, _)| (row, row + 1))
+            })
+            .or_else(|| self.element_rows(element))
     }
 
     /// Get the source line number (1-indexed) for the current interactive element.
@@ -180,7 +185,7 @@ impl App {
         }
         // In interactive mode `y` copies the selected element, as the help
         // and the status line say. It copied the whole section.
-        if self.mode == AppMode::Interactive
+        if self.mode == AppMode::Focused
             && let Some((text, what)) = self.current_element_text()
         {
             self.status_message = Some(match self.copy_to_clipboard(&text) {
@@ -233,39 +238,6 @@ impl App {
         }
     }
 
-    /// Enter interactive mode - build element index and enter mode
-    pub fn enter_interactive_mode(&mut self) {
-        // Exit raw source view if active (interactive elements aren't visible in raw mode)
-        if self.show_raw_source {
-            self.show_raw_source = false;
-        }
-
-        self.reindex_interactive_elements();
-
-        // Enter interactive mode at current scroll position (preserve user's view)
-        self.select_element_at_scroll();
-        self.mode = AppMode::Interactive;
-
-        // Only scroll if the selected element is not fully visible
-        self.scroll_to_interactive_element(self.content_viewport_height);
-
-        // Set status message
-        if self.interactive_state.elements.is_empty() {
-            self.status_message = Some("⚠ No interactive elements in this section".to_string());
-        } else {
-            // The chip, the element in the status bar and the footer say
-            // the rest.
-            self.status_message = None;
-        }
-    }
-
-    /// Exit interactive mode and return to normal
-    pub fn exit_interactive_mode(&mut self) {
-        self.interactive_state.exit();
-        self.mode = AppMode::Normal;
-        self.status_message = None;
-    }
-
     /// Activate the currently selected interactive element
     pub fn activate_interactive_element(&mut self) -> Result<(), String> {
         use crate::tui::interactive::ElementType;
@@ -301,26 +273,18 @@ impl App {
                 self.follow_link_from_interactive(&link.clone())?;
                 Ok(())
             }
-            ElementType::CodeBlock { content, .. } => {
-                // Copy code to clipboard
-                self.copy_to_clipboard(content)?;
-                self.status_message = Some("✓ Code copied to clipboard".to_string());
-                Ok(())
-            }
-            ElementType::Image { src, alt, .. } => {
-                if self.images_enabled {
-                    // Open image modal to view the image fullscreen
-                    self.open_image_modal(src);
-                    self.status_message = Some(format!("📸 Viewing: {} (Esc:Close)", alt));
+            ElementType::CodeBlock { .. } => self.inspect_focused_widget(Panel::Code),
+            ElementType::Image { src, .. } => {
+                self.open_image_viewer(src, true);
+                if self.is_image_modal_open() {
+                    Ok(())
                 } else {
-                    self.status_message =
-                        Some("Images disabled (use --images or config to enable)".to_string());
+                    self.inspect_focused_widget(Panel::Gallery)
                 }
-                Ok(())
             }
             ElementType::Table { .. } => {
                 // Enter table navigation mode
-                self.interactive_state.enter_table_mode()?;
+                self.open_inline_table(element.id);
                 self.status_message = None;
                 Ok(())
             }
@@ -404,13 +368,17 @@ impl App {
     /// The selected table as markdown.
     pub(super) fn table_as_markdown(&self) -> Option<String> {
         let (headers, rows) = self.get_current_table_data()?;
+        Some(Self::format_table(&headers, &rows))
+    }
+
+    pub(super) fn format_table(headers: &[String], rows: &[Vec<String>]) -> String {
         let row = |cells: &[String]| format!("| {} |\n", cells.join(" | "));
-        let mut table = row(&headers);
+        let mut table = row(headers);
         table.push_str(&row(&vec!["---".to_string(); headers.len()]));
-        for cells in &rows {
+        for cells in rows {
             table.push_str(&row(cells));
         }
-        Some(table)
+        table
     }
 
     /// Copy text to clipboard
@@ -427,48 +395,35 @@ impl App {
 
     /// Get table data for current interactive element
     pub(super) fn get_current_table_data(&self) -> Option<(Vec<String>, Vec<Vec<String>>)> {
-        if let Some(element) = self.interactive_state.current_element()
-            && let crate::tui::interactive::ElementType::Table { block_idx, .. } =
-                &element.element_type
-        {
-            // Parse current section to get table data
-            let content = self.compute_displayed_section();
+        let crate::parser::output::Block::Table { headers, rows, .. } =
+            self.table_block(self.interactive_state.current_index?)?
+        else {
+            return None;
+        };
+        Some((headers, rows))
+    }
 
-            use crate::parser::content::parse_content;
-            let blocks = parse_content(&content, 0);
-
-            if let Some(crate::parser::output::Block::Table { headers, rows, .. }) =
-                blocks.get(*block_idx)
-            {
-                return Some((headers.clone(), rows.clone()));
+    pub(super) fn table_block(&self, index: usize) -> Option<crate::parser::output::Block> {
+        let element = self.interactive_state.elements.get(index)?;
+        let ElementType::Table {
+            block_idx,
+            details_child,
+            ..
+        } = &element.element_type
+        else {
+            return None;
+        };
+        let content = self.compute_displayed_section();
+        let block = crate::parser::content::parse_content(&content, 0)
+            .into_iter()
+            .nth(*block_idx)?;
+        match (block, details_child) {
+            (crate::parser::output::Block::Details { blocks, .. }, Some(child)) => {
+                blocks.into_iter().nth(*child)
             }
+            (table @ crate::parser::output::Block::Table { .. }, None) => Some(table),
+            _ => None,
         }
-        None
-    }
-
-    /// Copy table cell to clipboard
-    pub fn copy_table_cell(&mut self) -> Result<(), String> {
-        if let Some((headers, rows)) = self.get_current_table_data()
-            && let Some(cell) = self.interactive_state.get_table_cell(&headers, &rows)
-        {
-            self.copy_to_clipboard(&cell)?;
-            self.status_message = Some(format!("✓ Cell copied: {}", cell));
-            return Ok(());
-        }
-        Err("No cell selected".to_string())
-    }
-
-    /// Copy table row to clipboard (tab-separated)
-    pub fn copy_table_row(&mut self) -> Result<(), String> {
-        if let Some((headers, rows)) = self.get_current_table_data()
-            && let Some(row) = self.interactive_state.get_table_row(&headers, &rows)
-        {
-            let row_text = row.join("\t");
-            self.copy_to_clipboard(&row_text)?;
-            self.status_message = Some("✓ Row copied (tab-separated)".to_string());
-            return Ok(());
-        }
-        Err("No row selected".to_string())
     }
 
     /// Copy entire table as markdown

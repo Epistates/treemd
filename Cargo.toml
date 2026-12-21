@@ -1,6 +1,6 @@
 [package]
 name = "treemd"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2024"
 authors = ["epistates, inc. <nick@epistates.com>"]
 description = "A markdown navigator with tree-based structural navigation and syntax highlighting"
@@ -42,6 +42,7 @@ clap_mangen = "0.3"
 
 # Remote document fetching (treemd <url>, treemd github:owner/repo)
 ureq = "3"
+html5gum = "0.9.2"
 
 unicode-width = "0.2"
 # Grapheme clusters for wrapping the content pane; the version ratatui uses.
@@ -73,8 +74,6 @@ color-eyre = "0.6"
 ratatui-image = { version = "12.0", default-features = false, features = ["crossterm"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
 gif = "0.14"
-# Encoding a GIF for iTerm2's inline-image transfer
-base64 = "0.23"
 
 # Syntax highlighting
 two-face = "0.5.3"
@@ -128,7 +127,7 @@ signal-hook = "0.4"
 # Mermaid diagram rendering (pure Rust, no external tools)
 # NOTE: pre-1.0 crate in early development; semver pins to >=0.3.0, <0.4.0
 mermaid-rs-renderer = { version = "0.3", default-features = false, optional = true }
-resvg = { version = "0.50", optional = true }
+resvg = { version = "0.51", optional = true }
 
 [features]
 default = ["unstable-dynamic", "mermaid"]
@@ -152,7 +151,27 @@ strip = true
 # work can recover and report an error instead of terminating the TUI.
 panic = "unwind"
 
+# Keep the application small, but allow vectorization in the pixel loops
+# that run on every animated frame.
+[profile.release.package]
+image.opt-level = 3
+icy_sixel.opt-level = 3
+quantette.opt-level = 3
+
+# Keep local playback usable under cargo run with treemd itself debuggable.
+[profile.dev.package]
+image.opt-level = 2
+ratatui-image.opt-level = 2
+icy_sixel.opt-level = 2
+quantette.opt-level = 2
+gif.opt-level = 2
+weezl.opt-level = 2
+# iTerm2 displays individual PNG frames as they are decoded.
+png.opt-level = 2
+fdeflate.opt-level = 2
+
 [dev-dependencies]
+base64 = "0.23"
 # Property tests: parsing, querying, rendering and editing over generated input
 proptest = "1.12"
 criterion = { version = "0.7", default-features = false }

@@ -202,23 +202,11 @@ pub struct TableGrid {
     pub rows: Vec<Range<usize>>,
     /// The columns of each cell, from the start of the line.
     pub cols: Vec<Range<usize>>,
-    /// For a table too wide for its pane, drawn one cell to a line: the
-    /// lines of each cell, from the table's first line, with its (row,
-    /// column). Empty for a table drawn as a grid, whose cells `rows` and
-    /// `cols` place.
-    pub stacked: Vec<(Range<usize>, (usize, usize))>,
 }
 
 impl TableGrid {
     /// The cell at `line` of the table, `column` cells in.
     pub(crate) fn cell_at(&self, line: usize, column: usize) -> Option<(usize, usize)> {
-        if !self.stacked.is_empty() {
-            return self
-                .stacked
-                .iter()
-                .find(|(lines, _)| lines.contains(&line))
-                .map(|(_, cell)| *cell);
-        }
         let row = self.rows.iter().position(|rows| rows.contains(&line));
         let col = self.cols.iter().position(|cols| cols.contains(&column));
         row.zip(col)
@@ -249,6 +237,8 @@ pub struct ContentCache {
 /// A rendered section, wrapped to a width.
 #[derive(Debug, Default)]
 pub struct ContentView {
+    /// Lazily align source headings to this whole-document layout once.
+    pub(crate) heading_rows: std::sync::OnceLock<Vec<Option<usize>>>,
     /// The width these rows were wrapped to.
     pub width: u16,
     /// Identity of the content and layout, for anything anchored to it.
@@ -277,6 +267,8 @@ pub struct ContentView {
     pub headings: Vec<(usize, usize, Option<String>)>,
     /// The elements that take a click anywhere on their lines, or by cell.
     blocks: Vec<Region>,
+    /// (screen row, element, data rows) for the table controls in reading mode.
+    pub(crate) tables: Vec<(usize, ElementId, usize)>,
     /// The elements drawn inside a line, by the cells they ended up in once
     /// the line was wrapped: the row, its columns, and what a click does.
     spans: Vec<(usize, Range<usize>, ElementId, Press)>,
@@ -392,6 +384,16 @@ impl ContentView {
             }
         }
         view.line_rows.push(view.rows.len());
+        for region in &view.blocks {
+            if let RegionArea::Table(grid) = &region.area {
+                view.tables.push((
+                    view.row_of_line(region.lines.start),
+                    region.id,
+                    grid.rows.len().saturating_sub(1),
+                ));
+            }
+        }
+        view.tables.sort_by_key(|entry| entry.0);
         view
     }
 
@@ -405,18 +407,28 @@ impl ContentView {
         ))
     }
 
-    /// The rows that row `row` of the table `id` is drawn on, the header
-    /// being row 0, as `(first, past the last)`.
-    pub fn table_row(&self, id: ElementId, row: usize) -> Option<(usize, usize)> {
+    /// The hovered row and column, clipped to the rendered table grid.
+    pub(crate) fn table_crosshair(
+        &self,
+        id: ElementId,
+        row: usize,
+        col: usize,
+    ) -> Option<[(Range<usize>, Range<usize>); 2]> {
         let region = self.blocks.iter().find(|region| region.id == id)?;
         let RegionArea::Table(grid) = &region.area else {
             return None;
         };
-        let lines = grid.rows.get(row)?;
-        Some((
-            self.row_of_line(region.lines.start + lines.start),
-            self.row_of_line(region.lines.start + lines.end),
-        ))
+        let lines = |range: &Range<usize>| {
+            self.row_of_line(region.lines.start + range.start)
+                ..self.row_of_line(region.lines.start + range.end)
+        };
+        let rows = lines(grid.rows.get(row)?);
+        let cols = grid.cols.get(col)?.clone();
+        let all = lines(&(grid.rows.first()?.start..grid.rows.last()?.end));
+        Some([
+            (rows, grid.cols.first()?.start..grid.cols.last()?.end),
+            (all, cols),
+        ])
     }
 
     /// The element drawn at `column` of `row`, if a click there would do
@@ -442,13 +454,25 @@ impl ContentView {
             .iter()
             .filter(|region| region.lines.contains(&line))
             .min_by_key(|region| region.lines.len())?;
-        let cell = match &region.area {
-            // A table too wide for the pane is wrapped, and its columns are
-            // then not where the grid says, so only the table is found.
-            RegionArea::Table(grid) if self.row_of_line(line + 1) - self.row_of_line(line) == 1 => {
+        let cell = if let RegionArea::Table(grid) = &region.area {
+            // A short table doesn't own the empty space beside it. Include
+            // the border, but leave out the indent and selection marker.
+            let wrapped = self.row_of_line(line + 1) - self.row_of_line(line) != 1;
+            let left = grid
+                .cols
+                .first()
+                .map_or(0, |cols| cols.start.saturating_sub(1));
+            if (!wrapped && column < left) || column >= self.row_content_width(row) {
+                return None;
+            }
+            // A forced grid can wrap, invalidating its column coordinates.
+            if wrapped {
+                None
+            } else {
                 grid.cell_at(line - region.lines.start, column)
             }
-            _ => None,
+        } else {
+            None
         };
         Some(Hit {
             id: region.id,

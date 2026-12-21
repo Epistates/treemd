@@ -6,7 +6,6 @@ use crate::tui::image_cache::{
     AsyncProtocol, DecodedStill, FileStamp, ImageWorker, StreamingGif, file_stamp,
 };
 use crate::tui::interactive::{ElementType, InteractiveState};
-use crate::tui::iterm_animation;
 use crate::tui::syntax::{CodeBlockBackground, SyntaxHighlighter};
 use crate::tui::terminal_compat::ColorMode;
 use crate::tui::theme::{Theme, ThemeName};
@@ -17,17 +16,20 @@ use ratatui::widgets::ListState;
 #[cfg(all(feature = "mermaid", unix))]
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::io::{self, Write};
+use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 mod actions;
+mod code_selection;
 #[cfg(all(test, unix, feature = "mermaid"))]
 mod demo;
 mod editing;
 mod elements;
 mod file_picker;
+mod focus;
 mod images;
+mod inspect;
 mod mouse;
 mod navigation;
 mod outline;
@@ -36,17 +38,19 @@ mod palette;
 mod search;
 mod selection;
 mod session;
+mod tools;
+pub(crate) use inspect::{Inspector, Panel};
+pub(crate) use tools::{Preview as ToolPreview, Tool, Tools};
 
 pub(crate) use selection::{SelectionMotion, SelectionOrigin};
 
 pub use editing::PendingEdit;
 pub use file_picker::FilePickerState;
 pub use images::ImageModalState;
-pub(crate) use images::ItermAnimationSurface;
-use images::{ItermAnimationPlacement, ItermAnimationTarget};
 pub(crate) use mouse::{Target, Targets, handle_mouse};
+pub(crate) use navigation::is_openable_url;
+use navigation::link_root_for;
 pub use navigation::{FileState, LinkPickerState};
-use navigation::{is_openable_url, link_root_for};
 pub use palette::{CommandPaletteState, PALETTE_COMMANDS};
 pub use search::DocSearchState;
 
@@ -100,7 +104,8 @@ pub enum Focus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppMode {
     Normal,
-    Interactive,
+    /// A single document widget owns the navigation keys.
+    Focused,
     /// A mouse or keyboard selection of the content's text.
     TextSelection,
     LinkFollow,
@@ -224,6 +229,7 @@ pub struct App {
     selection_origin: Option<SelectionOrigin>,
     /// The element the pointer is over.
     hover: Option<crate::tui::interactive::ElementId>,
+    pub(crate) hover_cell: Option<(usize, usize)>,
     pub help_scroll: u16,
     /// The help popup's last scroll position and page height, in rows, as
     /// laid out by the frame that drew it.
@@ -246,7 +252,6 @@ pub struct App {
     section_highlight: Option<(std::ops::Range<usize>, Option<std::time::Instant>)>,
     pub show_heading_markers: bool, // Show # prefixes in outline sidebar
     pub code_fences: crate::config::CodeFences, // How to delimit fenced code blocks
-    pub narrow_tables: crate::config::NarrowTables, // How to draw a table too narrow for a grid
     /// Whether terminal mouse capture is active. When on, the scroll wheel drives
     /// navigation but the terminal's native click-drag text selection is disabled.
     /// Toggling it off hands the mouse back to the terminal so text can be selected
@@ -322,6 +327,9 @@ pub struct App {
     pub interactive_state: InteractiveState,
 
     // Cell editing state
+    pub(crate) cell_edit_cursor: usize,
+    cell_edit_range: std::ops::Range<usize>,
+    cell_edit_revision: u64,
     pub cell_edit_value: String,          // Current value being edited
     pub cell_edit_original_value: String, // Original value before editing (for undo)
     pub cell_edit_row: usize,             // Row being edited
@@ -354,6 +362,7 @@ pub struct App {
     pub doc_search: DocSearchState,
 
     /// Command palette (`:`).
+    pub(crate) tools: Tools,
     pub command_palette: CommandPaletteState,
 
     // Customizable keybindings
@@ -369,6 +378,7 @@ pub struct App {
     pub picker: Option<ratatui_image::picker::Picker>,
 
     // Shared resize/encode worker. StatefulImage rendering stays non-blocking.
+    downloads: super::downloads::Downloads,
     image_worker: Option<ImageWorker>,
 
     // Cached image protocols keyed by resolved path (avoids re-decoding from disk every frame)
@@ -377,6 +387,8 @@ pub struct App {
     /// seen images survives navigation between sections so the user doesn't
     /// pay the decode cost on every back-and-forth.
     pub(crate) image_protocol_cache: IndexMap<PathBuf, AsyncProtocol>,
+    /// First-frame previews evicted along with their protocols.
+    pub(crate) thumbnails: std::collections::HashMap<PathBuf, super::image_cache::Thumbnail>,
     /// The file each cached image was decoded from, as it was then, so a
     /// replaced image is decoded again rather than shown as it used to be.
     image_stamps: std::collections::HashMap<PathBuf, FileStamp>,
@@ -389,19 +401,12 @@ pub struct App {
     /// The images the current section shows, which eviction leaves alone.
     image_section: HashSet<PathBuf>,
 
-    // Streaming inline GIF state, keyed with the corresponding protocol cache.
-    // Unlike the modal viewer this retains only the compositing canvas, keeping
-    // long README recordings memory-bounded.
+    pub(crate) gallery_preview: images::GalleryPreview,
 
     // Image modal viewing state (path, current frame, GIF playback).
     pub image_modal: ImageModalState,
 
-    // Native iTerm2 GIF playback. The original file is transferred after the
-    // Ratatui frame is flushed, so no large OSC payload enters a buffer cell.
-    iterm_animation_target: Option<ItermAnimationTarget>,
-    iterm_animation_staged: Option<ItermAnimationPlacement>,
-    iterm_animation_sent: Option<ItermAnimationPlacement>,
-    iterm_animation_failed: bool,
+    viewer_loader: images::ViewerLoader,
 
     // Image rendering control (can be disabled via config or CLI)
     pub images_enabled: bool,
@@ -564,6 +569,7 @@ impl App {
             text_selection: None,
             selection_origin: None,
             hover: None,
+            hover_cell: None,
             help_scroll: 0,
             help_max_scroll: u16::MAX,
             help_page: 1,
@@ -582,7 +588,6 @@ impl App {
             section_highlight: None,
             show_heading_markers: config.ui.outline_heading_markers,
             code_fences: config.content.code_fences,
-            narrow_tables: config.content.narrow_tables,
             mouse_capture: true,
             outline_width,
             config_has_custom_outline_width,
@@ -628,6 +633,9 @@ impl App {
             interactive_state: InteractiveState::new(),
 
             // Cell editing state
+            cell_edit_cursor: 0,
+            cell_edit_range: 0..0,
+            cell_edit_revision: 0,
             cell_edit_value: String::new(),
             cell_edit_original_value: String::new(),
             cell_edit_original_source: String::new(),
@@ -658,6 +666,7 @@ impl App {
             doc_search: DocSearchState::default(),
 
             // Command palette state
+            tools: Tools::default(),
             command_palette: CommandPaletteState::default(),
 
             // Customizable keybindings (loaded from config)
@@ -672,9 +681,11 @@ impl App {
             // Only initialize if images are enabled
             picker,
 
+            downloads: Default::default(),
             image_worker,
 
             // Cached image protocols (populated after index_elements)
+            thumbnails: Default::default(),
             image_protocol_cache: IndexMap::new(),
             image_stamps: std::collections::HashMap::new(),
             image_failures: std::collections::HashMap::new(),
@@ -683,11 +694,9 @@ impl App {
 
             // Image modal viewing state (path, GIF playback, etc.)
             image_modal: ImageModalState::default(),
+            gallery_preview: Default::default(),
 
-            iterm_animation_target: None,
-            iterm_animation_staged: None,
-            iterm_animation_sent: None,
-            iterm_animation_failed: false,
+            viewer_loader: Default::default(),
 
             // Image rendering control
             images_enabled,
@@ -860,9 +869,63 @@ impl App {
         }
     }
 
+    /// Cursor offsets are byte indices at grapheme boundaries. Recheck the
+    /// boundary after insertion because combining characters can join text.
+    fn normalize_cell_cursor(&mut self) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let value = &self.cell_edit_value;
+        if self.cell_edit_cursor >= value.len() {
+            self.cell_edit_cursor = value.len();
+        } else {
+            self.cell_edit_cursor = value
+                .grapheme_indices(true)
+                .map(|(i, _)| i)
+                .find(|&i| i >= self.cell_edit_cursor)
+                .unwrap_or(value.len());
+        }
+    }
+
+    pub(crate) fn cell_cursor_key(&mut self, key: KeyCode, mods: KeyModifiers) -> bool {
+        use unicode_segmentation::UnicodeSegmentation;
+        if self.text_input() != Some(TextInput::CellEdit) || !mods.is_empty() {
+            return false;
+        }
+        let value = &mut self.cell_edit_value;
+        let at = self.cell_edit_cursor;
+        let next = || at + value[at..].graphemes(true).next().map_or(0, str::len);
+        match key {
+            KeyCode::Home => self.cell_edit_cursor = 0,
+            KeyCode::End => self.cell_edit_cursor = value.len(),
+            KeyCode::Left => {
+                self.cell_edit_cursor = value[..at]
+                    .grapheme_indices(true)
+                    .next_back()
+                    .map_or(0, |(i, _)| i)
+            }
+            KeyCode::Right => self.cell_edit_cursor = next(),
+            KeyCode::Delete => {
+                value.replace_range(at..next(), "");
+                self.normalize_cell_cursor();
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// Append `text` to `input`'s value, up to its length limit. Control
     /// characters other than tab are not text and are dropped.
     fn push_text_input(&mut self, input: TextInput, text: impl IntoIterator<Item = char>) {
+        if input == TextInput::CellEdit {
+            let text: String = text
+                .into_iter()
+                .filter(|c| !c.is_control() || *c == '\t')
+                .collect();
+            self.cell_edit_value
+                .insert_str(self.cell_edit_cursor, &text);
+            self.cell_edit_cursor += text.len();
+            self.normalize_cell_cursor();
+            return;
+        }
         let limit = input.max_len();
         let value = self.text_input_value(input);
         for c in text {
@@ -885,7 +948,19 @@ impl App {
         };
         match edit {
             TextInputEdit::Insert(c) => self.push_text_input(input, [c]),
-            TextInputEdit::Clear => self.text_input_value(input).clear(),
+            TextInputEdit::Clear => {
+                self.text_input_value(input).clear();
+                if input == TextInput::CellEdit {
+                    self.cell_edit_cursor = 0;
+                }
+            }
+            TextInputEdit::DeleteWord if input == TextInput::CellEdit => {
+                let tail = self.cell_edit_value.split_off(self.cell_edit_cursor);
+                Self::delete_last_word(&mut self.cell_edit_value);
+                self.cell_edit_cursor = self.cell_edit_value.len();
+                self.cell_edit_value.push_str(&tail);
+                self.normalize_cell_cursor();
+            }
             TextInputEdit::DeleteWord => Self::delete_last_word(self.text_input_value(input)),
         }
         self.text_input_changed(input);
@@ -919,6 +994,13 @@ impl App {
             // directory.
             Some(TextInput::FileSearch) if self.file_picker.query.is_empty() => {
                 self.file_picker_parent_dir();
+            }
+            Some(TextInput::CellEdit) => {
+                let end = self.cell_edit_cursor;
+                self.cell_cursor_key(KeyCode::Left, KeyModifiers::NONE);
+                self.cell_edit_value
+                    .replace_range(self.cell_edit_cursor..end, "");
+                self.normalize_cell_cursor();
             }
             Some(input) => {
                 self.text_input_value(input).pop();
@@ -1067,12 +1149,6 @@ impl App {
     }
 
     pub fn toggle_focus(&mut self) {
-        // With an outline search applied, Tab cycles to the next match
-        if self.cycle_search_results(true) {
-            return;
-        }
-
-        // With no sidebar to move to, Tab opens and closes the popup
         if self.outline_popup {
             self.toggle_outline();
             return;
@@ -1086,25 +1162,9 @@ impl App {
         }
     }
 
-    /// Toggle focus backwards (Shift+Tab) - cycles to previous item when search is locked in
+    /// With two panes, both directions lead to the other pane.
     pub fn toggle_focus_back(&mut self) {
-        // With an outline search applied, Shift+Tab cycles to the previous match
-        if self.cycle_search_results(false) {
-            return;
-        }
-
-        // Same as toggle_focus when not in locked search state
-        if self.outline_popup {
-            self.toggle_outline();
-            return;
-        }
-
-        if self.show_outline {
-            self.focus = match self.focus {
-                Focus::Outline => Focus::Content,
-                Focus::Content => Focus::Outline,
-            };
-        }
+        self.toggle_focus();
     }
 
     /// Toggle terminal mouse capture.

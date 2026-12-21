@@ -304,3 +304,208 @@ fn truncation_keeps_graphemes_intact() {
     assert_eq!(tail_with_ellipsis("ab 👩‍💻", 3), "…👩‍💻");
     assert_eq!(truncate_with_ellipsis("中", 0), "");
 }
+
+#[test]
+#[ignore = "writes document tool screenshots"]
+fn document_tool_screenshots() {
+    let Some(dir) = std::env::var_os("TREEMD_SCREENSHOTS") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, command) in [("map", "map"), ("query", "query .h2 | text")] {
+        let mut app = app_on(
+            include_str!("../../../README.md"),
+            "README.md",
+            ThemeName::OceanDark,
+            ColorMode::Rgb,
+        );
+        app.open_command_palette();
+        app.apply_text_input_paste(command);
+        if name == "map" {
+            app.execute_selected_command();
+        }
+        let start = std::time::Instant::now();
+        while !app.poll_tools() {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::fs::write(dir.join(format!("{name}.svg")), shot(&mut app, 108, 30)).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "writes inspector screenshots"]
+fn inspector_screenshots() {
+    let Some(dir) = std::env::var_os("TREEMD_SCREENSHOTS") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sample = r##"# Release checklist
+
+## Reader
+
+- [x] Test theme contrast
+- [x] Review keyboard shortcuts
+- [ ] Compare the CLI and interactive queries
+- [ ] Check narrow terminals
+- [x] Render a local image
+
+| Platform | Architecture | Tests | Status |
+|---|---|---:|---|
+| macOS | arm64 | 125 | Passed |
+| Linux | x86_64 | 210 | Passed |
+| Windows | x86_64 | 98 | Pending |
+| Linux | arm64 | 182 | Passed |
+
+```rust
+fn headings(markdown: &str) -> Vec<&str> {
+    markdown
+        .lines()
+        .filter_map(|line| line.strip_prefix("# "))
+        .collect()
+}
+```
+
+[Images](#images) · [Configuration](docs/reference.md) · [Repository](https://github.com/Epistates/treemd)
+
+## Images
+
+Choose a theme that works with your terminal.
+
+![Theme gallery](assets/themes.png)
+
+![Reading view](assets/screenshot.png)
+"##;
+    let mut app = app_on(sample, "checklist.md", ThemeName::OceanDark, ColorMode::Rgb);
+    for i in [1, 2, 0] {
+        app.visit_heading(i);
+        app.poll_tools();
+    }
+    std::fs::write(dir.join("reading-table.svg"), shot(&mut app, 100, 28)).unwrap();
+    app.enter_interactive_mode();
+    std::fs::write(dir.join("task-focus.svg"), shot(&mut app, 100, 28)).unwrap();
+    app.exit_interactive_mode();
+    let id = app.content_view.tables[0].1;
+    app.open_inline_table(id);
+    app.tools.inspector.column = 2;
+    app.command_palette_autocomplete();
+    std::fs::write(dir.join("inline-table.svg"), shot(&mut app, 100, 28)).unwrap();
+    app.execute_selected_command();
+    app.apply_text_input_edit(crate::tui::app::TextInputEdit::Clear);
+    app.apply_text_input_paste("156");
+    std::fs::write(dir.join("inline-edit.svg"), shot(&mut app, 100, 28)).unwrap();
+    app.execute_action(crate::keybindings::Action::CancelAction);
+    app.close_command_palette();
+    for cmd in [
+        "history", "tasks", "code", "inspect", "gallery", "table", "diff",
+    ] {
+        app.open_command_palette();
+        app.apply_text_input_paste(cmd);
+        app.execute_selected_command();
+        match cmd {
+            "gallery" => {
+                for path in ["assets/themes.png", "assets/screenshot.png"] {
+                    let pixels = image::open(path).unwrap();
+                    app.thumbnails.insert(
+                        path.into(),
+                        crate::tui::image_cache::Thumbnail::new(&pixels),
+                    );
+                }
+                app.images_enabled = true;
+            }
+            "code" => {
+                use crate::tui::app::{Target, handle_mouse};
+                use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+                let _ = shot(&mut app, 100, 28);
+                let body = app.targets.area(Target::CodeBody).unwrap();
+                let left = MouseButton::Left;
+                for (kind, x, y) in [
+                    (MouseEventKind::Down(left), 8, 2),
+                    (MouseEventKind::Drag(left), 17, 4),
+                    (MouseEventKind::Up(left), 17, 4),
+                ] {
+                    // Ignore the copy action so captures leave the host clipboard alone.
+                    handle_mouse(
+                        &mut app,
+                        MouseEvent {
+                            kind,
+                            column: body.x + 7 + x,
+                            row: body.y + y,
+                            modifiers: KeyModifiers::NONE,
+                        },
+                    );
+                }
+                std::fs::write(dir.join("code-snippet.svg"), shot(&mut app, 100, 28)).unwrap();
+                app.command_palette.selected = 0;
+                app.command_palette_next();
+                app.command_palette_autocomplete();
+                app.command_palette_next();
+                app.command_palette_next();
+            }
+            "table" => {
+                app.tools.inspector.column = 2;
+                app.command_palette_autocomplete();
+            }
+            _ => {}
+        }
+        std::fs::write(dir.join(format!("{cmd}.svg")), shot(&mut app, 100, 28)).unwrap();
+        if cmd == "table" {
+            app.execute_selected_command();
+            app.apply_text_input_edit(crate::tui::app::TextInputEdit::Clear);
+            app.apply_text_input_paste("104");
+            app.execute_action(crate::keybindings::Action::ConfirmAction);
+        }
+        app.close_command_palette();
+    }
+}
+
+#[test]
+#[ignore = "captures an expanded table from the current reference guide"]
+fn details_table_screenshot() {
+    use crate::keybindings::Action;
+    use crate::tui::interactive::ElementType;
+    let Some(dir) = std::env::var_os("TREEMD_SCREENSHOTS") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let md = std::fs::read_to_string("docs/reference.md").unwrap();
+    let mut app = app_on(&md, "reference.md", ThemeName::OceanDark, ColorMode::Rgb);
+    let heading = app
+        .document
+        .headings
+        .iter()
+        .position(|h| h.text == "The TUI")
+        .unwrap();
+    app.visit_heading(heading);
+    app.update_content_metrics();
+    let summary = app.interactive_state.elements.iter().find(|e| matches!(&e.element_type, ElementType::Details {summary, ..} if summary.contains("Widget focus and tables"))).unwrap().id;
+    app.interactive_state.toggle_details(summary);
+    app.reindex_interactive_elements();
+    let table = app
+        .interactive_state
+        .elements
+        .iter()
+        .filter(|e| e.id.block_idx == summary.block_idx && e.explorable_table())
+        .nth(1)
+        .unwrap()
+        .id;
+    app.open_inline_table(table);
+    app.command_palette_next();
+    app.tools.inspector.column = 1;
+    app.execute_action(Action::ConfirmAction);
+    assert_eq!(app.cell_edit_value, "Edit the cell");
+    app.apply_text_input_paste(" in place");
+    let screen = shot(&mut app, 110, 32);
+    std::fs::write(dir.join("details-edit.svg"), screen).unwrap();
+    app.execute_action(Action::ConfirmAction);
+    assert_eq!(
+        app.document.content,
+        md.replace(
+            "| `Enter` | Edit the cell |",
+            "| `Enter` | Edit the cell in place |"
+        )
+    );
+}

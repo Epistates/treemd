@@ -1,5 +1,6 @@
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
+use treemd::keybindings::Action;
 use treemd::{App, Config, parse_markdown, query, tui::ColorMode};
 
 fn documents(c: &mut Criterion) {
@@ -61,14 +62,15 @@ fn documents(c: &mut Criterion) {
         false,
     );
     editor.enter_interactive_mode();
-    editor.interactive_state.enter_table_mode().unwrap();
-    editor.interactive_state.table_move_down(1);
-    editor.enter_cell_edit_mode().unwrap();
-    editor.cell_edit_value = "expanded".into();
+    editor.activate_interactive_element().unwrap();
     c.bench_function("edit and undo before 1000 headings", |b| {
         b.iter(|| {
-            editor.save_edited_cell().unwrap();
-            editor.undo_last_edit().unwrap();
+            editor.execute_action(Action::InteractiveActivate);
+            editor.cell_edit_value = "expanded".into();
+            editor.execute_action(Action::ConfirmAction);
+            assert!(editor.has_unsaved_changes());
+            editor.execute_action(Action::UndoEdit);
+            assert!(!editor.has_unsaved_changes());
         });
     });
 }

@@ -209,7 +209,7 @@ impl App {
         }
 
         // Remember if we came from interactive mode to restore it later
-        self.doc_search.from_interactive = self.mode == AppMode::Interactive;
+        self.doc_search.from_interactive = self.mode == AppMode::Focused;
         self.mode = AppMode::DocSearch;
         self.doc_search.active = true;
         self.doc_search.query.clear();
@@ -361,7 +361,7 @@ impl App {
     pub fn cancel_doc_search(&mut self) {
         // Restore interactive mode if that's where we came from
         if self.doc_search.from_interactive {
-            self.mode = AppMode::Interactive;
+            self.mode = AppMode::Focused;
         } else {
             self.mode = AppMode::Normal;
         }
@@ -379,7 +379,7 @@ impl App {
     pub fn clear_doc_search(&mut self) {
         // Restore interactive mode if that's where we came from
         if self.doc_search.from_interactive {
-            self.mode = AppMode::Interactive;
+            self.mode = AppMode::Focused;
         } else {
             self.mode = AppMode::Normal;
         }
@@ -478,9 +478,9 @@ mod tests {
 
         // Tab cycles through the matches, wrapping.
         app.select_outline_index(0);
-        app.toggle_focus();
+        app.execute_action(Action::FocusNextWidget);
         assert_eq!(app.selected_heading_text(), Some("Alphabet"));
-        app.toggle_focus();
+        app.execute_action(Action::FocusNextWidget);
         assert_eq!(app.selected_heading_text(), Some("Alpha"));
 
         app.execute_action(Action::ExitMode);

@@ -138,18 +138,21 @@ impl App {
     /// later one was a row out, and the popup showed and jumped to the
     /// wrong section. In the raw view, which draws no headings, every jump
     /// went to the top.
-    fn heading_starts(&self) -> Vec<Option<usize>> {
+    fn heading_starts(&self) -> &[Option<usize>] {
+        self.content_view
+            .heading_rows
+            .get_or_init(|| self.align_heading_rows())
+    }
+
+    fn align_heading_rows(&self) -> Vec<Option<usize>> {
         let view = &self.content_view;
         let headings = &self.document.headings;
         if self.show_raw_source {
-            // One line of the view for each line of the file.
-            let content = &self.document.content;
-            return headings
-                .iter()
-                .map(|heading| {
-                    let before = &content[..heading.offset.min(content.len())];
-                    Some(view.row_of_line(before.matches('\n').count()))
-                })
+            return self
+                .document
+                .heading_lines()
+                .into_iter()
+                .map(|line| Some(view.row_of_line(line - 1)))
                 .collect();
         }
         let mut drawn = view.headings.iter().peekable();
@@ -252,10 +255,10 @@ mod tests {
         assert_eq!(app.pending_popup_scroll, Some(PopupScroll::Row(3)));
     }
 
-    /// Tab, which moves to the outline in the sidebar, opens and closes the
+    /// F6, which moves to the outline in the sidebar, opens and closes the
     /// popup, as the footer says.
     #[test]
-    fn tab_opens_and_closes_the_popup() {
+    fn pane_switch_opens_and_closes_the_popup() {
         let mut app = popup_app();
         app.execute_action(Action::ToggleFocus);
         assert!(app.is_outline_popup_open());

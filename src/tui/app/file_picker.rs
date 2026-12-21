@@ -5,6 +5,9 @@ use super::*;
 /// File picker state — files and directories listing, search, selection.
 #[derive(Debug, Default)]
 pub struct FilePickerState {
+    pub(crate) preview: crate::tui::preview::Preview,
+    pub(crate) preview_visible: bool,
+    pub(crate) show_hidden: bool,
     pub files: Vec<PathBuf>,
     pub dirs: Vec<PathBuf>,
     pub filtered_file_indices: Vec<usize>,
@@ -14,6 +17,35 @@ pub struct FilePickerState {
     pub query: String,
     /// Whether the search input is active (cursor visible).
     pub active: bool,
+}
+
+impl FilePickerState {
+    /// The picker and its one-level preview use the same visibility rules.
+    pub(crate) fn scan(
+        dir: &std::path::Path,
+        hidden: bool,
+        limit: usize,
+    ) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>, bool)> {
+        let mut entries = std::fs::read_dir(dir)?;
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
+        for entry in entries.by_ref().take(limit).flatten() {
+            if !hidden && entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if kind.is_file() && crate::input::is_markdown_path(&entry.path()) {
+                files.push(entry.path());
+            }
+        }
+        files.sort();
+        dirs.sort();
+        Ok((files, dirs, entries.next().is_some()))
+    }
 }
 
 impl App {
@@ -40,36 +72,11 @@ impl App {
 
     /// Scan current directory for .md files and subdirectories (non-recursive, alphabetically sorted)
     pub fn scan_markdown_files(&mut self) {
-        use std::fs;
-
+        self.file_picker.preview.clear();
+        self.file_picker.show_hidden = self.show_hidden;
         let dir = self.effective_picker_dir();
-
-        let mut files = Vec::new();
-        let mut dirs = Vec::new();
-
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.filter_map(|e| e.ok()) {
-                let ft = entry.file_type().ok();
-                let path = entry.path();
-                let is_visible = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|name| self.show_hidden || !name.starts_with('.'))
-                    .unwrap_or(false);
-                if !is_visible {
-                    continue;
-                }
-                if ft.map(|t| t.is_file()).unwrap_or(false) && crate::input::is_markdown_path(&path)
-                {
-                    files.push(path);
-                } else if ft.map(|t| t.is_dir()).unwrap_or(false) {
-                    dirs.push(path);
-                }
-            }
-        }
-
-        files.sort();
-        dirs.sort();
+        let (files, dirs, _) =
+            FilePickerState::scan(&dir, self.show_hidden, usize::MAX).unwrap_or_default();
         self.file_picker.files = files;
         self.file_picker.dirs = dirs;
 

@@ -1,12 +1,14 @@
 mod app;
 mod content_view;
+mod downloads;
 mod edits;
+mod gif_player;
 mod help_text;
 mod image_cache;
 mod interactive;
-mod iterm_animation;
 #[cfg(all(feature = "mermaid", unix))]
 mod mermaid;
+mod preview;
 pub mod signals;
 mod syntax;
 pub mod terminal_compat;
@@ -172,13 +174,7 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
         if signals::should_exit() {
             return Ok(());
         }
-        if app.sync_native_animation_activation() {
-            // Direct terminal images outlive Ratatui buffer cells. Clear once
-            // when their target changes so a deselected or moved GIF cannot
-            // remain painted at its old location.
-            repaint(terminal)?;
-            needs_redraw = true;
-        }
+        needs_redraw |= app.poll_tools();
         if app.process_image_results() {
             needs_redraw = true;
         }
@@ -187,7 +183,6 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
         }
 
         if needs_redraw {
-            app.prepare_iterm_animation_frame();
             // Each frame is one synchronized update. Besides not tearing, it
             // keeps images in tmux: tmux passes cells on one by one without
             // the marks that place a kitty image's rows, and only redraws the
@@ -203,23 +198,20 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
             )?;
             draw_result?;
 
-            let mut output = stdout();
-            if let Err(error) = app.transmit_staged_iterm_animation(&mut output) {
-                app.disable_iterm_animation(&error);
-                repaint(terminal)?;
-                needs_redraw = true;
-                continue;
-            }
-
             // If what is drawn as pictures changed during this frame (a
             // diagram's size arrived), draw again at once, so the rows it
             // is given are right without waiting for a key.
-            if app.pictures_stale {
+            if app.pictures_stale && !app.is_image_modal_open() {
                 needs_redraw = true;
                 continue;
             }
 
             needs_redraw = false;
+        }
+
+        if app.file_picker.poll_preview() {
+            needs_redraw = true;
+            continue;
         }
 
         // Update file watcher if the current file changed (e.g., via navigation)
@@ -307,7 +299,7 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
                     app.cancel_text_selection();
                 }
                 // Save state before reload
-                let was_interactive = app.mode == app::AppMode::Interactive;
+                let was_interactive = app.mode == app::AppMode::Focused;
                 let saved_scroll = app.content_scroll;
                 let saved_element_idx = app.interactive_state.current_index;
 
@@ -334,6 +326,8 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
                                 && idx < app.interactive_state.elements.len()
                             {
                                 app.interactive_state.current_index = Some(idx);
+                            } else {
+                                app.exit_interactive_mode();
                             }
                         }
                         // Restore scroll position
@@ -359,15 +353,7 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
             {
                 needs_redraw = true;
             }
-            if app.has_pending_image_work() {
-                // The next loop drains completed work. If the worker is still
-                // busy, the short dynamic timeout remains in effect.
-                continue;
-            }
-            // GIF animation needs redraw on timeout
-            if app.is_image_modal_open() && app.image_modal_frame_count() > 1 {
-                needs_redraw = true;
-            }
+            // The next iteration presents a ready frame or drains image work.
             continue;
         }
 
@@ -545,6 +531,9 @@ fn handle_text_input(
     use crate::tui::app::TextInputEdit;
     use crossterm::event::KeyModifiers;
 
+    if app.cell_cursor_key(code, modifiers) || app.inspector_key(code, modifiers) {
+        return true;
+    }
     let chorded =
         modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
 

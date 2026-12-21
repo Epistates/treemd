@@ -1,5 +1,4 @@
 use image::DynamicImage;
-use std::sync::Arc;
 use std::sync::OnceLock;
 
 /// Largest raster a diagram is drawn at, in pixels. Scaling to the pane's
@@ -238,17 +237,6 @@ fn fix_svg_font_families(svg: &str) -> String {
     result
 }
 
-/// Cached system font database for resvg.
-fn font_database() -> Arc<resvg::usvg::fontdb::Database> {
-    static DB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
-    DB.get_or_init(|| {
-        let mut db = resvg::usvg::fontdb::Database::new();
-        db.load_system_fonts();
-        Arc::new(db)
-    })
-    .clone()
-}
-
 /// The scale that fits a `w`x`h` diagram to `target_width`, bounded by
 /// [`MAX_UPSCALE`] and by [`MAX_RASTER_PIXELS`] of area. A diagram that would
 /// exceed the area is drawn narrower than the pane rather than not at all.
@@ -265,27 +253,47 @@ fn raster_scale(w: f32, h: f32, target_width: u32) -> f32 {
 }
 
 /// Rasterize an SVG string to a pixel image at the given target width.
-fn rasterize_svg(svg: &str, target_width: u32) -> Result<DynamicImage, String> {
-    let db = font_database();
-
-    let opts = resvg::usvg::Options {
-        fontdb: db,
-        ..Default::default()
+pub(super) fn rasterize_svg(svg: &str, target_width: u32) -> Result<DynamicImage, String> {
+    use resvg::usvg::{FontdbResolver, ImageHrefResolver, Options, Resolvers, Tree};
+    static FONTS: OnceLock<FontdbResolver> = OnceLock::new();
+    // Treat each SVG as self-contained. Never resolve paths or nested images.
+    let resolvers = Resolvers {
+        font: FONTS.get_or_init(FontdbResolver::system),
+        image_href: ImageHrefResolver {
+            resolve_string: Box::new(|_, _, _| None),
+            resolve_data: Box::new(|_, _, _, _| None),
+        },
     };
-
-    let tree = resvg::usvg::Tree::from_str(svg, &opts).map_err(|e| format!("SVG parse: {e}"))?;
-
+    let tree = Tree::from_str(svg, &Options::default(), &resolvers)
+        .map_err(|e| format!("SVG parse: {e}"))?;
     let svg_size = tree.size();
     let scale = raster_scale(svg_size.width(), svg_size.height(), target_width);
     let width = ((svg_size.width() * scale).ceil() as u32).max(1);
     let height = ((svg_size.height() * scale).ceil() as u32).max(1);
 
+    if !scale.is_finite()
+        || scale <= 0.0
+        || width > 65536
+        || height > 65536
+        || u64::from(width) * u64::from(height) > 17_000_000
+    {
+        return Err("SVG dimensions exceed the rendering limit".into());
+    }
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
         .ok_or_else(|| "failed to create pixmap".to_string())?;
 
     let transform = resvg::tiny_skia::Transform::from_scale(scale, scale);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
+    // tiny-skia stores premultiplied color. The image crate expects straight RGBA.
+    for pixel in pixmap.data_mut().as_chunks_mut::<4>().0 {
+        let alpha = u16::from(pixel[3]);
+        if (1..255).contains(&alpha) {
+            for channel in &mut pixel[..3] {
+                *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    }
     let rgba = image::RgbaImage::from_raw(width, height, pixmap.take())
         .ok_or_else(|| "failed to create image buffer".to_string())?;
 

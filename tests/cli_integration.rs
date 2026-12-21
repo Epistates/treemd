@@ -782,7 +782,8 @@ fn json_output_has_the_text_before_the_first_heading() {
 /// `--query-output` with no query printed the document and exited 0.
 #[test]
 fn query_output_needs_a_query() {
-    let (_, stderr, code) = run_with_stdin(&["--query-output", "json", "-"], "# A\n");
+    // Argument validation can close stdin before the parent writes anything.
+    let (_, stderr, code) = run_with_stdin(&["--query-output", "json", "-"], "");
     assert_eq!(code, 2);
     assert!(stderr.contains("--query"), "{stderr}");
 }

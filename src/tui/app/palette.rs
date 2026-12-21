@@ -5,6 +5,9 @@ use super::*;
 /// Available commands in the command palette
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CommandAction {
+    Inspect(Panel),
+    Map,
+    Query,
     SaveWidth,
     SaveCopy,
     Reload,
@@ -50,6 +53,35 @@ impl PaletteCommand {
             aliases,
             description,
             action,
+        }
+    }
+
+    pub(crate) fn shortcut(&self, keys: &Keybindings) -> Option<String> {
+        let action = match self.action {
+            CommandAction::Dispatch(action) => action,
+            CommandAction::ToggleOutline => Action::ToggleOutline,
+            CommandAction::ToggleHeadingMarkers => Action::ToggleHeadingMarkers,
+            CommandAction::ToggleHelp => Action::ToggleHelp,
+            CommandAction::ToggleRawSource => Action::ToggleRawSource,
+            CommandAction::ToggleMouseCapture => Action::ToggleMouseCapture,
+            CommandAction::Quit => Action::Quit,
+            CommandAction::Undo => Action::UndoEdit,
+            _ => return None,
+        };
+        keys.keys_for_action(KeybindingMode::Normal, action)
+            .into_iter()
+            .min_by_key(String::len)
+    }
+
+    pub(crate) fn example(&self, query: &str) -> String {
+        let alias = self
+            .aliases
+            .iter()
+            .find(|a| a.eq_ignore_ascii_case(query))
+            .unwrap_or(&self.aliases[0]);
+        match self.action {
+            CommandAction::SaveCopy => ":saveas draft.md".into(),
+            _ => format!(":{alias}"),
         }
     }
 
@@ -225,8 +257,8 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         CommandAction::Dispatch(Action::EnterSearchMode),
     ),
     PaletteCommand::new(
-        "Interactive mode",
-        &["i", "interactive"],
+        "Focus widget",
+        &["i", "interactive", "focus"],
         "Navigate tables, checkboxes, links and code blocks",
         CommandAction::Dispatch(Action::EnterInteractiveMode),
     ),
@@ -286,7 +318,7 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
     ),
     PaletteCommand::new(
         "Toggle TODO filter",
-        &["todo", "tasks"],
+        &["todo"],
         "Show only sections containing open tasks",
         CommandAction::Dispatch(Action::ToggleTodoFilter),
     ),
@@ -301,6 +333,60 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         &["forward"],
         "Go forward in navigation history",
         CommandAction::Dispatch(Action::GoForward),
+    ),
+    PaletteCommand::new(
+        "Document minimap",
+        &["map", "minimap"],
+        "Explore section sizes, code, tables, images and tasks",
+        CommandAction::Map,
+    ),
+    PaletteCommand::new(
+        "Query playground",
+        &["query", "tql"],
+        "Preview a query over the whole document",
+        CommandAction::Query,
+    ),
+    PaletteCommand::new(
+        "Code inspector",
+        &["code"],
+        "Select and copy lines from a code block",
+        CommandAction::Inspect(Panel::Code),
+    ),
+    PaletteCommand::new(
+        "Table explorer",
+        &["table"],
+        "Sort, filter and edit table cells",
+        CommandAction::Inspect(Panel::Table),
+    ),
+    PaletteCommand::new(
+        "Image gallery",
+        &["gallery"],
+        "Browse thumbnails and zoom in",
+        CommandAction::Inspect(Panel::Gallery),
+    ),
+    PaletteCommand::new(
+        "Task dashboard",
+        &["tasks"],
+        "Review progress and toggle tasks",
+        CommandAction::Inspect(Panel::Tasks),
+    ),
+    PaletteCommand::new(
+        "Link inspector",
+        &["inspect"],
+        "Preview a link before following it",
+        CommandAction::Inspect(Panel::Links),
+    ),
+    PaletteCommand::new(
+        "Diff viewer",
+        &["diff"],
+        "Review pending Markdown changes",
+        CommandAction::Inspect(Panel::Diff),
+    ),
+    PaletteCommand::new(
+        "Reading history",
+        &["history"],
+        "Return to a recent heading",
+        CommandAction::Inspect(Panel::History),
     ),
     // Editing comes last: most sessions only read.
     PaletteCommand::new(
@@ -363,6 +449,8 @@ impl Default for CommandPaletteState {
 impl App {
     /// Open command palette (triggered by `:`)
     pub fn open_command_palette(&mut self) {
+        self.tools.inspector = Inspector::default();
+        self.tools.active = Tool::Commands;
         self.mode = AppMode::CommandPalette;
         self.command_palette.query.clear();
         self.command_palette.filtered = (0..PALETTE_COMMANDS.len()).collect();
@@ -371,6 +459,31 @@ impl App {
 
     /// Filter commands based on current query
     pub(super) fn filter_commands(&mut self) {
+        match self.tools.active {
+            Tool::Map => {
+                if self.tools.preview.is_some() {
+                    self.filter_map_headings();
+                }
+                return;
+            }
+            Tool::Query => {
+                self.schedule_tool();
+                return;
+            }
+            Tool::Inspect(_) => return self.filter_inspector(),
+            Tool::Commands => {}
+        }
+        if let Some((name, input)) = self.command_palette.query.split_once(' ') {
+            let tool = match name.to_ascii_lowercase().as_str() {
+                "query" | "tql" => Some(Tool::Query),
+                "map" | "minimap" => Some(Tool::Map),
+                _ => None,
+            };
+            if let Some(tool) = tool {
+                self.open_tool(tool, input.to_owned());
+                return;
+            }
+        }
         // Lowercase once, pass to each command — saves N allocations per
         // keystroke where N = number of palette commands.
         let query_lower = self.command_palette.query.to_lowercase();
@@ -399,6 +512,20 @@ impl App {
 
     /// Move selection down in command palette
     pub fn command_palette_next(&mut self) {
+        if self.tools.active == Tool::Inspect(Panel::Code) {
+            self.tools.inspector.code_move();
+            self.tools.message = None;
+        }
+        if self.tools.active == Tool::Inspect(Panel::Table) {
+            self.tools.message = None;
+        }
+        if self.tools.active == Tool::Query {
+            if let Some(ToolPreview::Query { lines, .. }) = &self.tools.preview {
+                self.command_palette.selected =
+                    (self.command_palette.selected + 1).min(lines.len().saturating_sub(1));
+            }
+            return;
+        }
         if !self.command_palette.filtered.is_empty() {
             self.command_palette.selected =
                 (self.command_palette.selected + 1) % self.command_palette.filtered.len();
@@ -407,6 +534,17 @@ impl App {
 
     /// Move selection up in command palette
     pub fn command_palette_prev(&mut self) {
+        if self.tools.active == Tool::Inspect(Panel::Code) {
+            self.tools.inspector.code_move();
+            self.tools.message = None;
+        }
+        if self.tools.active == Tool::Inspect(Panel::Table) {
+            self.tools.message = None;
+        }
+        if self.tools.active == Tool::Query {
+            self.command_palette.selected = self.command_palette.selected.saturating_sub(1);
+            return;
+        }
         if !self.command_palette.filtered.is_empty() {
             self.command_palette.selected = if self.command_palette.selected == 0 {
                 self.command_palette.filtered.len() - 1
@@ -418,6 +556,12 @@ impl App {
 
     /// Autocomplete command palette with selected command's alias
     pub fn command_palette_autocomplete(&mut self) {
+        match self.tools.active {
+            Tool::Query => return self.copy_query(true),
+            Tool::Map => return,
+            Tool::Inspect(panel) => return self.inspector_tab(panel),
+            Tool::Commands => {}
+        }
         if let Some(&cmd_idx) = self
             .command_palette
             .filtered
@@ -435,12 +579,37 @@ impl App {
 
     /// Close command palette without executing
     pub fn close_command_palette(&mut self) {
+        self.forget_hover();
+        let origin = self.tools.inspector.return_scroll;
+        self.tools.inspector = Inspector::default();
+        self.tools.active = Tool::Commands;
+        self.tools.preview = None;
+        self.command_palette.selected = 0;
+        self.command_palette.filtered.clear();
         self.mode = AppMode::Normal;
+        if let Some(scroll) = origin {
+            self.content_scroll = scroll;
+        }
         self.command_palette.query.clear();
     }
 
     /// Execute selected command and return whether to quit
     pub fn execute_selected_command(&mut self) -> ActionResult {
+        match self.tools.active {
+            Tool::Map => {
+                self.jump_from_map();
+                return ActionResult::Continue;
+            }
+            Tool::Inspect(panel) => {
+                self.confirm_inspector(panel);
+                return ActionResult::Continue;
+            }
+            Tool::Query => {
+                self.copy_query(false);
+                return ActionResult::Continue;
+            }
+            Tool::Commands => {}
+        }
         if let Some(&cmd_idx) = self
             .command_palette
             .filtered
@@ -467,6 +636,21 @@ impl App {
         query: &str,
     ) -> ActionResult {
         match action {
+            CommandAction::Inspect(panel) => {
+                self.open_tool(Tool::Inspect(panel), String::new());
+                ActionResult::Continue
+            }
+            CommandAction::Map | CommandAction::Query => {
+                self.open_tool(
+                    if action == CommandAction::Map {
+                        Tool::Map
+                    } else {
+                        Tool::Query
+                    },
+                    String::new(),
+                );
+                ActionResult::Continue
+            }
             CommandAction::SaveWidth => {
                 match self.config.set_outline_width(self.outline_width) {
                     Ok(_) => {
