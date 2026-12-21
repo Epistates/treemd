@@ -130,12 +130,16 @@ pub struct ImageConfig {
     /// When disabled, images are skipped entirely
     #[serde(default = "default_images_enabled")]
     pub enabled: bool,
+    /// Allow HTTP(S) image requests for the displayed section.
+    #[serde(default)]
+    pub fetch_remote: bool,
 }
 
 impl Default for ImageConfig {
     fn default() -> Self {
         Self {
             enabled: default_images_enabled(),
+            fetch_remote: false,
         }
     }
 }
@@ -166,8 +170,8 @@ pub struct ContentConfig {
     #[serde(default)]
     pub code_fences: CodeFences,
 
-    /// How a table too narrow to read as a grid is drawn (default: stack)
-    #[serde(default)]
+    /// Accepted for existing configurations. The explorer now windows columns.
+    #[serde(default, skip_serializing)]
     pub narrow_tables: NarrowTables,
 
     /// How heading anchors are made, for copied anchors, `-l -o json` ids

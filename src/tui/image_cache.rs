@@ -51,8 +51,26 @@ struct DecodeJob {
     generation: u64,
 }
 
+pub(crate) struct Thumbnail {
+    pub size: (u32, u32),
+    pub pixels: image::RgbaImage,
+}
+
+impl Thumbnail {
+    pub(crate) fn new(image: &image::DynamicImage) -> Self {
+        use image::GenericImageView;
+        Self {
+            size: image.dimensions(),
+            pixels: image
+                .resize(240, 144, image::imageops::FilterType::Nearest)
+                .into_rgba8(),
+        }
+    }
+}
+
 /// An inline image decoded off the UI thread.
 pub(crate) struct DecodedStill {
+    pub thumbnail: Option<Thumbnail>,
     pub(crate) path: PathBuf,
     pub(crate) stamp: FileStamp,
     /// `None` when the job was skipped, because the section it was for was
@@ -97,11 +115,15 @@ impl ImageWorker {
             .name("treemd-image-decode".to_string())
             .spawn(move || {
                 while let Ok(job) = decode_rx.recv() {
+                    let mut thumbnail = None;
                     let image = (job.generation >= current.load(Ordering::Acquire)).then(|| {
                         // Inline, a GIF is a still of its first frame; it
                         // plays in the image viewer.
                         crate::tui::tty::catch_isolated(|| {
-                            ImageCache::extract_first_frame(&job.path).map(fit_for_inline)
+                            ImageCache::extract_first_frame(&job.path).map(|image| {
+                                thumbnail = Some(Thumbnail::new(&image));
+                                fit_for_inline(image)
+                            })
                         })
                         .unwrap_or_else(|_| {
                             Err(ImageError::InvalidFormat("decoder panicked".into()))
@@ -109,6 +131,7 @@ impl ImageWorker {
                         .map_err(|error| error.to_string())
                     });
                     let decoded = DecodedStill {
+                        thumbnail,
                         path: job.path,
                         stamp: job.stamp,
                         image,
@@ -188,7 +211,6 @@ impl ImageWorker {
     pub(crate) fn wrap(&self, protocol: StatefulProtocol) -> AsyncProtocol {
         AsyncProtocol {
             inner: Some(protocol),
-            fallback: None,
             request_tx: self.request_tx.clone(),
             pending: Arc::clone(&self.pending),
             protocol_id: self.next_protocol_id.fetch_add(1, Ordering::Relaxed),
@@ -215,13 +237,10 @@ impl ImageWorker {
 
 /// Non-blocking state for `ratatui_image::StatefulImage`.
 ///
-/// Rendering submits resize/encode work and continues with the last completed
-/// frame. A generation counter discards stale responses after a newer image or
-/// terminal size supersedes them.
+/// Rendering submits resize/encode work for stills and terminal resizes.
+/// The GIF player supplies already encoded frames for the current size.
 pub(crate) struct AsyncProtocol {
     inner: Option<StatefulProtocol>,
-    /// Last successfully encoded frame, retained while its replacement is prepared.
-    fallback: Option<StatefulProtocol>,
     request_tx: mpsc::Sender<ResizeJob>,
     pending: Arc<AtomicUsize>,
     protocol_id: u64,
@@ -234,7 +253,7 @@ pub(crate) struct AsyncProtocol {
 
 impl AsyncProtocol {
     pub(crate) fn size_for(&mut self, resize: Resize, available: Size) -> Size {
-        if let Some(protocol) = self.inner.as_ref().or(self.fallback.as_ref()) {
+        if let Some(protocol) = self.inner.as_ref() {
             self.last_size = protocol.size_for(resize, available);
         }
         Size {
@@ -243,17 +262,15 @@ impl AsyncProtocol {
         }
     }
 
-    pub(crate) fn replace_protocol(&mut self, protocol: StatefulProtocol) {
-        // Keep the completed frame visible until the replacement has finished
-        // resize/encode. This is especially important for animated images:
-        // dropping it here produces a blank flash on every GIF frame.
-        if let Some(previous) = self.inner.take() {
-            self.fallback = Some(previous);
-        }
+    pub(crate) fn frame_size(&self) -> Size {
+        self.last_size
+    }
+
+    pub(crate) fn present(&mut self, protocol: StatefulProtocol) {
+        debug_assert!(!self.has_in_flight_work());
         self.inner = Some(protocol);
-        self.generation = self.generation.wrapping_add(1);
-        self.last_size = Size::default();
         self.failed_size = None;
+        self.has_completed_frame = true;
     }
 
     /// Whether resize/encode work is currently outstanding for this protocol.
@@ -276,15 +293,9 @@ impl AsyncProtocol {
         }
 
         if self.generation == result.generation {
-            if result.error.is_some() && self.fallback.is_some() {
-                // Preserve the previously completed frame on an encode error.
-                self.inner = None;
-            } else {
-                self.inner = Some(result.protocol);
-            }
+            self.inner = Some(result.protocol);
             self.failed_size = result.error.as_ref().map(|_| result.size);
             if result.error.is_none() {
-                self.fallback = None;
                 self.has_completed_frame = true;
             }
             result.error
@@ -331,14 +342,11 @@ impl ResizeEncodeRender for AsyncProtocol {
             self.has_completed_frame |= !failed;
             self.in_flight_generation = None;
             self.inner = Some(job.protocol);
-            if !failed {
-                self.fallback = None;
-            }
         }
     }
 
     fn render(&mut self, area: Rect, buffer: &mut Buffer) {
-        if let Some(protocol) = self.inner.as_mut().or(self.fallback.as_mut()) {
+        if let Some(protocol) = self.inner.as_mut() {
             protocol.render(area, buffer);
         }
     }
@@ -444,10 +452,29 @@ fn require_gif(
 /// input frozen, and 840 MB held, for a file anyone can drop in a folder.
 const MAX_STILL_PIXELS: u64 = 64 * 1024 * 1024;
 
+pub(super) const MAX_SVG_BYTES: u64 = 2 * 1024 * 1024;
+
 /// Decode a still image in any supported format, refusing one over
 /// [`MAX_STILL_PIXELS`] from the size in its header, before decoding it.
 fn decode_still(path: &Path) -> Result<image::DynamicImage, ImageError> {
     let invalid = |error: &dyn std::fmt::Display| ImageError::InvalidFormat(error.to_string());
+    #[cfg(all(feature = "mermaid", unix))]
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+    {
+        use std::io::Read;
+        let mut svg = String::new();
+        open_image_file(path)?
+            .take(MAX_SVG_BYTES + 1)
+            .read_to_string(&mut svg)
+            .map_err(|e| invalid(&e))?;
+        if svg.len() as u64 > MAX_SVG_BYTES {
+            return Err(invalid(&"SVG exceeds 2 MiB"));
+        }
+        return super::mermaid::rasterize_svg(&svg, MAX_INLINE_SIDE)
+            .map_err(ImageError::InvalidFormat);
+    }
     let reader = || -> Result<_, ImageError> {
         image::ImageReader::new(BufReader::new(open_image_file(path)?))
             .with_guessed_format()
@@ -499,6 +526,7 @@ pub(crate) struct StreamingGif {
     previous_disposal: gif::DisposalMethod,
     previous_rect: (u32, u32, u32, u32),
     restore_previous: Option<RgbaImage>,
+    index: usize,
 }
 
 impl StreamingGif {
@@ -514,14 +542,16 @@ impl StreamingGif {
             previous_disposal: gif::DisposalMethod::Keep,
             previous_rect: (0, 0, 0, 0),
             restore_previous: None,
+            index: 0,
         };
 
-        let Some(image) = animation.decode_next()? else {
+        if !animation.decode_next()? {
             return Err(ImageError::InvalidFormat(
                 "GIF contains no image frames".to_string(),
             ));
         };
-        Ok((animation, image))
+        let first = image::DynamicImage::ImageRgba8(animation.canvas.clone());
+        Ok((animation, first))
     }
 
     fn open_decoder(path: &Path) -> Result<gif::Decoder<BufReader<File>>, ImageError> {
@@ -541,7 +571,7 @@ impl StreamingGif {
         Ok(())
     }
 
-    fn decode_next(&mut self) -> Result<Option<image::DynamicImage>, ImageError> {
+    fn decode_next(&mut self) -> Result<bool, ImageError> {
         match self.previous_disposal {
             gif::DisposalMethod::Background => {
                 ImageCache::clear_gif_rect(&mut self.canvas, self.previous_rect);
@@ -559,7 +589,7 @@ impl StreamingGif {
             .read_next_frame()
             .map_err(|error| ImageError::InvalidFormat(error.to_string()))?;
         let Some(frame) = frame else {
-            return Ok(None);
+            return Ok(false);
         };
 
         let restore_for_this_frame =
@@ -577,79 +607,85 @@ impl StreamingGif {
         );
         self.restore_previous = restore_for_this_frame;
 
-        Ok(Some(image::DynamicImage::ImageRgba8(self.canvas.clone())))
+        Ok(true)
     }
 
-    /// The next frame regardless of the frame clock, wrapping to the first
-    /// after the last. For the image viewer, which keeps its own timing and
-    /// its own frame index.
-    pub(crate) fn next_frame_looping(&mut self) -> Result<image::DynamicImage, ImageError> {
-        if let Some(image) = self.decode_next()? {
-            return Ok(image);
+    /// Composite every delta, but only copy the canvas for a frame we will show.
+    pub(crate) fn frame_at(
+        &mut self,
+        target: usize,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<image::DynamicImage>, ImageError> {
+        if target < self.index {
+            self.reset_decoder()?;
+            if !self.decode_next()? {
+                return Err(ImageError::InvalidFormat(
+                    "GIF contains no image frames".into(),
+                ));
+            }
+            self.index = 0;
         }
-        self.reset_decoder()?;
-        self.decode_next()?
-            .ok_or_else(|| ImageError::InvalidFormat("GIF contains no image frames".to_string()))
+        while self.index < target {
+            if cancelled.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            if !self.decode_next()? {
+                return Err(ImageError::InvalidFormat(
+                    "GIF ended before requested frame".into(),
+                ));
+            }
+            self.index += 1;
+        }
+        Ok(Some(image::DynamicImage::ImageRgba8(self.canvas.clone())))
     }
 }
 
 impl ImageCache {
     /// Composite a GIF frame onto a canvas, handling transparency
     fn composite_gif_frame(canvas: &mut RgbaImage, frame: &gif::Frame, width: u32, height: u32) {
-        let frame_buffer = &frame.buffer;
-        let frame_width = frame.width as u32;
-        let frame_height = frame.height as u32;
-        let left = frame.left as u32;
-        let top = frame.top as u32;
-
-        for y in 0..frame_height {
-            for x in 0..frame_width {
-                let src_idx = ((y * frame_width + x) * 4) as usize;
-                if src_idx + 3 < frame_buffer.len() {
-                    let pixel = Rgba([
-                        frame_buffer[src_idx],
-                        frame_buffer[src_idx + 1],
-                        frame_buffer[src_idx + 2],
-                        frame_buffer[src_idx + 3],
-                    ]);
-
-                    let canvas_x = left + x;
-                    let canvas_y = top + y;
-
-                    if canvas_x < width && canvas_y < height && pixel[3] > 0 {
-                        canvas.put_pixel(canvas_x, canvas_y, pixel);
+        let left = u32::from(frame.left);
+        let top = u32::from(frame.top);
+        let cols = u32::from(frame.width).min(width.saturating_sub(left));
+        let rows = u32::from(frame.height).min(height.saturating_sub(top));
+        if cols == 0 {
+            return;
+        }
+        for (y, source) in frame
+            .buffer
+            .chunks_exact(usize::from(frame.width) * 4)
+            .take(rows as usize)
+            .enumerate()
+        {
+            let offset = ((top as usize + y) * width as usize + left as usize) * 4;
+            let dest = &mut canvas.as_mut()[offset..offset + cols as usize * 4];
+            if frame.transparent.is_none() {
+                dest.copy_from_slice(&source[..dest.len()]);
+            } else {
+                for (dst, src) in dest
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(source.as_chunks::<4>().0)
+                {
+                    if src[3] != 0 {
+                        *dst = *src;
                     }
                 }
             }
         }
     }
 
-    /// Read GIF timing without decoding any frame.
-    ///
-    /// Only the frames' headers are read: decompressing each frame just to
-    /// learn its delay cost about half a second on a 66 MB recording, on the
-    /// UI thread, as the viewer opened.
-    pub fn extract_gif_frame_delays(path: &Path) -> Result<Vec<u32>, ImageError> {
+    /// Iterate over timing headers without allocating or decompressing pixels.
+    /// Stop as soon as the viewer is closed or no further timing is needed.
+    pub(crate) fn gif_delays(path: &Path) -> Result<impl Iterator<Item = u32> + use<>, ImageError> {
         let mut options = gif::DecodeOptions::new();
         options.skip_frame_decoding(true);
         let mut decoder = read_gif_with(path, options)?
             .ok_or_else(|| ImageError::InvalidFormat("not a GIF".to_string()))?;
-        let mut delays = Vec::new();
-
-        while let Some(frame) = decoder
-            .next_frame_info()
-            .map_err(|error| ImageError::InvalidFormat(error.to_string()))?
-        {
-            delays.push((u32::from(frame.delay) * 10).max(20));
-        }
-
-        if delays.is_empty() {
-            Err(ImageError::InvalidFormat(
-                "GIF contains no image frames".to_string(),
-            ))
-        } else {
-            Ok(delays)
-        }
+        Ok(std::iter::from_fn(move || {
+            let frame = decoder.next_frame_info().ok()??;
+            Some((u32::from(frame.delay) * 10).max(20))
+        }))
     }
 
     fn clear_gif_rect(canvas: &mut RgbaImage, rect: (u32, u32, u32, u32)) {
@@ -683,6 +719,25 @@ impl ImageCache {
 mod tests {
     use super::*;
 
+    #[cfg(all(feature = "mermaid", unix))]
+    #[test]
+    fn svg_color_transparency_and_extreme_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logo.SVG");
+        std::fs::write(&path, r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4"><rect width="8" height="4" fill="red" opacity="0.5"/></svg>"#).unwrap();
+        let image = ImageCache::extract_first_frame(&path).unwrap().to_rgba8();
+        assert_eq!(image.dimensions(), (16, 8));
+        let px = image.get_pixel(1, 1);
+        assert_eq!(px[0], 255);
+        assert!((127..=128).contains(&px[3]));
+        std::fs::write(
+            &path,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1000000000"/>"#,
+        )
+        .unwrap();
+        assert!(decode_still(&path).is_err());
+    }
+
     /// A BMP header declaring 10000x10000, with no pixels behind it. The
     /// size in the header is enough to refuse it, before any decoding.
     #[test]
@@ -703,6 +758,28 @@ mod tests {
 
         let error = decode_still(file.path()).unwrap_err();
         assert!(error.to_string().contains("too large"), "{error}");
+    }
+
+    #[test]
+    fn gif_delta_rows_respect_transparency_and_clip_to_canvas() {
+        let red = Rgba([255, 0, 0, 255]);
+        let green = Rgba([0, 255, 0, 255]);
+        let mut canvas = RgbaImage::from_pixel(3, 2, red);
+        let frame = gif::Frame {
+            width: 3,
+            height: 2,
+            left: 1,
+            transparent: Some(0),
+            buffer: std::borrow::Cow::Owned(
+                [green.0, [0; 4], green.0, [0; 4], green.0, green.0].concat(),
+            ),
+            ..Default::default()
+        };
+        ImageCache::composite_gif_frame(&mut canvas, &frame, 3, 2);
+        assert_eq!(
+            canvas.pixels().copied().collect::<Vec<_>>(),
+            [red, green, red, red, red, green]
+        );
     }
 
     #[test]
@@ -751,18 +828,11 @@ mod tests {
         assert!(protocol.has_completed_frame());
         assert!(protocol.needs_resize(&resize, size).is_none());
 
-        protocol.replace_protocol(picker.new_resize_protocol(image::DynamicImage::new_rgba8(8, 8)));
-        assert!(
-            protocol.fallback.is_some(),
-            "the completed frame should remain available during replacement"
-        );
-        let requested = protocol
-            .needs_resize(&resize, size)
-            .expect("replacement needs encoding");
-        protocol.resize_encode(&resize, requested);
-        assert!(protocol.inner.is_none());
-        assert!(protocol.fallback.is_some());
-        assert!(protocol.has_in_flight_work());
+        let mut ready = picker.new_resize_protocol(image::DynamicImage::new_rgba8(8, 8));
+        ready.resize_encode(&resize, requested);
+        protocol.present(ready);
+        assert!(protocol.needs_resize(&resize, size).is_none());
+        assert!(!protocol.has_in_flight_work());
     }
 
     #[test]
@@ -811,10 +881,16 @@ mod tests {
         let (mut animation, first) = StreamingGif::open(file.path()).expect("streaming decoder");
         assert_eq!(first.to_rgba8().get_pixel(0, 0), &Rgba([255, 0, 0, 255]));
 
-        let second = animation.next_frame_looping().expect("second frame");
+        let second = animation
+            .frame_at(1, &Default::default())
+            .unwrap()
+            .expect("second frame");
         assert_eq!(second.to_rgba8().get_pixel(0, 0), &Rgba([0, 255, 0, 255]));
 
-        let looped = animation.next_frame_looping().expect("looped frame");
+        let looped = animation
+            .frame_at(0, &Default::default())
+            .unwrap()
+            .expect("looped frame");
         assert_eq!(looped.to_rgba8().get_pixel(0, 0), &Rgba([255, 0, 0, 255]));
     }
 
@@ -840,15 +916,17 @@ mod tests {
         }
 
         assert_eq!(
-            ImageCache::extract_gif_frame_delays(file.path()).unwrap(),
+            ImageCache::gif_delays(file.path())
+                .unwrap()
+                .collect::<Vec<_>>(),
             vec![20, 70]
         );
         let (mut stream, first) = StreamingGif::open(file.path()).unwrap();
         assert_eq!(first.to_rgba8().get_pixel(0, 0), &Rgba([255, 0, 0, 255]));
-        let second = stream.next_frame_looping().unwrap();
+        let second = stream.frame_at(1, &Default::default()).unwrap().unwrap();
         assert_eq!(second.to_rgba8().get_pixel(0, 0), &Rgba([0, 255, 0, 255]));
-        // The viewer loops by asking past the end.
-        let wrapped = stream.next_frame_looping().unwrap();
+        // Looping to frame zero resets the decoder and disposal state.
+        let wrapped = stream.frame_at(0, &Default::default()).unwrap().unwrap();
         assert_eq!(wrapped.to_rgba8().get_pixel(0, 0), &Rgba([255, 0, 0, 255]));
     }
 
@@ -877,7 +955,7 @@ mod tests {
 
         assert!(StreamingGif::open(path).is_err());
         assert!(ImageCache::extract_first_frame(path).is_err());
-        assert!(ImageCache::extract_gif_frame_delays(path).is_err());
+        assert!(ImageCache::gif_delays(path).is_err());
     }
 
     /// Opening a FIFO blocks until something writes to it, which on the UI

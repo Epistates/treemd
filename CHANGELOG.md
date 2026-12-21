@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-21
+
+### Changed
+
+- Use `Tab` and `Shift+Tab` to move between document widgets, `Enter` to activate one and `Esc` to return to reading. Pane switching moves to `F6`. Existing `Interactive` and `InteractiveTable` keybinding sections still load.
+- Tables open in the explorer layout directly in the document. Narrow panes scroll across columns and keep the first column visible when space permits. The legacy `narrow_tables` setting is ignored.
+- Click code to inspect it, a still image to browse the gallery or an animated GIF to play it full screen. Press `y` on a focused code block to copy it directly.
+- The Rust TUI API replaces `AppMode::Interactive` with `AppMode::Focused` and removes the separate table cursor and navigation methods on `InteractiveState`. Use `App::activate_interactive_element` and `App::execute_action` to operate the explorer.
+- Mermaid diagrams use resvg 0.51 and preserve the original color of translucent pixels.
+
+### Added
+
+- Click a header to sort, use `/` to filter and press `z` to switch between inline and expanded tables with the same selection. Edit cells with `Enter` and headers with `H`. The `:table` command opens the expanded layout.
+- Drag in the code inspector to copy a snippet or drag down the line numbers for whole lines. Extend selections with Shift and the arrow keys. Open the inspector with `:code`.
+- Review pending table edits with `:diff` before saving. Clicking outside a table cancels only the current draft and leaves applied changes pending.
+- Browse thumbnails with `:gallery`, preview links with `:inspect` and revisit headings with clickable breadcrumbs or `:history`.
+- Track completion with `:tasks`. Pressing `Enter` toggles and immediately saves the selected task. Pending table edits stay in memory. Use `:todo` to filter the outline.
+- Open `:map` to compare section lengths, filter headings and jump through folds. Preview tql expressions with `:query` and copy the output or a shell command.
+- Click the filename to open the file picker. Preview headings and source line numbers or browse a folder’s contents before opening it.
+- Find search matches on the section scrollbar and see command examples and configured shortcuts in the palette.
+- The reader recognizes inline HTML images and images in simple HTML containers. Unix builds with default features can also display self-contained SVGs.
+- Set `fetch_remote = true` under `[images]` to load absolute HTTP and HTTPS image URLs. Downloads are off by default. See the [image settings and limits](docs/reference.md#images).
+
+### Fixed
+
+- Linked image badges show their label once. The image icon and the link text remain separate click targets.
+- The gallery plays animated previews and zooms the source image. GIF playback starts while treemd reads the timing headers. All terminals, including iTerm2, receive one frame at a time. You can pause or close the viewer during loading.
+- Tables in expanded `<details>` sections support navigation, copying and edits to the correct source rows.
+
 ## [0.14.0] - 2026-12-20
 
 ### Added

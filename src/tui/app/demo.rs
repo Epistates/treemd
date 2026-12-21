@@ -32,10 +32,19 @@ impl Demo {
             self.terminal
                 .draw(|frame| ui::render(frame, &mut self.app))
                 .unwrap();
-            if !self.app.has_pending_image_work() {
+            let picker = &mut self.app.file_picker;
+            let preview_pending = picker.preview_visible
+                && picker
+                    .selected_path()
+                    .is_some_and(|path| picker.preview.get(path).is_none());
+            picker.poll_preview();
+            if !preview_pending && !self.app.has_pending_image_work() {
                 break;
             }
-            assert!(Instant::now() < deadline, "image worker timed out");
+            assert!(
+                Instant::now() < deadline,
+                "preview or image worker timed out"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -243,7 +252,6 @@ fn capture_readme_demo() {
     assert!(d.app.pending_edits.is_empty());
     d.frame(1.0, "Ctrl + Z", "Undo the edit");
     d.app.execute_action(ExitMode);
-    d.app.execute_action(ExitMode);
     d.click("Edit a local");
     d.frame(1.0, "Click", "Visit the interactive checklist");
     d.click("☐ Copy an install");
@@ -265,6 +273,8 @@ fn capture_readme_demo() {
     d.app.execute_action(EnterInteractiveMode);
     d.frame(0.8, "i", "Select the inline image");
     d.app.execute_action(InteractiveActivate);
+    d.frame(1.2, "Enter", "Browse the image gallery");
+    d.app.execute_action(ConfirmAction);
     assert!(d.app.is_image_modal_open());
     d.frame(2.2, "Enter", "View the theme gallery full screen");
     d.app.close_image_modal();

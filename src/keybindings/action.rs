@@ -41,7 +41,7 @@ pub enum Action {
     ToggleExpand,
     /// Toggle focus between outline and content
     ToggleFocus,
-    /// Toggle focus backwards (Shift+Tab)
+    /// Switch panes backwards (Shift+F6)
     ToggleFocusBack,
     /// Toggle outline visibility
     ToggleOutline,
@@ -90,21 +90,29 @@ pub enum Action {
     /// Start link search/filter
     LinkSearch,
 
-    // === Interactive Mode ===
+    // === Document widgets ===
+    /// Focus the next widget, starting at the viewport.
+    FocusNextWidget,
+    /// Focus the previous widget, starting at the viewport.
+    FocusPreviousWidget,
     /// Move to next interactive element
     InteractiveNext,
     /// Move to previous interactive element
     InteractivePrevious,
     /// Activate/toggle the selected element
     InteractiveActivate,
-    /// Move to next link within element
+    /// Legacy binding for next widget
     InteractiveNextLink,
-    /// Move to previous link within element
+    /// Legacy binding for previous widget
     InteractivePreviousLink,
     /// Navigate left in table
     InteractiveLeft,
     /// Navigate right in table
     InteractiveRight,
+    /// Edit the active column heading
+    EditTableHeader,
+    /// Switch between inline and expanded layouts
+    ExploreTable,
     /// Copy the selected table cell
     CopyTableCell,
     /// Copy the selected table row (tab-separated)
@@ -294,8 +302,8 @@ impl Action {
             Action::JumpToBookmark => "Jump to bookmark",
 
             // Mode transitions
-            Action::EnterInteractiveMode => "Enter interactive mode",
-            Action::ExitInteractiveMode => "Exit interactive mode",
+            Action::EnterInteractiveMode => "Focus nearby widget",
+            Action::ExitInteractiveMode => "Release widget focus",
             Action::EnterLinkFollowMode => "Enter link follow mode",
             Action::EnterSearchMode => "Search/filter headings",
             Action::EnterDocSearch => "Search document content",
@@ -311,13 +319,17 @@ impl Action {
             Action::LinkSearch => "Search links",
 
             // Interactive mode
+            Action::FocusNextWidget => "Focus next widget",
+            Action::FocusPreviousWidget => "Focus previous widget",
             Action::InteractiveNext => "Next element",
             Action::InteractivePrevious => "Previous element",
             Action::InteractiveActivate => "Activate element",
-            Action::InteractiveNextLink => "Next link in element",
-            Action::InteractivePreviousLink => "Previous link in element",
+            Action::InteractiveNextLink => "Focus next widget",
+            Action::InteractivePreviousLink => "Focus previous widget",
             Action::InteractiveLeft => "Navigate left (table)",
             Action::InteractiveRight => "Navigate right (table)",
+            Action::EditTableHeader => "Edit column header",
+            Action::ExploreTable => "Toggle expanded table",
             Action::CopyTableCell => "Copy cell",
             Action::CopyTableRow => "Copy row (tab-separated)",
             Action::CopyTableMarkdown => "Copy table as markdown",
@@ -462,13 +474,17 @@ impl Action {
                 "Links"
             }
 
-            Action::InteractiveNext
+            Action::FocusNextWidget
+            | Action::FocusPreviousWidget
+            | Action::InteractiveNext
             | Action::InteractivePrevious
             | Action::InteractiveActivate
             | Action::InteractiveNextLink
             | Action::InteractivePreviousLink
             | Action::InteractiveLeft
             | Action::InteractiveRight
+            | Action::EditTableHeader
+            | Action::ExploreTable
             | Action::CopyTableCell
             | Action::CopyTableRow
             | Action::CopyTableMarkdown => "Interactive",

@@ -30,7 +30,8 @@ def expect(fd, token):
 
 with tempfile.TemporaryDirectory() as directory:
     doc = Path(directory) / "fixture.md"
-    doc.write_text("# Alpha\nFirst paragraph\n# Beta\nSecond paragraph\n")
+    doc.write_text("# Alpha\nFirst paragraph\n# Beta\nSecond paragraph\n\n"
+                   "| Label | Value |\n|---|---|\n| Item | 42 |\n")
     pid, fd = pty.fork()
     if pid == 0:
         resize(0, 24, 90)
@@ -45,7 +46,15 @@ with tempfile.TemporaryDirectory() as directory:
         os.write(fd, b"?")
         expect(fd, b"Moving")
         os.write(fd, b"\x1b")
-        expect(fd, b"NORMAL")
+        # HELP and READ share the E, so a differential redraw only emits R
+        # and AD. Exercise the reading keys instead of matching a full label.
+        expect(fd, b"search")
+        os.write(fd, b"\t")
+        expect(fd, b"TABLE")
+        os.write(fd, b"\r")
+        expect(fd, b"Row 1")
+        os.write(fd, b"\x1b")
+        expect(fd, b"search")
         os.write(fd, b"q")
         expect(fd, b"\x1b[?1049l")
         deadline = time.monotonic() + 5

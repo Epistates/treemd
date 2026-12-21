@@ -54,7 +54,7 @@ pub fn own_inline(item: &ListItem) -> &[InlineElement] {
 ///
 /// A vector of parsed content blocks.
 pub fn parse_content(markdown: &str, start_line: usize) -> Vec<Block> {
-    turbovault_parser::parse_blocks_from_line(markdown, start_line)
+    turbovault_parser::parse_blocks_from_line(&super::html_images::normalize(markdown), start_line)
 }
 
 /// Generate URL-friendly slug from heading text.

@@ -149,6 +149,6 @@ Instructions for manual testing:
 ### Test 7: Mode Transitions from Search
 
 After searching (press Enter to accept):
-- Press `i` - should enter interactive mode
+- Press `i` - should focus a nearby widget
 - Press `f` - should enter link follow mode
 - Press `Esc` - should clear search and stay in normal mode

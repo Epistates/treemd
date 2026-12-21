@@ -53,7 +53,7 @@ impl App {
             }
             return;
         }
-        if !matches!(self.mode, AppMode::Normal | AppMode::Interactive) {
+        if !matches!(self.mode, AppMode::Normal | AppMode::Focused) {
             return;
         }
         let origin = self.selection_origin_now();
@@ -76,7 +76,7 @@ impl App {
         let rows = view.rows.len();
         let top = self.content_scroll.min(rows - 1);
 
-        let (anchor, cursor, bounds) = if origin.mode == AppMode::Interactive {
+        let (anchor, cursor, bounds) = if origin.mode == AppMode::Focused {
             self.element_selection(&view, top, line_mode)
                 .unwrap_or_else(|| {
                     let point = view.point_at(top, 0).unwrap_or(TextPoint {
@@ -310,11 +310,12 @@ impl App {
     /// The interactive element whose marker should stay drawn while text is
     /// selected. Keeping it avoids shifting the text under the pointer.
     pub(crate) fn selected_interactive_element_id(&self) -> Option<ElementId> {
-        let active = self.mode == AppMode::Interactive
+        let active = self.mode == AppMode::Focused
+            || (self.mode == AppMode::CellEdit && !self.editing_explorer())
             || (self.mode == AppMode::TextSelection
                 && self
                     .selection_origin
-                    .is_some_and(|origin| origin.mode == AppMode::Interactive));
+                    .is_some_and(|origin| origin.mode == AppMode::Focused));
         active
             .then(|| {
                 self.interactive_state
@@ -331,12 +332,16 @@ impl App {
 
     fn restore_selection_origin(&mut self, origin: SelectionOrigin, scroll: bool) {
         match origin.mode {
-            AppMode::Interactive => {
+            AppMode::Focused => {
                 // Never an index past the elements there are now.
                 self.interactive_state.current_index = origin
                     .interactive_index
                     .filter(|&index| index < self.interactive_state.elements.len());
-                self.mode = AppMode::Interactive;
+                if self.interactive_state.current_index.is_some() {
+                    self.mode = AppMode::Focused;
+                } else {
+                    self.exit_interactive_mode();
+                }
             }
             AppMode::Normal => {
                 self.interactive_state.exit();
@@ -669,11 +674,11 @@ mod tests {
         );
 
         app.execute_action(Action::CopyTextSelection);
-        assert_eq!(app.mode, AppMode::Interactive);
+        assert_eq!(app.mode, AppMode::Focused);
         assert!(app.text_selection.is_some(), "the copy keeps the selection");
 
         app.execute_action(Action::ExitInteractiveMode);
-        assert_eq!(app.mode, AppMode::Interactive);
+        assert_eq!(app.mode, AppMode::Focused);
         assert!(app.text_selection.is_none(), "Esc clears the selection");
     }
 

@@ -222,7 +222,7 @@ impl App {
     /// pending edits still occupy the ranges recorded here. Writing this
     /// version saves only the checkbox; the in-memory document keeps the
     /// edits and their undo history.
-    fn content_without_pending_edits(&self, content: &str) -> Result<String, String> {
+    pub(super) fn content_without_pending_edits(&self, content: &str) -> Result<String, String> {
         let mut base = content.to_string();
         for edit in self.pending_edits.iter().rev() {
             let range = edit.offset..edit.offset + edit.written.len();
@@ -256,81 +256,43 @@ impl App {
         start..start + body.trim().len()
     }
 
-    /// 0-indexed `[start, end)` source line range of the currently selected
-    /// section (heading line through the line before the next heading at the
-    /// same or higher level), or the whole document when nothing is selected
-    /// or the outline is a popup over all of it: the tables on screen are
-    /// then the whole document's, and are counted from its top.
-    pub(super) fn current_section_line_range(&self) -> (usize, usize) {
-        // Exclusive upper bound in the same 0-indexed line space as
-        // `line_of_offset` (newline count), so start/end/total never disagree.
-        let total = self.line_of_offset(self.document.content.len()) + 1;
-        let Some(idx) = self.shown_heading_index() else {
-            return (0, total);
+    // Bind the draft to a source table and revision. An explorer's display
+    // position may change on every sort and is never a source address.
+    pub(super) fn begin_cell_edit(
+        &mut self,
+        element_index: usize,
+        row: usize,
+        col: usize,
+        cell_value: &str,
+    ) -> Result<(), String> {
+        let range = self.source_cell_range(element_index, row, col)?;
+        let source = self.document.content[range.clone()].to_owned();
+        // The cell found in the file has to be the one on screen. If the
+        // two disagree, refusing is better than editing another cell.
+        let letters = |s: &str| -> String {
+            s.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect()
         };
-        let heading = &self.document.headings[idx];
-        let start = self.line_of_offset(heading.offset);
-        let end = self.document.headings[idx + 1..]
-            .iter()
-            .find(|h| h.level <= heading.level)
-            .map(|h| self.line_of_offset(h.offset))
-            .unwrap_or(total);
-        (start, end)
-    }
-
-    /// Enter cell edit mode for the currently selected table cell
-    pub fn enter_cell_edit_mode(&mut self) -> Result<(), String> {
-        if let Some((headers, rows)) = self.get_current_table_data()
-            && let Some((row, col)) = self.interactive_state.get_table_position()
-        {
-            // Get current cell value
-            let cell_value = if row == 0 {
-                // Header row
-                headers.get(col).cloned().unwrap_or_default()
-            } else {
-                // Data row
-                rows.get(row - 1)
-                    .and_then(|r| r.get(col))
-                    .cloned()
-                    .unwrap_or_default()
-            };
-
-            // Edit the cell as written, so formatting the parser strips from
-            // its text (`**bold**`) survives the edit, and undo can put back
-            // exactly what was there.
-            let table_index = self.calculate_current_table_index()?;
-            let source = crate::tui::edits::table_cell_source(
-                &self.document.content,
-                self.current_section_line_range().0,
-                table_index,
-                row,
-                col,
-            )?;
-            // The cell found in the file has to be the one on screen. If the
-            // two disagree, refusing is better than editing another cell.
-            let letters = |s: &str| -> String {
-                s.chars()
-                    .filter(|c| c.is_alphanumeric())
-                    .flat_map(char::to_lowercase)
-                    .collect()
-            };
-            if letters(&source) != letters(&cell_value) {
-                return Err(
-                    "Could not find this cell in the file, so it cannot be edited safely"
-                        .to_string(),
-                );
-            }
-
-            let editable = source.trim().replace("\\|", "|");
-            self.cell_edit_value = editable.clone();
-            self.cell_edit_original_value = editable;
-            self.cell_edit_original_source = source;
-            self.cell_edit_row = row;
-            self.cell_edit_col = col;
-            self.mode = AppMode::CellEdit;
-            return Ok(());
+        if letters(&source) != letters(cell_value) {
+            return Err(
+                "Could not find this cell in the file, so it cannot be edited safely".to_string(),
+            );
         }
-        Err("No cell selected for editing".to_string())
+
+        let editable = source.trim().replace("\\|", "|");
+        self.cell_edit_value = editable.clone();
+        self.cell_edit_original_value = editable;
+        self.cell_edit_original_source = source;
+        self.cell_edit_row = row;
+        self.cell_edit_col = col;
+        self.mode = AppMode::CellEdit;
+        self.cell_edit_range = range;
+        self.cell_edit_revision = self.document_revision;
+        self.cell_edit_cursor = self.cell_edit_value.len();
+        self.status_message = None;
+        Ok(())
     }
 
     /// Sanitize table cell content to prevent markdown injection
@@ -352,20 +314,10 @@ impl App {
         // Sanitize the cell value to prevent table structure corruption
         let sanitized_value = Self::sanitize_table_cell(&self.cell_edit_value);
 
-        // Calculate the table index for this edit
-        let table_index = self.calculate_current_table_index()?;
-        let section_start_line = self.current_section_line_range().0;
-
-        // The cell has to be the one the editor opened on. The document can
-        // change while the editor is up, and its row and column then name
-        // another cell.
-        let range = crate::tui::edits::table_cell_range(
-            &self.document.content,
-            section_start_line,
-            table_index,
-            self.cell_edit_row,
-            self.cell_edit_col,
-        )?;
+        if self.document_revision != self.cell_edit_revision {
+            return Err("the document changed while it was being edited".into());
+        }
+        let range = self.cell_edit_range.clone();
         if self.document.content[range.clone()] != self.cell_edit_original_source {
             return Err("the cell changed while it was being edited".to_string());
         }
@@ -393,35 +345,61 @@ impl App {
         Ok(())
     }
 
-    /// Calculate the table index (0-based, within the current section) for
-    /// the currently selected table element. Paired with the section start
-    /// line, this unambiguously identifies the table for the file writer.
-    pub(super) fn calculate_current_table_index(&self) -> Result<usize, String> {
-        use crate::parser::content::parse_content;
+    /// Resolve both entry points against the same source scope. The visible
+    /// table number changes as details sections open and close.
+    fn source_cell_range(
+        &self,
+        index: usize,
+        row: usize,
+        col: usize,
+    ) -> Result<std::ops::Range<usize>, String> {
         use crate::parser::output::Block;
-
-        // Get the current section content to find the right table
-        let section_content = self.compute_displayed_section();
-
-        // Parse to find the table block
-        let blocks = parse_content(&section_content, 0);
-
-        // Find the block index of the current table element
-        if let Some(element) = self.interactive_state.current_element() {
-            let block_idx = element.id.block_idx;
-
-            if let Some(Block::Table { .. }) = blocks.get(block_idx) {
-                // Count tables before this one in the section
-                let tables_before_in_section: usize = blocks[..block_idx]
-                    .iter()
-                    .filter(|b| matches!(b, Block::Table { .. }))
-                    .count();
-
-                return Ok(tables_before_in_section);
+        use crate::tui::edits::{details_body, table_cell_range};
+        let missing = || "Could not locate the selected table in the source".to_string();
+        let element = self
+            .interactive_state
+            .elements
+            .get(index)
+            .ok_or_else(missing)?;
+        let ElementType::Table {
+            block_idx,
+            details_child,
+            ..
+        } = element.element_type
+        else {
+            return Err(missing());
+        };
+        let blocks = crate::parser::content::parse_content(&self.compute_displayed_section(), 0);
+        let mut scope = self.current_section_range();
+        let (siblings, position) = match (blocks.get(block_idx), details_child) {
+            (Some(Block::Table { .. }), None) => (&blocks, block_idx),
+            (Some(Block::Details { blocks: nested, .. }), Some(child)) => {
+                let details = |slice: &[Block]| {
+                    slice
+                        .iter()
+                        .filter(|b| matches!(b, Block::Details { .. }))
+                        .count()
+                };
+                let body = details_body(
+                    &self.document.content[scope.clone()],
+                    details(&blocks[..block_idx]),
+                    details(&blocks),
+                )
+                .ok_or_else(missing)?;
+                scope = scope.start + body.start..scope.start + body.end;
+                (nested, child)
             }
+            _ => return Err(missing()),
+        };
+        if !matches!(siblings.get(position), Some(Block::Table { .. })) {
+            return Err(missing());
         }
-
-        Err("Could not locate table".to_string())
+        let ordinal = siblings[..position]
+            .iter()
+            .filter(|b| matches!(b, Block::Table { .. }))
+            .count();
+        let cell = table_cell_range(&self.document.content[scope.clone()], 0, ordinal, row, col)?;
+        Ok(scope.start + cell.start..scope.start + cell.end)
     }
 
     /// Write `content` over the current file, the one place a TUI edit saves.
@@ -488,6 +466,9 @@ impl App {
         self.document = document;
         self.document_revision += 1;
         if same_headings {
+            if self.tools.history_revision == self.document_revision - 1 {
+                self.tools.history_revision = self.document_revision;
+            }
             // Preserve allocations, selection and folds. The heading text and
             // tree shape are unchanged, but source offsets may have moved.
             fn refresh(nodes: &mut [HeadingNode], doc: &Document) {
@@ -634,11 +615,12 @@ mod save_tests {
             .position(|e| matches!(e.element_type, ElementType::Table { .. }))
             .expect("a table in the section");
         app.interactive_state.current_index = Some(table);
-        app.interactive_state.enter_table_mode().unwrap();
-        app.interactive_state.table_move_down(1);
-        app.enter_cell_edit_mode().unwrap();
+        app.activate_interactive_element().unwrap();
+        app.execute_action(Action::InteractiveActivate);
+        assert!(app.editing_explorer());
         app.cell_edit_value = value.to_string();
         app.save_edited_cell().unwrap();
+        app.finish_cell_edit(true);
     }
 
     /// A cell edit moves every heading after it. Sections are cut at heading
@@ -956,9 +938,9 @@ mod save_tests {
         app.select_outline_index(0);
         app.enter_interactive_mode();
         app.interactive_state.current_index = Some(0);
-        app.interactive_state.enter_table_mode().unwrap();
-        app.interactive_state.table_move_down(1);
-        app.enter_cell_edit_mode().unwrap();
+        app.activate_interactive_element().unwrap();
+        app.execute_action(Action::InteractiveActivate);
+        assert!(app.editing_explorer());
         assert!(app.holds_unsaved_work(), "a reload waits for the editor");
 
         // A row appears above the cell all the same.
@@ -1031,15 +1013,14 @@ mod save_tests {
         let (_dir, _path, mut app) = file_app("# A\n\n| a | b |\n|---|---|\n| one | 2 |\n");
         app.select_outline_index(0);
         edit_first_body_cell(&mut app, "x");
-        // As Enter leaves it once the cell is saved.
-        app.mode = AppMode::Interactive;
-        assert!(app.interactive_state.is_in_table_mode());
+        assert!(app.table_open());
 
         app.execute_action(crate::keybindings::Action::Quit);
         assert_eq!(app.mode, AppMode::ConfirmSaveBeforeQuit);
+        app.poll_tools();
         app.execute_action(crate::keybindings::Action::CancelAction);
-        assert_eq!(app.mode, AppMode::Interactive);
-        assert!(app.interactive_state.is_in_table_mode());
+        assert!(app.table_open());
+        assert_eq!(app.tools.inspector.rows[0][0], "x");
     }
 
     /// Creating a file a link named, with edits unsaved: opening it asks

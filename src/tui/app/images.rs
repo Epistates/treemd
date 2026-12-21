@@ -1,50 +1,206 @@
 //! Inline images, mermaid diagrams, and the image viewer.
 
 use super::*;
+use ratatui_image::picker::Picker;
+use std::sync::mpsc;
 
 /// Modal image viewer state.
 #[derive(Default)]
 pub struct ImageModalState {
     pub path: Option<std::path::PathBuf>,
     pub(crate) state: Option<AsyncProtocol>,
-    /// Decoder for a multi-frame GIF, positioned after `stream_index`. One
-    /// canvas rather than every frame, so a long recording stays small.
-    pub(crate) stream: Option<StreamingGif>,
-    pub(crate) stream_index: usize,
-    /// A walk to a frame other than the next, running off the UI thread.
-    pub(crate) seek: Option<std::sync::mpsc::Receiver<ModalSeek>>,
-    /// Bumped by each seek and on close; a walk stops once it is stale.
-    pub(crate) seek_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    player: Option<crate::tui::gif_player::GifPlayer>,
+    loading: Option<mpsc::Receiver<ViewerUpdate>>,
+    animated_only: bool,
+    pending_steps: isize,
     /// One entry per frame; a still image has one, of zero.
     pub frame_delays_ms: Vec<u32>,
     pub frame_index: usize,
     pub last_rendered_frame: Option<usize>,
     pub last_frame_update: Option<Instant>,
+    next_frame: Option<(usize, Instant)>,
     pub animation_paused: bool,
 }
 
-/// A GIF decoder walked to a frame by [`App::modal_frame`]'s seek thread.
-pub(crate) struct ModalSeek {
-    stream: StreamingGif,
-    index: usize,
-    frame: image::DynamicImage,
+enum ViewerUpdate {
+    First(
+        Box<ratatui_image::protocol::StatefulProtocol>,
+        Option<crate::tui::gif_player::GifPlayer>,
+        Vec<u32>,
+    ),
+    Timing(Vec<u32>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ItermAnimationSurface {
-    Modal,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ItermAnimationTarget {
+struct ViewerRequest {
     path: PathBuf,
-    surface: ItermAnimationSurface,
+    picker: Picker,
+    zoom: u16,
+    animated_only: bool,
+    reply: mpsc::SyncSender<ViewerUpdate>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ItermAnimationPlacement {
-    target: ItermAnimationTarget,
-    area: Rect,
+impl ViewerRequest {
+    fn run(self) -> Option<()> {
+        use crate::tui::{
+            gif_player::{GifPlayer, zoom_frame},
+            image_cache::ImageCache,
+        };
+        let mut timing = ImageCache::gif_delays(&self.path)
+            .ok()
+            .into_iter()
+            .flatten();
+        // Two headers distinguish animations from stills. Never wait for the
+        // trailer before handing the first canvas to the renderer.
+        let delays: Vec<_> = timing.by_ref().take(2).collect();
+        let (image, player, delays) = if delays.len() == 2 {
+            let (stream, first) = StreamingGif::open(&self.path).ok()?;
+            let player = GifPlayer::new(stream, self.picker.clone(), self.zoom);
+            (first, Some(player), delays)
+        } else if self.animated_only {
+            return None;
+        } else {
+            (
+                ImageCache::extract_first_frame(&self.path).ok()?,
+                None,
+                vec![0],
+            )
+        };
+        let protocol = self
+            .picker
+            .new_resize_protocol(zoom_frame(image, self.zoom));
+        let animated = player.is_some();
+        self.reply
+            .send(ViewerUpdate::First(Box::new(protocol), player, delays))
+            .ok()?;
+        if animated {
+            // Bounded handoff. Dropping the receiver interrupts a long scan.
+            loop {
+                let batch: Vec<_> = timing.by_ref().take(128).collect();
+                if batch.is_empty() {
+                    break;
+                }
+                self.reply.send(ViewerUpdate::Timing(batch)).ok()?;
+            }
+        }
+        Some(())
+    }
+}
+
+/// One startup worker shared by the gallery and the viewer. Superseded
+/// selections are discarded before opening another file.
+#[derive(Default)]
+pub(super) struct ViewerLoader(Option<mpsc::Sender<ViewerRequest>>);
+
+impl ViewerLoader {
+    fn open(
+        &mut self,
+        path: PathBuf,
+        picker: &Picker,
+        zoom: u16,
+        animated_only: bool,
+    ) -> ImageModalState {
+        let requests = self.0.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::channel::<ViewerRequest>();
+            std::thread::spawn(move || {
+                for request in rx.iter() {
+                    let latest = rx.try_iter().last().unwrap_or(request);
+                    let _ = crate::tui::tty::catch_isolated(|| latest.run());
+                }
+            });
+            tx
+        });
+        let (reply, loading) = mpsc::sync_channel(1);
+        let _ = requests.send(ViewerRequest {
+            path: path.clone(),
+            picker: picker.clone(),
+            zoom,
+            animated_only,
+            reply,
+        });
+        ImageModalState {
+            path: Some(path),
+            loading: Some(loading),
+            animated_only,
+            ..Default::default()
+        }
+    }
+}
+
+impl ImageModalState {
+    pub(crate) fn is_loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
+    fn poll_load(&mut self, worker: &ImageWorker) -> bool {
+        let Some(rx) = &self.loading else {
+            return false;
+        };
+        let mut changed = false;
+        for _ in 0..4 {
+            match rx.try_recv() {
+                Ok(ViewerUpdate::First(protocol, player, delays)) => {
+                    self.state = Some(worker.wrap(*protocol));
+                    self.player = player;
+                    self.frame_delays_ms = delays;
+                    self.last_rendered_frame = Some(0);
+                    changed = true;
+                }
+                Ok(ViewerUpdate::Timing(batch)) => self.frame_delays_ms.extend(batch),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.loading = None;
+                    if !self.frame_delays_ms.is_empty() {
+                        self.frame_index = (self.frame_index as isize)
+                            .saturating_add(self.pending_steps)
+                            .rem_euclid(self.frame_delays_ms.len() as isize)
+                            as usize;
+                    }
+                    self.pending_steps = 0;
+                    return true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn step(&mut self, direction: isize) {
+        self.animation_paused = true;
+        self.next_frame = None;
+        let requested = (self.frame_index as isize).saturating_add(direction);
+        // Step immediately within the known prefix. Wrapping backwards from
+        // frame zero needs the final count, so remember those keys.
+        if self.is_loading()
+            && (self.pending_steps != 0
+                || !(0..self.frame_delays_ms.len() as isize).contains(&requested))
+        {
+            self.pending_steps = self.pending_steps.saturating_add(direction);
+        } else if !self.frame_delays_ms.is_empty() {
+            self.frame_index = requested.rem_euclid(self.frame_delays_ms.len() as isize) as usize;
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct GalleryPreview {
+    key: Option<(PathBuf, FileStamp, u16)>,
+    pub(crate) viewer: ImageModalState,
+}
+
+/// Keep the GIF clock independent of render time. When an encode runs
+/// late, composite intervening deltas but encode only the next visible frame.
+/// Bound catch-up after a long suspend or a very slow terminal.
+fn next_gif_frame(delays: &[u32], index: usize, start: Instant, now: Instant) -> (usize, Instant) {
+    let delay = |i: usize| Duration::from_millis(delays[i].into());
+    let mut deadline = start + delay(index);
+    let mut next = (index + 1) % delays.len();
+    for _ in 0..8 {
+        if deadline + delay(next) > now {
+            return (next, deadline);
+        }
+        deadline += delay(next);
+        next = (next + 1) % delays.len();
+    }
+    (next, deadline.max(now))
 }
 
 impl App {
@@ -66,9 +222,7 @@ impl App {
         // query crossterm times out without leaving a reader behind, and
         // keeps any keys it reads for the event loop. Fixed upstream in
         // ratatui-image 12, which polls instead.
-        if crossterm::cursor::position().is_err() {
-            return Some(Picker::halfblocks());
-        }
+        let cursor_available = crossterm::cursor::position().is_ok();
         // Inside tmux that answer comes from tmux itself. The probe goes on
         // to the terminal tmux runs in, and a session with none attached (a
         // script, a detached session) never answers, with the same result.
@@ -82,22 +236,26 @@ impl App {
             kitty_compression: true,
             ..Default::default()
         };
-        let mut picker = match Picker::from_query_stdio_with_options(options) {
-            Ok(picker) => {
-                let font_size = picker.font_size();
-                // Reject malformed or implausible terminal responses before
-                // they can become enormous image allocations.
-                if font_size.width < 4
-                    || font_size.height < 4
-                    || font_size.width > 128
-                    || font_size.height > 256
-                {
-                    Picker::halfblocks()
-                } else {
-                    picker
+        let mut picker = if !cursor_available {
+            Picker::halfblocks()
+        } else {
+            match Picker::from_query_stdio_with_options(options) {
+                Ok(picker) => {
+                    let font_size = picker.font_size();
+                    // Reject malformed or implausible terminal responses before
+                    // they can become enormous image allocations.
+                    if font_size.width < 4
+                        || font_size.height < 4
+                        || font_size.width > 128
+                        || font_size.height > 256
+                    {
+                        Picker::halfblocks()
+                    } else {
+                        picker
+                    }
                 }
+                Err(_) => Picker::halfblocks(),
             }
-            Err(_) => Picker::halfblocks(),
         };
 
         // iTerm2 3.6 answers the Kitty capability probe, but its Kitty
@@ -161,13 +319,6 @@ impl App {
         lc_terminal: Option<&str>,
     ) -> bool {
         term_program == Some("iTerm.app") || lc_terminal == Some("iTerm2")
-    }
-
-    pub(super) fn can_use_native_iterm_animation(&self) -> bool {
-        self.images_enabled
-            && !self.iterm_animation_failed
-            && Self::is_iterm2_terminal()
-            && !Self::in_multiplexer(self.picker.as_ref())
     }
 
     /// Populate the image protocol cache from indexed interactive elements.
@@ -234,7 +385,12 @@ impl App {
     pub(super) fn receive_decoded_image(&mut self, decoded: DecodedStill) {
         const IMAGE_CACHE_LIMIT: usize = 32;
 
-        let DecodedStill { path, stamp, image } = decoded;
+        let DecodedStill {
+            path,
+            stamp,
+            image,
+            thumbnail,
+        } = decoded;
         // Asked for again since, for a newer file; that answer is to come.
         if self.image_decoding.get(&path) != Some(&stamp) {
             return;
@@ -251,6 +407,7 @@ impl App {
                 return;
             }
             Some(Err(_)) => {
+                self.thumbnails.remove(&path);
                 self.image_failures.insert(path, stamp);
                 // It is not going to be drawn, so its rows are given back.
                 self.pictures_stale = true;
@@ -265,6 +422,9 @@ impl App {
         let protocol = worker.wrap(picker.new_resize_protocol(image));
         self.image_protocol_cache.shift_remove(&path);
         self.image_protocol_cache.insert(path.clone(), protocol);
+        if let Some(thumb) = thumbnail {
+            self.thumbnails.insert(path.clone(), thumb);
+        }
         self.image_stamps.insert(path, stamp);
 
         // Evict the least recently used entry when over capacity, but never
@@ -280,127 +440,14 @@ impl App {
                 break;
             };
             if let Some((evicted, _)) = self.image_protocol_cache.shift_remove_index(oldest) {
+                self.thumbnails.remove(&evicted);
                 self.image_stamps.remove(&evicted);
             }
         }
     }
 
-    /// Synchronize native GIF playback with the open image viewer.
-    ///
-    /// Merely selecting an embedded GIF is intentionally a first-frame still.
-    /// Playback begins only after the user opens the image viewer.
-    pub(crate) fn sync_native_animation_activation(&mut self) -> bool {
-        // iTerm2 animates the original GIF without clearing between frames.
-        // Avoid this direct-output path inside ordinary tmux sessions, where
-        // passthrough wrapping varies by configuration.
-        let use_native_iterm = self.can_use_native_iterm_animation();
-
-        // The whole file is written to the terminal on the UI thread, and
-        // again whenever the image moves. Past this size that is a freeze,
-        // over ssh especially, so a larger GIF plays through the streaming
-        // decoder like any other.
-        const MAX_NATIVE_GIF_BYTES: u64 = 16 * 1024 * 1024;
-        let native_target = if use_native_iterm
-            && self.is_image_modal_open()
-            && !self.image_modal.animation_paused
-            && self.image_modal_frame_count() > 1
-            && self
-                .image_modal
-                .path
-                .as_ref()
-                .and_then(|path| std::fs::metadata(path).ok())
-                .is_some_and(|meta| meta.len() <= MAX_NATIVE_GIF_BYTES)
-        {
-            self.image_modal
-                .path
-                .as_ref()
-                .map(|path| ItermAnimationTarget {
-                    path: path.clone(),
-                    surface: ItermAnimationSurface::Modal,
-                })
-        } else {
-            None
-        };
-
-        let target_changed = self.iterm_animation_target != native_target;
-        if target_changed {
-            self.iterm_animation_target = native_target;
-            self.iterm_animation_staged = None;
-            self.iterm_animation_sent = None;
-        }
-
-        target_changed
-    }
-
-    /// Reset layout information before a Ratatui frame computes image areas.
-    pub(crate) fn prepare_iterm_animation_frame(&mut self) {
-        self.iterm_animation_staged = None;
-    }
-
-    /// Record the exact cell rectangle where a native GIF should be anchored.
-    pub(crate) fn stage_iterm_animation(
-        &mut self,
-        path: &std::path::Path,
-        surface: ItermAnimationSurface,
-        area: Rect,
-    ) {
-        let Some(target) = self.iterm_animation_target.as_ref() else {
-            return;
-        };
-        if target.path == path && target.surface == surface && !area.is_empty() {
-            self.iterm_animation_staged = Some(ItermAnimationPlacement {
-                target: target.clone(),
-                area,
-            });
-        }
-    }
-
-    /// Transfer a staged GIF after Ratatui has flushed its frame.
-    pub(crate) fn transmit_staged_iterm_animation<W: Write>(
-        &mut self,
-        writer: &mut W,
-    ) -> io::Result<bool> {
-        let Some(placement) = self.iterm_animation_staged.clone() else {
-            return Ok(false);
-        };
-        if self.iterm_animation_sent.as_ref() == Some(&placement) {
-            return Ok(false);
-        }
-
-        iterm_animation::transmit_gif(writer, &placement.target.path, placement.area)?;
-        self.iterm_animation_sent = Some(placement);
-        // Native playback begins at the first frame when FileEnd is received.
-        // Start the lightweight UI counter from the same point.
-        self.image_modal.frame_index = 0;
-        self.image_modal.last_frame_update = Some(Instant::now());
-        Ok(true)
-    }
-
-    pub(crate) fn disable_iterm_animation(&mut self, error: &io::Error) {
-        self.iterm_animation_failed = true;
-        self.iterm_animation_target = None;
-        self.iterm_animation_staged = None;
-        self.iterm_animation_sent = None;
-        self.image_modal.animation_paused = true;
-        self.image_modal.frame_index = 0;
-        self.status_message = Some(format!(
-            "⚠ Native iTerm GIF playback failed; showing a still frame: {error}"
-        ));
-        self.status_message_time = None;
-    }
-
-    pub(crate) fn has_native_iterm_modal_animation(&self) -> bool {
-        self.iterm_animation_target
-            .as_ref()
-            .is_some_and(|target| target.surface == ItermAnimationSurface::Modal)
-    }
-
     pub(crate) fn image_modal_frame_count(&self) -> usize {
         self.image_modal.frame_delays_ms.len()
-    }
-
-    pub(super) fn image_modal_frame_delay_ms(&self, index: usize) -> Option<u32> {
-        self.image_modal.frame_delays_ms.get(index).copied()
     }
 
     /// Render a mermaid diagram and cache the result as a StatefulProtocol.
@@ -533,100 +580,120 @@ impl App {
 
     /// Open image modal for a given image path
     pub fn open_image_modal(&mut self, image_src: &str) {
-        // Skip if images are disabled
+        self.open_image_viewer(image_src, false);
+    }
+
+    /// An activated animation goes straight to playback. Detect it by its
+    /// content so extensionless downloads and single-frame GIFs work too.
+    pub(super) fn open_image_viewer(&mut self, image_src: &str, animated_only: bool) {
         if !self.images_enabled {
             return;
         }
 
-        use crate::tui::image_cache::ImageCache;
-
-        let Ok(path) = self.resolve_image_path(image_src) else {
+        let (Ok(path), Some(picker), Some(_)) = (
+            self.resolve_image_path(image_src),
+            &self.picker,
+            &self.image_worker,
+        ) else {
             return;
         };
-
-        // A GIF keeps its delays and a streaming decoder, never every frame:
-        // a screen recording expands to gigabytes of RGBA. Frames are decoded
-        // as playback reaches them, and iTerm2 is sent the original file.
-        let delays = ImageCache::extract_gif_frame_delays(&path)
-            .ok()
-            .filter(|delays| delays.len() > 1);
-        let (first_frame, stream, delays) = match delays {
-            Some(delays) => match StreamingGif::open(&path) {
-                Ok((stream, first)) => (first, Some(stream), delays),
-                Err(_) => return,
-            },
-            None => match ImageCache::extract_first_frame(&path) {
-                Ok(still) => (still, None, vec![0]),
-                Err(_) => return,
-            },
-        };
-
-        self.cancel_modal_seek();
-        let (Some(picker), Some(worker)) = (&mut self.picker, &self.image_worker) else {
-            return;
-        };
-        let initial_protocol = picker.new_resize_protocol(first_frame);
-        self.image_modal.path = Some(path);
-        self.image_modal.state = Some(worker.wrap(initial_protocol));
-        self.image_modal.stream = stream;
-        self.image_modal.stream_index = 0;
-        self.image_modal.frame_delays_ms = delays;
-        self.image_modal.frame_index = 0;
-        self.image_modal.last_rendered_frame = Some(0);
-        self.image_modal.last_frame_update = Some(Instant::now());
+        // Reuse a running unzoomed preview, including its decoder and clock.
+        if !animated_only
+            && self.tools.inspector.zoom == 0
+            && self.gallery_preview.viewer.path.as_ref() == Some(&path)
+            && (self.gallery_preview.viewer.is_loading()
+                || self.gallery_preview.viewer.state.is_some())
+        {
+            self.image_modal = std::mem::take(&mut self.gallery_preview.viewer);
+            self.gallery_preview.key = None;
+        } else {
+            self.gallery_preview = Default::default();
+            self.image_modal = self.viewer_loader.open(path, picker, 0, animated_only);
+        }
     }
 
-    /// Close the image modal
+    fn selected_gallery_image(&self) -> Option<(PathBuf, FileStamp, u16)> {
+        if !self.images_enabled
+            || self.is_image_modal_open()
+            || self.mode != AppMode::CommandPalette
+            || self.tools.active != Tool::Inspect(Panel::Gallery)
+        {
+            return None;
+        }
+        let i = *self
+            .command_palette
+            .filtered
+            .get(self.command_palette.selected)?;
+        let ElementType::Image { src, .. } = &self.interactive_state.elements.get(i)?.element_type
+        else {
+            return None;
+        };
+        let path = self.resolve_image_path(src).ok()?;
+        let stamp = *self.image_stamps.get(&path)?;
+        Some((path, stamp, self.tools.inspector.zoom))
+    }
+
+    fn sync_gallery_preview(&mut self) -> bool {
+        let wanted = self.selected_gallery_image();
+        if self.gallery_preview.key == wanted {
+            return false;
+        }
+        self.gallery_preview.key = wanted.clone();
+        self.gallery_preview.viewer = match (wanted, &self.picker) {
+            (Some((path, _, zoom)), Some(picker)) => {
+                self.viewer_loader.open(path, picker, zoom, false)
+            }
+            _ => Default::default(),
+        };
+        true
+    }
+
+    fn poll_viewers(&mut self) -> bool {
+        let Some(worker) = &self.image_worker else {
+            return false;
+        };
+        let mut changed = self.image_modal.poll_load(worker);
+        if changed {
+            if self.image_modal.state.is_none() {
+                let activated = self.image_modal.animated_only;
+                self.close_image_modal();
+                if activated {
+                    let _ = self.inspect_focused_widget(Panel::Gallery);
+                } else {
+                    self.tools.message = Some("Image unavailable".into());
+                }
+            } else if self.image_modal.animated_only {
+                self.image_modal.animated_only = false;
+                self.exit_interactive_mode();
+            }
+        }
+        changed |= self.sync_gallery_preview();
+        if let Some(worker) = &self.image_worker {
+            changed |= self.gallery_preview.viewer.poll_load(worker);
+        }
+        changed
+    }
+
+    /// Dropping the player cancels pending work without joining the decoder on the UI thread.
     pub fn close_image_modal(&mut self) {
-        self.cancel_modal_seek();
-        self.image_modal.path = None;
-        self.image_modal.state = None;
-        self.image_modal.stream = None;
-        self.image_modal.stream_index = 0;
-        self.image_modal.frame_delays_ms.clear();
-        self.image_modal.frame_index = 0;
-        self.image_modal.last_rendered_frame = None;
-        self.image_modal.last_frame_update = None;
-        self.image_modal.animation_paused = false;
+        self.image_modal = ImageModalState::default();
     }
 
     /// Go to previous frame in GIF animation
     pub fn modal_prev_frame(&mut self) {
-        let len = self.image_modal_frame_count();
-        if len == 0 {
-            return;
-        }
-        // Pause animation when manually stepping
-        self.image_modal.animation_paused = true;
-        self.image_modal.frame_index = (self.image_modal.frame_index + len - 1) % len;
-        self.replace_current_modal_frame();
+        self.image_modal.step(-1);
     }
 
     /// Go to next frame in GIF animation
     pub fn modal_next_frame(&mut self) {
-        let len = self.image_modal_frame_count();
-        if len == 0 {
-            return;
-        }
-        // Pause animation when manually stepping
-        self.image_modal.animation_paused = true;
-        self.image_modal.frame_index = (self.image_modal.frame_index + 1) % len;
-        self.replace_current_modal_frame();
+        self.image_modal.step(1);
     }
 
     /// Toggle animation play/pause
     pub fn modal_toggle_animation(&mut self) {
-        let was_native_iterm = self.has_native_iterm_modal_animation();
         self.image_modal.animation_paused = !self.image_modal.animation_paused;
 
-        if self.image_modal.animation_paused && was_native_iterm {
-            // The terminal-owned animation is cleared on the next update.
-            // Prepare the corresponding still frame for paused display.
-            self.replace_current_modal_frame();
-        } else if !self.image_modal.animation_paused {
-            // Reset the timer when resuming
-            self.image_modal.last_frame_update = Some(Instant::now());
-        }
+        self.image_modal.next_frame = None;
     }
 
     /// Check if image modal is open
@@ -634,140 +701,73 @@ impl App {
         self.image_modal.path.is_some()
     }
 
-    /// The modal's frame at `frame_index`, from its streaming decoder.
-    ///
-    /// Playback asks for the frame after the last one, which is one decode.
-    /// Any other frame means walking the GIF from its start, which for a long
-    /// recording took tens of seconds on the UI thread, with every key
-    /// waiting behind it. That walk runs on its own thread instead, and
-    /// returns `None` here; [`Self::process_modal_seek`] shows the frame when
-    /// it arrives, and playback carries on from there one frame at a time.
-    pub(super) fn modal_frame(&mut self) -> Option<image::DynamicImage> {
-        use std::sync::atomic::Ordering;
-
-        let modal = &mut self.image_modal;
-        let target = modal.frame_index;
-        let len = modal.frame_delays_ms.len().max(1);
-        if let Some(stream) = modal.stream.as_mut()
-            && target == (modal.stream_index + 1) % len
-        {
-            let frame = stream.next_frame_looping().ok()?;
-            modal.stream_index = target;
-            return Some(frame);
-        }
-
-        let path = modal.path.clone()?;
-        let generation = modal.seek_generation.fetch_add(1, Ordering::Relaxed) + 1;
-        let current = std::sync::Arc::clone(&modal.seek_generation);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        modal.seek = Some(receiver);
-        modal.stream = None;
-        std::thread::spawn(move || {
-            let _ = crate::tui::tty::catch_isolated(|| -> Option<()> {
-                let (mut stream, mut frame) = StreamingGif::open(&path).ok()?;
-                for _ in 0..target {
-                    if current.load(Ordering::Relaxed) != generation {
-                        return None;
-                    }
-                    frame = stream.next_frame_looping().ok()?;
-                }
-                sender
-                    .send(ModalSeek {
-                        stream,
-                        index: target,
-                        frame,
-                    })
-                    .ok()
-            });
-        });
-        None
-    }
-
-    /// Stop any walk in progress; its frame is no longer wanted.
-    pub(super) fn cancel_modal_seek(&mut self) {
-        self.image_modal
-            .seek_generation
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.image_modal.seek = None;
-    }
-
-    /// Show the frame a seek walked to, once it arrives. Returns whether one
-    /// did.
-    pub(super) fn process_modal_seek(&mut self) -> bool {
-        use std::sync::mpsc::TryRecvError;
-
-        let Some(receiver) = &self.image_modal.seek else {
-            return false;
-        };
-        let seek = match receiver.try_recv() {
-            Ok(seek) => seek,
-            Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => {
-                self.image_modal.seek = None;
-                return false;
-            }
-        };
-        self.image_modal.seek = None;
-        self.image_modal.stream = Some(seek.stream);
-        self.image_modal.stream_index = seek.index;
-        self.show_modal_frame(seek.frame, seek.index);
-        true
-    }
-
-    pub(super) fn replace_current_modal_frame(&mut self) {
-        let Some(image) = self.modal_frame() else {
-            return;
-        };
-        self.show_modal_frame(image, self.image_modal.frame_index);
-    }
-
-    pub(super) fn show_modal_frame(&mut self, image: image::DynamicImage, index: usize) {
-        let Some(picker) = self.picker.as_ref() else {
-            return;
-        };
-        let replacement = picker.new_resize_protocol(image);
-        if let Some(state) = self.image_modal.state.as_mut() {
-            state.replace_protocol(replacement);
-            self.image_modal.last_rendered_frame = Some(index);
-        }
-    }
-
-    /// Advance modal GIF state in the update loop, never from the view.
+    /// Present only completed frames. Schedule the next encode immediately,
+    /// while the current frame is visible. A manual step bypasses the clock.
     pub(crate) fn advance_modal_animation(&mut self) -> bool {
-        if !self.is_image_modal_open()
-            || self.image_modal.animation_paused
-            || self.image_modal_frame_count() <= 1
-            || self.image_modal.seek.is_some()
+        let modal = if self.is_image_modal_open() {
+            &mut self.image_modal
+        } else {
+            &mut self.gallery_preview.viewer
+        };
+        if modal.frame_delays_ms.len() <= 1 {
+            return false;
+        }
+        let Some(state) = &mut modal.state else {
+            return false;
+        };
+        if state.has_in_flight_work() || !state.has_completed_frame() {
+            return false;
+        }
+        let size = state.frame_size();
+        if size.width == 0 || size.height == 0 {
+            return false;
+        }
+        let now = Instant::now();
+        let seeking = modal.last_rendered_frame != Some(modal.frame_index);
+        if modal.animation_paused && !seeking {
+            if let Some(player) = &mut modal.player {
+                player.cancel();
+            }
+            return false;
+        }
+        // Don't loop from a temporary end of the timing index.
+        if !seeking
+            && modal.loading.is_some()
+            && modal.frame_index + 1 == modal.frame_delays_ms.len()
         {
             return false;
         }
-
-        let native_iterm = self.has_native_iterm_modal_animation();
-        if !native_iterm {
-            let Some(state) = self.image_modal.state.as_ref() else {
-                return false;
-            };
-            if state.has_in_flight_work() || !state.has_completed_frame() {
-                return false;
+        let (index, deadline) = if seeking {
+            (modal.frame_index, now)
+        } else {
+            *modal.next_frame.get_or_insert_with(|| {
+                next_gif_frame(&modal.frame_delays_ms, modal.frame_index, now, now)
+            })
+        };
+        let Some(player) = &mut modal.player else {
+            return false;
+        };
+        match player.poll(index, size, seeking || now >= deadline) {
+            Ok(Some(frame)) => state.present(frame),
+            Ok(None) => return false,
+            Err(()) => {
+                modal.player = None;
+                modal.animation_paused = true;
+                modal.frame_index = modal.last_rendered_frame.unwrap_or(0);
+                self.status_message = Some("GIF playback failed".into());
+                return true;
             }
         }
-
-        let Some(last_update) = self.image_modal.last_frame_update else {
-            return false;
-        };
-        let Some(delay_ms) = self.image_modal_frame_delay_ms(self.image_modal.frame_index) else {
-            return false;
-        };
-        let delay = Duration::from_millis(delay_ms.into());
-        if last_update.elapsed() < delay {
-            return false;
+        modal.last_rendered_frame = Some(index);
+        modal.frame_index = index;
+        modal.last_frame_update = Some(now);
+        modal.next_frame = (!modal.animation_paused)
+            .then(|| next_gif_frame(&modal.frame_delays_ms, index, deadline, now));
+        if modal.loading.is_some() && modal.next_frame.is_some_and(|(next, _)| next <= index) {
+            modal.next_frame = None;
         }
-
-        self.image_modal.frame_index =
-            (self.image_modal.frame_index + 1) % self.image_modal_frame_count();
-        self.image_modal.last_frame_update = Some(Instant::now());
-        if !native_iterm {
-            self.replace_current_modal_frame();
+        if let Some((next, _)) = modal.next_frame {
+            let _ = player.poll(next, size, false);
         }
         true
     }
@@ -781,7 +781,9 @@ impl App {
         let diagrams_arrived = self.process_mermaid_results();
         #[cfg(not(all(feature = "mermaid", unix)))]
         let diagrams_arrived = false;
-        let diagrams_arrived = self.process_modal_seek() | diagrams_arrived;
+        let downloaded = self.downloads.drain();
+        self.pictures_stale |= downloaded;
+        let diagrams_arrived = diagrams_arrived || downloaded;
 
         let Some(worker) = &self.image_worker else {
             return diagrams_arrived;
@@ -796,23 +798,20 @@ impl App {
             return diagrams_arrived;
         };
         let results = worker.drain();
-        let had_results = diagrams_arrived || images_arrived || !results.is_empty();
+        let had_results =
+            self.poll_viewers() || diagrams_arrived || images_arrived || !results.is_empty();
 
         for result in results {
             let mut result = Some(result);
             let mut error = None;
 
-            if self
-                .image_modal
-                .state
-                .as_ref()
-                .is_some_and(|state| state.matches(result.as_ref().expect("result is present")))
-            {
-                error = self
-                    .image_modal
-                    .state
-                    .as_mut()
-                    .and_then(|state| state.update(result.take().expect("result is present")));
+            for viewer in [&mut self.image_modal, &mut self.gallery_preview.viewer] {
+                if let Some(state) = &mut viewer.state
+                    && result.as_ref().is_some_and(|r| state.matches(r))
+                {
+                    error = state.update(result.take().expect("matched viewer"));
+                    break;
+                }
             }
 
             if result.is_some()
@@ -834,7 +833,10 @@ impl App {
     }
 
     pub fn has_pending_image_work(&self) -> bool {
-        if self.image_modal.seek.is_some() {
+        if self.downloads.pending()
+            || self.gallery_preview.viewer.is_loading()
+            || self.image_modal.is_loading()
+        {
             return true;
         }
         #[cfg(all(feature = "mermaid", unix))]
@@ -850,23 +852,29 @@ impl App {
     /// Returns None if not animating, Some(Duration) otherwise.
     /// Used by the event loop to optimize poll timeout for smooth animation.
     pub fn time_until_next_frame(&self) -> Option<std::time::Duration> {
-        // iTerm2 handles pixels internally, but the UI still follows the GIF's
-        // frame delays so its progress counter remains useful.
-        if !self.is_image_modal_open()
-            || self.image_modal_frame_count() <= 1
-            || self.image_modal.animation_paused
-        {
+        let modal = if self.is_image_modal_open() {
+            &self.image_modal
+        } else {
+            &self.gallery_preview.viewer
+        };
+        if modal.frame_delays_ms.len() <= 1 {
             return None;
         }
-        self.image_modal.last_frame_update.and_then(|last_update| {
-            let frame_delay = std::time::Duration::from_millis(u64::from(
-                self.image_modal_frame_delay_ms(self.image_modal.frame_index)?,
-            ));
-            Some(
-                frame_delay
-                    .saturating_sub(last_update.elapsed())
-                    .max(std::time::Duration::from_millis(1)),
-            )
+        modal.player.as_ref()?;
+        if modal.last_rendered_frame != Some(modal.frame_index) {
+            return Some(Duration::from_millis(5));
+        }
+        if modal.animation_paused {
+            return None;
+        }
+        let remaining = modal
+            .next_frame?
+            .1
+            .saturating_duration_since(Instant::now());
+        Some(if remaining.is_zero() {
+            Duration::from_millis(5)
+        } else {
+            remaining
         })
     }
 
@@ -885,6 +893,12 @@ impl App {
     /// - `../assets/logo.png` → `/assets/logo.png`
     /// - `/etc/hosts` → `/etc/hosts`
     pub fn resolve_image_path(&self, src: &str) -> Result<std::path::PathBuf, String> {
+        if crate::tui::downloads::is_url(src) {
+            return self
+                .downloads
+                .path(src)
+                .ok_or_else(|| "Remote image is unavailable".into());
+        }
         // A document fetched from the web names its images relative to where
         // it came from, not to this machine. Resolved locally, a remote page
         // could display any image file on disk by its absolute path.
@@ -928,8 +942,7 @@ impl App {
 mod image_picker_tests {
     use super::*;
 
-    /// tmux, zellij and screen each make the iTerm2 override and native
-    /// iTerm playback unsafe.
+    /// Do not force the iTerm2 protocol inside a multiplexer.
     #[test]
     fn multiplexers_are_recognized() {
         let only = |set: &'static str| move |name: &str| name == set;
@@ -954,6 +967,47 @@ mod image_picker_tests {
 #[cfg(test)]
 mod image_modal_tests {
     use super::*;
+
+    #[test]
+    fn only_opted_in_images_are_requested_and_completed_pictures_are_drawn() {
+        use std::time::Duration;
+        let url = "https://example.invalid/logo";
+        let text =
+            format!("# Gallery\n\n<img src='{url}'>\n\n![failed](https://example.invalid/missing)");
+        let mut app = App::new(
+            crate::parser::parse_markdown(&text),
+            "test.md".into(),
+            "test.md".into(),
+            Config::default(),
+            ColorMode::Rgb,
+            false,
+        );
+        app.downloads = crate::tui::downloads::Downloads::fixture();
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.image_worker = Some(ImageWorker::new());
+        app.images_enabled = true;
+        app.select_outline_index(0);
+        app.reindex_interactive_elements();
+        assert!(!app.downloads.pending());
+        app.config.images.fetch_remote = true;
+        app.images_enabled = false;
+        app.reindex_interactive_elements();
+        assert!(!app.downloads.pending());
+        app.images_enabled = true;
+        app.reindex_interactive_elements();
+        assert!(app.downloads.pending());
+        let end = Instant::now() + Duration::from_secs(5);
+        while app.downloads.pending() {
+            assert!(Instant::now() < end);
+            app.process_image_results();
+            app.reindex_if_pictures_changed();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        settle_images(&mut app);
+        assert!(app.pictures.shows(url));
+        assert!(!app.pictures.shows("https://example.invalid/missing"));
+        assert_eq!(app.image_protocol_cache.len(), 1);
+    }
 
     /// The cache held 32 images and evicted the oldest as it decoded each
     /// new one, so in a section with more, the first ones were evicted by
@@ -998,6 +1052,43 @@ mod image_modal_tests {
             app.process_image_results();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn gallery_uses_the_worker_preview_and_returns_from_full_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("local.png");
+        image::RgbaImage::from_pixel(12, 8, image::Rgba([45, 140, 200, 255]))
+            .save(&file)
+            .unwrap();
+        let mut app = App::new(
+            crate::parser::parse_markdown(
+                "# Local\n\n![small](local.png)\n\n![missing](https://example.invalid/remote.png)",
+            ),
+            "index.md".into(),
+            root.join("index.md"),
+            Config::default(),
+            ColorMode::Rgb,
+            false,
+        );
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.image_worker = Some(ImageWorker::new());
+        app.images_enabled = true;
+        app.open_tool(Tool::Inspect(Panel::Gallery), String::new());
+        settle_images(&mut app);
+        assert_eq!(app.thumbnails.len(), 1);
+        assert_eq!(app.thumbnails[&file].size, (12, 8));
+        app.inspector_key(KeyCode::Right, KeyModifiers::NONE);
+        assert_eq!(app.tools.inspector.zoom, 1);
+        app.execute_selected_command();
+        assert!(app.is_image_modal_open());
+        app.close_image_modal();
+        assert_eq!(app.tools.active, Tool::Inspect(Panel::Gallery));
+        app.command_palette_next();
+        app.execute_selected_command();
+        assert!(!app.is_image_modal_open());
+        assert_eq!(app.thumbnails.len(), 1);
     }
 
     /// Images are decoded on the image worker, so entering a section with
@@ -1142,20 +1233,208 @@ mod image_modal_tests {
         assert_eq!(row("last"), row("bad") + 2);
     }
 
+    #[test]
+    #[ignore = "local playback profiling with assets/demo.gif"]
+    fn gif_playback_probe() {
+        use ratatui_image::picker::{Picker, ProtocolType};
+        for kind in [
+            ProtocolType::Halfblocks,
+            ProtocolType::Kitty,
+            ProtocolType::Sixel,
+            ProtocolType::Iterm2,
+        ] {
+            let mut app = App::new(
+                crate::parser::parse_markdown("# Bench\n"),
+                "fixture.md".into(),
+                std::env::current_dir().unwrap().join("fixture.md"),
+                Config::default(),
+                ColorMode::Rgb,
+                false,
+            );
+            let mut picker = Picker::halfblocks();
+            picker.set_protocol_type(kind);
+            app.picker = Some(picker);
+            app.image_worker = Some(ImageWorker::new());
+            app.images_enabled = true;
+            app.open_image_modal("assets/demo.gif");
+            assert!(app.is_image_modal_open());
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+            let start = Instant::now();
+            let mut draws = 0;
+            let mut shown = None;
+            let mut count = 0;
+            let mut work = vec![];
+            while start.elapsed() < Duration::from_secs(3) {
+                let tick = Instant::now();
+                let changed = app.process_image_results() | app.advance_modal_animation();
+                if draws == 0 || changed {
+                    terminal
+                        .draw(|f| crate::tui::ui::render(f, &mut app))
+                        .unwrap();
+                    draws += 1;
+                    if let Some(state) = &app.image_modal.state
+                        && state.has_completed_frame()
+                        && !state.has_in_flight_work()
+                        && shown != app.image_modal.last_rendered_frame
+                    {
+                        count += 1;
+                        shown = app.image_modal.last_rendered_frame;
+                    }
+                }
+                work.push(tick.elapsed());
+                let mut wait = app
+                    .time_until_next_frame()
+                    .unwrap_or(Duration::from_millis(100));
+                if app.has_pending_image_work() {
+                    wait = wait.min(crate::tui::image_cache::IMAGE_WORK_POLL_INTERVAL)
+                }
+                std::thread::sleep(wait);
+            }
+            work.sort();
+            eprintln!(
+                "{kind:?} frames={count} index={shown:?} draws={draws} polls={} p95={:?} max={:?}",
+                work.len(),
+                work[work.len() * 95 / 100],
+                work.last()
+            );
+        }
+    }
+
+    /// Check the actual terminal payload, not just the frame counter. An
+    /// extensionless file exercises the same route as a cached download.
+    #[test]
+    fn activating_an_animation_and_browsing_it_send_changing_full_size_pixels() {
+        use base64::Engine;
+        use ratatui_image::picker::{Picker, ProtocolType};
+        let gif = striped_gif(480, 320);
+        // The document and GIF share a directory. A Windows separator
+        // before the temporary file's leading dot is a Markdown escape.
+        let name = gif.path().file_name().unwrap().to_str().unwrap();
+        let source = format!("# Demo\n\n![clip]({name})");
+        let mut app = App::new(
+            crate::parser::parse_markdown(&source),
+            "test.md".into(),
+            gif.path().with_file_name("test.md"),
+            Config::default(),
+            ColorMode::Rgb,
+            false,
+        );
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Iterm2);
+        app.picker = Some(picker);
+        app.image_worker = Some(ImageWorker::new());
+        app.images_enabled = true;
+        app.enter_interactive_mode();
+        app.activate_interactive_element().unwrap();
+        assert!(app.is_image_modal_open());
+        assert!(app.image_modal.is_loading());
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        let mut check = |app: &mut App| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            for channel in 0..2 {
+                loop {
+                    assert!(Instant::now() < deadline, "no image for color {channel}");
+                    app.process_image_results();
+                    app.advance_modal_animation();
+                    terminal.draw(|f| crate::tui::ui::render(f, app)).unwrap();
+                    let viewer = if app.is_image_modal_open() {
+                        &app.image_modal
+                    } else {
+                        &app.gallery_preview.viewer
+                    };
+                    if viewer.last_rendered_frame == Some(channel)
+                        && viewer
+                            .state
+                            .as_ref()
+                            .is_some_and(|s| s.has_completed_frame())
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let data = terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .filter_map(|cell| cell.symbol().split_once("doNotMoveCursor=1:"))
+                    .filter_map(|(_, data)| data.split_once('\x07'))
+                    .map(|(payload, _)| {
+                        base64::engine::general_purpose::STANDARD
+                            .decode(payload)
+                            .unwrap()
+                    })
+                    .map(|bytes| image::load_from_memory(&bytes).unwrap().to_rgba8())
+                    .max_by_key(|img| img.width())
+                    .expect("image protocol payload");
+                assert!(
+                    data.width() > 240 && data.height() > 144,
+                    "thumbnail in viewer"
+                );
+                // The outer fifth of each frame has 48 one-pixel blue
+                // stripes. A 240px thumbnail loses these alternating columns.
+                // At 2x the center crop excludes the stripes altogether.
+                let row = data.rows().nth((data.height() / 2) as usize).unwrap();
+                let mut last = false;
+                let mut stripes = 0;
+                for px in row {
+                    let blue = px[2] > 127;
+                    stripes += usize::from(blue && !last);
+                    last = blue;
+                }
+                if app.tools.inspector.zoom == 0 {
+                    assert!(stripes >= 46, "only {stripes} fine lines survived");
+                } else {
+                    assert_eq!(stripes, 0, "zoom should crop both frames");
+                }
+                assert_eq!(
+                    data.get_pixel(data.width() / 2, data.height() / 2)[channel],
+                    255
+                );
+            }
+        };
+        check(&mut app);
+        app.close_image_modal();
+        app.open_tool(Tool::Inspect(Panel::Gallery), String::new());
+        check(&mut app);
+        app.inspector_key(KeyCode::Right, KeyModifiers::NONE);
+        check(&mut app);
+        app.close_command_palette();
+        app.process_image_results();
+        assert!(app.gallery_preview.viewer.player.is_none());
+    }
+
     /// A three-frame GIF whose frames are red, green and blue.
     fn three_frame_gif() -> tempfile::NamedTempFile {
+        striped_gif(1, 1)
+    }
+
+    fn striped_gif(width: u16, height: u16) -> tempfile::NamedTempFile {
         use std::borrow::Cow;
 
         let mut file = tempfile::NamedTempFile::new().expect("temporary gif");
         let palette = [255, 0, 0, 0, 255, 0, 0, 0, 255];
         let mut encoder =
-            gif::Encoder::new(file.as_file_mut(), 1, 1, &palette).expect("gif encoder");
+            gif::Encoder::new(file.as_file_mut(), width, height, &palette).expect("gif encoder");
         for color in 0..3u8 {
             let frame = gif::Frame {
-                width: 1,
-                height: 1,
+                width,
+                height,
                 delay: 2,
-                buffer: Cow::Owned(vec![color]),
+                buffer: Cow::Owned(
+                    (0..width)
+                        .map(|x| {
+                            if x < width / 5 && x % 2 == 1 {
+                                2
+                            } else {
+                                color
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .repeat(height as usize),
+                ),
                 ..gif::Frame::default()
             };
             encoder.write_frame(&frame).expect("frame");
@@ -1174,43 +1453,177 @@ mod image_modal_tests {
         image.to_rgba8().get_pixel(0, 0).0[2]
     }
 
+    #[test]
+    fn gif_playback_starts_before_the_timing_scan_finishes() {
+        let gif = three_frame_gif();
+        let mut app = App::new(
+            crate::parser::parse_markdown("# Test\n"),
+            "test.md".into(),
+            gif.path().with_file_name("test.md"),
+            Config::default(),
+            ColorMode::Rgb,
+            false,
+        );
+        app.picker = Some(Picker::halfblocks());
+        app.image_worker = Some(ImageWorker::new());
+        app.images_enabled = true;
+        // Hold the worker's input. Opening, pausing and closing must not wait
+        // for even the first file read. A late result must have no recipient.
+        let (requests, jobs) = mpsc::channel();
+        app.viewer_loader = ViewerLoader(Some(requests));
+        app.open_image_modal(gif.path().to_str().unwrap());
+        let obsolete = jobs.try_recv().unwrap();
+        assert!(app.is_image_modal_open() && app.has_pending_image_work());
+        app.execute_action(Action::TogglePlayback);
+        assert!(app.image_modal.animation_paused);
+        app.execute_action(Action::ExitMode);
+        assert!(!app.is_image_modal_open());
+        assert!(
+            obsolete
+                .reply
+                .try_send(ViewerUpdate::Timing(vec![20]))
+                .is_err()
+        );
+
+        app.open_image_modal(gif.path().to_str().unwrap());
+        let job = jobs.try_recv().unwrap();
+        let run = std::thread::spawn(move || job.run());
+        // Hold back the final timing message until two actual frames have
+        // been presented. A partial timing index must never trigger a loop.
+        let updates = app.image_modal.loading.take().unwrap();
+        let first = updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(first).unwrap();
+        app.image_modal.loading = Some(rx);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 20)).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.process_image_results();
+            app.advance_modal_animation();
+            terminal
+                .draw(|frame| crate::tui::ui::render(frame, &mut app))
+                .unwrap();
+            if app.image_modal.last_rendered_frame == Some(1) {
+                break;
+            }
+            assert!(Instant::now() < until, "first two frames stalled");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(app.image_modal.is_loading());
+        assert_eq!(app.image_modal.frame_delays_ms, [20, 20]);
+        assert!(app.image_modal.next_frame.is_none());
+        app.modal_next_frame();
+        tx.send(updates.recv_timeout(Duration::from_secs(5)).unwrap())
+            .unwrap();
+        drop(tx);
+        run.join().unwrap().unwrap();
+        app.process_image_results();
+        assert_eq!(app.image_modal.frame_index, 2);
+        assert_eq!(app.image_modal.frame_delays_ms, [20, 20, 20]);
+        assert!(!app.image_modal.is_loading());
+        assert!(app.image_modal.animation_paused);
+    }
+
+    #[test]
+    fn gif_viewer_prefetches_then_honors_pause_seek_resize_and_close() {
+        let gif = three_frame_gif();
+        let mut app = App::new(
+            crate::parser::parse_markdown("# Test\n"),
+            "test.md".into(),
+            gif.path().with_file_name("test.md"),
+            Config::default(),
+            ColorMode::Rgb,
+            false,
+        );
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.image_worker = Some(ImageWorker::new());
+        app.images_enabled = true;
+        app.open_image_modal(gif.path().to_str().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.image_modal.is_loading() {
+            assert!(Instant::now() < deadline);
+            app.process_image_results();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.image_modal_frame_count(), 3);
+        app.image_modal.frame_delays_ms.fill(60_000);
+        let draw = |app: &mut App, width| {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 20)).unwrap();
+            terminal
+                .draw(|frame| crate::tui::ui::render(frame, app))
+                .unwrap();
+        };
+        let wait_for = |app: &mut App, index| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                app.process_image_results();
+                app.advance_modal_animation();
+                let state = app.image_modal.state.as_ref().unwrap();
+                if state.has_completed_frame()
+                    && !state.has_in_flight_work()
+                    && app.image_modal.last_rendered_frame == Some(index)
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "stalled waiting for frame {index}"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        draw(&mut app, 80);
+        wait_for(&mut app, 0);
+        assert_eq!(app.image_modal.next_frame.unwrap().0, 1);
+        app.modal_toggle_animation();
+        assert!(app.time_until_next_frame().is_none());
+        assert!(!app.advance_modal_animation());
+        app.modal_prev_frame();
+        draw(&mut app, 30);
+        wait_for(&mut app, 2);
+        draw(&mut app, 30);
+        assert!(!app.has_pending_image_work(), "ready frame encoded twice");
+        app.modal_next_frame();
+        app.advance_modal_animation();
+        app.modal_next_frame();
+        wait_for(&mut app, 1);
+        app.modal_toggle_animation();
+        assert!(!app.advance_modal_animation());
+        app.image_modal.next_frame = Some((2, Instant::now()));
+        wait_for(&mut app, 2);
+        assert_eq!(app.image_modal.next_frame.unwrap().0, 0);
+        app.close_image_modal();
+        assert!(!app.advance_modal_animation());
+        assert!(app.time_until_next_frame().is_none());
+        assert!(app.image_modal.player.is_none());
+    }
+
+    #[test]
+    fn gif_clock_accounts_for_variable_delays_and_late_encodes() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let next = |ms| next_gif_frame(&[20, 70, 40], 0, start, at(ms));
+        assert_eq!(next(1), (1, at(20)));
+        assert_eq!(next(89), (1, at(20)));
+        assert_eq!(next(90), (2, at(90)));
+        assert_eq!(next(135), (0, at(130)));
+        assert_eq!(next(60000).1, at(60000));
+    }
+
     /// The viewer streams a GIF rather than holding every frame, so each
     /// frame it shows has to be the one its index names, whether playback got
     /// there by advancing, by stepping back, or by wrapping past the end.
     #[test]
     fn the_modal_frame_follows_its_index_in_any_order() {
         let gif = three_frame_gif();
-        let doc = crate::parser::parse_markdown("# t\n");
-        let mut app = App::new(
-            doc,
-            "t.md".into(),
-            gif.path().with_file_name("t.md"),
-            Config::default(),
-            ColorMode::Rgb,
-            false,
-        );
-        let (stream, _) = StreamingGif::open(gif.path()).expect("stream");
-        app.image_modal.path = Some(gif.path().to_path_buf());
-        app.image_modal.stream = Some(stream);
-        app.image_modal.stream_index = 0;
-        app.image_modal.frame_delays_ms = vec![20, 20, 20];
-
+        let (mut stream, _) = StreamingGif::open(gif.path()).expect("stream");
         let mut show = |index: usize| {
-            app.image_modal.frame_index = index;
-            if let Some(frame) = app.modal_frame() {
-                return frame;
-            }
-            // Anything but the next frame is walked to off the UI thread.
-            let seek = app
-                .image_modal
-                .seek
-                .take()
-                .expect("a seek")
-                .recv()
-                .expect("frame");
-            app.image_modal.stream = Some(seek.stream);
-            app.image_modal.stream_index = seek.index;
-            seek.frame
+            stream
+                .frame_at(index, &Default::default())
+                .unwrap()
+                .unwrap()
         };
         assert_eq!(green(&show(1)), 255, "advance");
         assert_eq!(blue(&show(2)), 255, "advance");

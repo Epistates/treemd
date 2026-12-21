@@ -24,21 +24,23 @@ eval (E:COMPLETE=elvish treemd | slurp)
 
 ## The TUI
 
-The outline is on the left and the selected section on the right. `Tab`
+The outline is on the left and the selected section on the right. `F6`
 switches between them. Move through the outline with `j`/`k` and fold with
 `Enter`, or hide it with `w` and read the content alone.
 
 With `outline_popup = true` the content takes the full width and shows the
-whole document, and `Tab` (or `w`) opens the outline as a popup in the
+whole document, and `F6` (or `w`) opens the outline as a popup in the
 middle of the screen. Moving through it scrolls the document to each heading, with what
 comes before it still in view and the section highlighted. `Enter` stays
 there, `Esc` goes back.
 
 `/` searches the current section and `s` filters the outline. `f` lists the
-section's links and follows one by number. `i` steps through the section's
-elements one at a time: checkboxes, tables, links, code blocks, images and
-`<details>`. In interactive mode, `Enter` uses the element, `y` copies it and
-`e` opens your editor at its line. Checkboxes save immediately. Table edits stay
+section's links and follows one by number. Press `Tab` or `Shift+Tab` to focus a widget
+in the section. The gutter marks its position and the footer shows the
+available actions. Press `Enter` to activate it, `y` to copy it or `e` to open
+its line in your editor. Press `Esc` or click empty space to resume reading.
+
+Checkboxes save immediately. Table edits stay
 in memory until you run `:w`. `Ctrl+z` or `:u` undoes the last pending edit.
 
 If someone changes the file while you edit, treemd refuses to overwrite it.
@@ -57,7 +59,7 @@ keyboard, character by character or whole line at a time.
 
 ### Keys
 
-Every key can be remapped, see [Keybindings](#keybindings).
+See [Keybindings](#keybindings) to customize actions by mode.
 
 <details>
 <summary><strong>Moving around</strong></summary>
@@ -69,7 +71,7 @@ Every key can be remapped, see [Keybindings](#keybindings).
 | `p` | Parent heading |
 | `d` / `u`, `Ctrl+d` / `Ctrl+u`, `Ctrl+f` / `Ctrl+b`, `PageDown` / `PageUp` | Page down / up |
 | `Ctrl+e` / `Ctrl+y` | Scroll the content a line |
-| `Tab` / `Shift+Tab` | Switch pane |
+| `F6` / `Shift+F6` | Switch pane |
 | `5j`, `3k` | Repeat a move: digits start a count |
 | `m` / `'` | Set the bookmark / jump to it |
 
@@ -89,8 +91,8 @@ Every key can be remapped, see [Keybindings](#keybindings).
 | `y` / `Enter` | Copy, leave selection mode and keep the highlight |
 | `Esc` | Clear the selection |
 
-In interactive mode the selection starts on the current element, and a code
-block's fences are left out. `y` in Normal or Interactive mode copies an
+With a widget focused, selection starts on that widget and skips code
+fences. Pressing `y` while reading or focusing a widget copies an
 existing selection before falling back to the section or element.
 
 </details>
@@ -117,9 +119,14 @@ existing selection before falling back to the section or element.
 | `/` | Search the current section |
 | `s` | Filter the outline |
 | `Tab` | While typing, switch between the two |
+| `Tab` / `Shift+Tab` | With an outline filter applied, cycle through matches |
 | `Enter` | Keep the search and read with the matches highlighted |
 | `n` / `N` | Next / previous match |
 | `Esc` | Clear the search |
+
+When a section scrolls, its scrollbar marks the current match with ◆ and
+other matches with •. Nearby matches can share a marker. The marks move
+with the text when you resize the terminal.
 
 </details>
 
@@ -137,35 +144,69 @@ existing selection before falling back to the section or element.
 | `b` / `Backspace`, `F` | Back / forward through followed links and files |
 | `o` / `Ctrl+o` | Open a file |
 
+Click the filename at the top left to open the file picker.
 In the file picker, `/` searches, `Backspace` goes up a directory and `h`
 shows hidden files.
+
+At 88 columns by 16 rows or larger, the picker previews the highlighted
+file’s headings and source line numbers. Highlight a folder to see its
+Markdown files and subfolders. Previews read up to 128 KiB of local text
+or inspect up to 512 directory entries. They don’t load images, follow
+links in the document or change your reading history.
 
 </details>
 
 <details>
-<summary><strong>Interactive mode and tables</strong></summary>
+<summary><strong>Widget focus and tables</strong></summary>
 
 | Key | Action |
 |-----|--------|
-| `i` | Enter or leave interactive mode |
+| `i` | Focus a nearby widget or release focus |
 | `j` / `k` | Next / previous element |
-| `Tab` / `Shift+Tab` | Next / previous link inside the element |
-| `Enter` / `Space` | Use it: toggle, expand, follow, edit or view full screen |
+| `Tab` / `Shift+Tab` | Focus the next / previous widget, even from a cell |
+| `Enter` / `Space` | Toggle a task or details, follow a link, enter a table, inspect code or browse images |
 | `y` | Copy it: the code, the link target, the table or the image source |
 | `e` | Open the editor at its line |
 | `Ctrl+z` | Undo the last edit |
 
-On a table, `Enter` moves into its cells:
+Tables show row numbers and a filter bar directly in the document. Click
+`/ Filter` to search, or click a cell to navigate the table.
+Use `:table` to start in the expanded view. Both layouts share one selection,
+filter and sort order. Tables in `<details>` appear when you expand the summary.
 
 | Key | Action |
 |-----|--------|
-| `h` / `j` / `k` / `l` | Move between cells |
+| `h` / `j` / `k` / `l` or arrows | Move between cells |
 | `Enter` | Edit the cell |
-| `y` / `Y` / `r` | Copy the cell / the row / the table as markdown |
-| `Esc` | Back to the elements |
+| `H` | Edit the current column header |
+| `/` | Filter across all columns. Press `Enter` to return to the grid |
+| `s` | Cycle through ascending, descending and source order |
+| `z` or `f` | Switch between inline and expanded layouts |
+| `Home` / `End` | First / last column |
+| `PgUp` / `PgDn` | Previous / next table |
+| `y` or `Ctrl+Y` | Copy the full cell |
+| `Y` | Copy the source row with tabs between fields |
+| `r` | Copy the whole table as Markdown in source order |
+| `Esc` | Return to reading |
+
+Click a header to sort by that column. The gutter shows source row numbers.
+The header stays visible and the first column stays pinned when two columns
+fit. While filtering, `Ctrl+U` clears the query. Sorting and filtering leave
+the file unchanged.
+
+Click a selected cell again to edit it. Use ← and → to move the cursor,
+`Home` and `End` to jump,
+and `Ctrl+U` to clear the draft. `Enter` applies the change in memory. `Esc`
+cancels the draft. The explorer keeps its filter and sort order. If the edited
+row still matches, the cursor follows it. Leave the explorer and use `:diff`
+to review pending changes or `:w` to save them.
 
 In the full-screen image viewer, `Space` plays or pauses a GIF and `h` / `l`
-step through its frames.
+pause playback and step one frame at a time. During playback, treemd can skip
+late frames to keep up with the GIF’s timing. Inline images show the first frame.
+The viewer starts with the first frame and prepares one ahead, including on
+iTerm2. The frame total appears when the background timing scan finishes.
+You can pause or close the viewer while it loads.
 
 </details>
 
@@ -185,19 +226,101 @@ step through its frames.
 | `?` | Help |
 | `q` / `Ctrl+c` | Quit, asking first if there are unsaved edits |
 
+In a tall enough terminal, the palette shows an example command and its
+normal-mode shortcut when available. Try typing `:open` to see the binding
+for the file picker.
+
 `Esc` backs out of a search or mode. In help and the pickers, `q` closes them
 instead of quitting.
 
 </details>
 
+### Document minimap
+
+Type `:map` and press `Enter`. Each row starts with a source line number.
+On wider terminals a bar shows the number of lines from that heading to
+the next heading of any level, relative to the longest section. The symbols
+mark code blocks (`{}`), tables (▦), Markdown images (▧) and tasks (✓).
+A dot (●) marks the reading position as you move the cursor through the map.
+The bottom row gives counts for the selected section.
+
+Type to filter headings. Use the arrow keys or mouse wheel to move and
+`Enter` to jump. A click selects a row and a second click opens it. Jumping
+clears outline filters and reveals folded ancestors. `Esc` closes the map
+without moving.
+
+### Query playground
+
+Type `:query` and press `Enter` for examples, or type `:query .h2 | text`
+directly. The playground uses the same tql engine as `treemd -q` on the
+entire open document, including unsaved edits. Pause briefly to see plain
+text results or a diagnostic. Use ↑ and ↓ to move through the results.
+
+- `Enter` copies the displayed POSIX shell command. It reads the saved file,
+  fetches a remote source again or expects piped input for `-` when you
+  run it. The playground itself never runs the command.
+- `Tab` copies the preview text, including the ends of lines clipped to fit
+  the screen. Control characters are replaced with spaces. If output exceeds
+  500 lines or 64 KiB of line content, narrow the query or use the CLI to
+  get the full output. Partial previews cannot be copied with `Tab`.
+- `Esc` closes the playground. Both copy actions use treemd’s clipboard
+  support and leave the playground open.
+
+### Section tools
+
+Enter a command with `:` and press `Enter`. These tools use the content pane,
+so choose a parent heading to include its subsections. In popup outline mode
+the pane shows the whole document. Type to filter, use ↑ and ↓ or the mouse
+wheel to move, and press `Esc` to close. Click a row to select it, then
+click the selection again to activate it.
+
+| Command | Controls |
+| --- | --- |
+| `:code` | Drag across text to copy part of a line or a multiline snippet. Drag the line numbers to copy whole lines. Use `PgUp` and `PgDn` to switch blocks and ← / → to pan. |
+| `:table` | Open the expanded [table explorer](#the-tui). Use `/` to filter, `s` to sort and `z` to return inline. Numeric columns sort by value. |
+| `:gallery` | Choose a thumbnail and use ← and → to zoom the center of the preview from 1× to 8×. `Enter` opens the full image viewer and `Tab` copies the source. Thumbnails use the first frame and respect [image settings](#images). |
+| `:tasks` | See completion totals for the section. `Tab` switches between open and all tasks. **Enter toggles and immediately saves the selected task.** Pending table edits stay in memory. Use `:todo` for the outline filter. |
+| `:inspect` | Preview an anchor and its opening text, or check the path or URL. Use ← and → to pan, `Tab` to copy the target and `Enter` to follow. Previewing a link makes no request to its destination. |
+
+### Reading history and pending edits
+
+Click a heading in the status bar breadcrumb to return to that ancestor.
+Use `:history` to filter up to 64 recently visited headings in the current
+document. Press `Enter` to jump. File history remains available with `b` and
+`F`.
+
+Use `:diff` to compare pending table edits with the last saved Markdown.
+Each pair shows a source line before (−) and after (+) editing. Multiple
+changes to the same line appear together. Type to find text in either
+version and use ← and → to pan. **Ctrl+S saves all pending edits**, including
+lines hidden by a filter. `Esc` leaves edits pending so you can use `:u` to
+undo the last one or `:w` to save. A changed file on disk blocks saving.
+
+### Selecting code
+
+Click a code block or open `:code`. Drag in either direction and release to
+copy. The highlight stays visible. Selection uses the original code, including
+indentation, tabs, blank lines and any intervening lines hidden by the filter.
+Line numbers stay out of the clipboard.
+
+Use `Shift+↑` or `Shift+↓` to extend the selection by line. Use `Shift+←`
+or `Shift+→` for characters and `Shift+Home` or `Shift+End` to reach a line
+boundary. You can also press `Tab` to mark a line and move with the arrows.
+Press `Enter` to copy or `Tab` again to clear a selection.
+
 ### The mouse
 
-Anything the keys act on can be clicked. A click selects it, and a second click
-is Enter: a heading folds, a link is followed, an image opens, a code block is
-copied, a table cell is edited, a row of a picker is opened. A stray click
-therefore changes nothing, which matters inside tmux, where the click that
-focuses a pane is passed on to it. `Ctrl`+click, or `Alt`+click, selects and
-opens at once.
+Click code to inspect the block or drag across it to copy text. Click an
+animated GIF to play it full screen. Click a still image to open the gallery.
+Click the large preview or press `Enter` to see it full screen.
+
+Click a link to preview its destination in the status bar. Click again or
+press `Enter` to follow it. `Ctrl`+click and `Alt`+click follow it directly.
+Click a table cell to select it and click again to edit it in place.
+
+Click outside a table to return to reading in one step. This cancels the
+current cell draft. Press `Enter` first to keep the edit. Previously applied
+changes stay in memory.
 
 Controls act on the first click. A task's box ticks it. The arrow beside a
 heading, or a `<details>` summary, folds it. A key in the footer does what the
@@ -218,9 +341,10 @@ section, `y` is quicker.
 ### Images
 
 Images render with the terminal's graphics protocol (kitty, iTerm2 or Sixel),
-and as half blocks where there isn't one. `Enter` on one in interactive mode
-shows it full screen, and animated GIFs play. On Linux and macOS with the default features, Mermaid
-diagrams render as images too, in the theme's light or dark colors, and
+and as half blocks where there isn't one. Press `Enter` on a focused animated GIF
+to play it full screen. A still image opens the gallery. Use `:gallery` to
+browse either kind, watch animated previews and zoom into the original image.
+On Linux and macOS with the default features, Mermaid diagrams render as images too, in the theme's light or dark colors, and
 scroll with the text. `--no-images` or `images.enabled = false` turns
 images off. An image that isn't drawn is named by its alt text where it stands,
 and a Mermaid diagram that isn't drawn shows its source.
@@ -233,6 +357,22 @@ flowchart LR
     B -->|Yes| C[Diagram]
     B -->|No| D[Source code]
 ```
+
+treemd also recognizes inline HTML `<img src="…" alt="…">` tags and images
+in simple containers such as `<p align="center">`. On Unix builds with the
+`mermaid` feature, treemd renders self-contained SVG files up to 2 MiB.
+The renderer ignores nested image references.
+
+**Remote images are off by default.** To load absolute HTTP and HTTPS image
+URLs, set `fetch_remote = true` under `[images]` in your configuration.
+This allows documents you view, including local and piped Markdown, to
+contact image hosts when you open a section. Use `--no-images` to disable
+all image loading for a run. CLI queries never fetch embedded images.
+
+The TUI attempts each URL once, up to 64 distinct URLs per session. It
+downloads at most two images at a time, limits each response to 20 MiB,
+and keeps up to 64 MiB in temporary files until exit. Unavailable images
+keep their alt text. Relative image paths in remote documents stay disabled.
 
 ## Themes
 
@@ -404,11 +544,11 @@ hide_frontmatter = true         # hide YAML (or TOML) frontmatter
 hide_latex = true               # hide $...$, $$...$$ and \begin{...}
 latex_aggressive = true         # also drop each line starting with \, outside code
 code_fences = "full"            # "full", "label" or "none"
-narrow_tables = "stack"         # "stack" or "grid"
 slug_style = "treemd"           # "treemd" or "github"
 
 [images]
 enabled = true
+fetch_remote = false
 
 [editor]
 # editor = "nvim"                 # instead of $VISUAL / $EDITOR
@@ -458,12 +598,10 @@ the file name without the extension.
 
 ### Narrow tables
 
-Available since 0.14.0.
-
-When the pane is too narrow for a table's columns to keep six cells of text
-each, the table is drawn one cell to a line: each row a block of
-`Header: value` lines between rules. Set `narrow_tables = "grid"` under
-`[content]` to keep every table a grid, its columns shrunk to fit.
+Tables use the explorer layout at every width. When columns extend past the
+right edge, select a cell and move with ← and →. The first column stays
+pinned when space permits. Press `z` to use the full terminal width.
+Existing `narrow_tables` settings are accepted and have no effect.
 
 ### Heading anchors
 
@@ -512,7 +650,11 @@ search_match_bg = { rgb = [100, 100, 50] }
 
 ### Keybindings
 
-Bind any key to any action, per mode. Sequences like `g g` work.
+Bind keys to actions by mode. Sequences like `g g` work. Table navigation
+uses `InteractiveTable` in both layouts. Filtering and the other section tools
+use `CommandPalette` bindings for movement, confirmation, completion (`Tab`)
+and closing. Their horizontal arrows, block switching with `PgUp` and
+`PgDn`, and the diff viewer’s `Ctrl+S` shortcut are fixed.
 
 ```toml
 [keybindings.Normal]
@@ -527,6 +669,7 @@ Bind any key to any action, per mode. Sequences like `g g` work.
 "Ctrl+n" = "NextMatch"
 ```
 
+Widget focus keeps the `Interactive` and `InteractiveTable` configuration names.
 The modes are `Normal`, `Help`, `ThemePicker`, `Interactive`, `TextSelection`,
 `InteractiveTable`, `LinkFollow`, `LinkSearch`, `Search`, `DocSearch`,
 `CommandPalette`, `ConfirmDialog`, `CellEdit`, `FilePicker`, `FileSearch` and

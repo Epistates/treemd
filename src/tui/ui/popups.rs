@@ -5,6 +5,9 @@
 //! [`popup_list`]. Key hints are in the footer, which shows the ones for
 //! the popup that is open, so popups do not repeat them.
 
+mod inspect;
+use super::table as table_explorer;
+mod tools;
 use crate::tui::app::{App, Target, Targets};
 use crate::tui::help_text;
 use crate::tui::theme::Theme;
@@ -18,6 +21,7 @@ use ratatui::widgets::{
 };
 
 use super::util::popup_area;
+use super::widgets::{CommandHint, FileOutline};
 
 /// Clear `area` and draw a popup's frame there: rounded, its border in the
 /// focus color and its title in bold, in the popup's own colors. Returns
@@ -354,32 +358,31 @@ pub fn render_theme_picker(frame: &mut Frame, app: &App, area: Rect, targets: &m
     frame.render_widget(popup_note(theme, about), about_area);
 }
 
-/// Render the cell edit overlay for table editing
-pub fn render_cell_edit_overlay(frame: &mut Frame, app: &App, area: Rect, targets: &mut Targets) {
-    let theme = &app.theme;
-    let width = (area.width / 2).max(24).min(area.width);
-    let height = 3.min(area.height);
-    let edit_area = Rect::new(
-        area.x + area.width.saturating_sub(width) / 2,
-        area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height,
+/// Reuse the selected cell's exact bounds. Clear continuation lines of
+/// wrapped cells so text from the old value cannot leak into the draft.
+pub(super) fn render_cell_input(frame: &mut Frame, app: &App, area: Rect) {
+    use super::util::{tail_with_ellipsis, terminal_width, truncate_with_ellipsis};
+    if area.is_empty() {
+        return;
+    }
+    let style = app.theme.chip_style(app.theme.heading_4);
+    frame.render_widget(Clear, area);
+    frame.render_widget(Block::new().style(style), area);
+    let (before, after) = app
+        .cell_edit_value
+        .split_at(app.cell_edit_cursor.min(app.cell_edit_value.len()));
+    let width = area.width as usize;
+    let left = tail_with_ellipsis(
+        before,
+        width.saturating_sub(if after.is_empty() { 1 } else { 3 }),
     );
-    // What is typed is lost if the editor closes, so a click beside it
-    // does not close it.
-    targets.dialog(edit_area);
-    // As the status bar names the cell: the header, or a row from 1.
-    let detail = match app.cell_edit_row {
-        0 => format!("header {}", app.cell_edit_col + 1),
-        row => format!("row {row}, column {}", app.cell_edit_col + 1),
-    };
-    let inner = popup_frame(
-        frame,
-        theme,
-        edit_area,
-        popup_title(theme, "Edit cell", Some(detail)),
+    let offset = terminal_width(&left);
+    let right = truncate_with_ellipsis(after, width - offset);
+    frame.render_widget(
+        Span::styled(format!("{left}{right}"), style),
+        Rect { height: 1, ..area },
     );
-    popup_input(frame, theme, inner, "", &app.cell_edit_value, true);
+    frame.set_cursor_position((area.x + offset as u16, area.y));
 }
 
 /// The key an answer's label names: `y`, or the first of `n/Esc`.
@@ -563,8 +566,14 @@ pub fn render_save_before_nav_confirm(
 }
 
 /// Render the command palette with fuzzy search
-pub fn render_command_palette(frame: &mut Frame, app: &App, targets: &mut Targets) {
+pub fn render_command_palette(frame: &mut Frame, app: &mut App, targets: &mut Targets) {
     use crate::tui::app::PALETTE_COMMANDS;
+    if let crate::tui::app::Tool::Inspect(panel) = app.tools.active {
+        return inspect::render(frame, app, targets, panel);
+    }
+    if app.tools.active != crate::tui::app::Tool::Commands {
+        return tools::render(frame, app, targets);
+    }
 
     let theme = &app.theme;
     let area = popup_area(frame.area(), 60, 50, 35, 10);
@@ -579,11 +588,12 @@ pub fn render_command_palette(frame: &mut Frame, app: &App, targets: &mut Target
 
     // The input, the commands as a list that scrolls to keep the selection
     // in view, and the selected command's description.
+    let expanded = inner.height >= 10;
     let [input, list_area, _, about] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Min(1),
         Constraint::Length(1),
-        Constraint::Length(1),
+        Constraint::Length(if expanded { 3 } else { 1 }),
     ])
     .areas(inner);
     popup_input(frame, theme, input, ": ", &palette.query, true);
@@ -620,7 +630,9 @@ pub fn render_command_palette(frame: &mut Frame, app: &App, targets: &mut Target
     frame.render_stateful_widget(popup_list(theme, items), list_area, &mut state);
     targets.rows(list_area, state.offset(), palette.filtered.len());
 
-    if let Some(&index) = palette.filtered.get(palette.selected) {
+    if expanded {
+        frame.render_widget(CommandHint(app), about);
+    } else if let Some(&index) = palette.filtered.get(palette.selected) {
         frame.render_widget(
             popup_note(theme, PALETTE_COMMANDS[index].description),
             about,
@@ -651,7 +663,11 @@ pub fn render_file_picker(frame: &mut Frame, app: &App, area: Rect, targets: &mu
         .max()
         .unwrap_or(20);
     let rows = app.file_picker_item_count().max(1) + if searching { 2 } else { 0 };
-    let popup_area = fitted_area(area, rows, widest, 70, (40, 5));
+    let popup_area = if picker.preview_visible {
+        popup_area(area, 86, 70, 74, 12)
+    } else {
+        fitted_area(area, rows, widest, 70, (40, 5))
+    };
     targets.popup(popup_area);
     let inner = popup_frame(
         frame,
@@ -679,6 +695,14 @@ pub fn render_file_picker(frame: &mut Frame, app: &App, area: Rect, targets: &mu
         return;
     }
 
+    let list_area = if picker.preview_visible {
+        let [files, preview] =
+            Layout::horizontal([Constraint::Percentage(42), Constraint::Fill(1)]).areas(list_area);
+        frame.render_widget(FileOutline { picker, theme }, preview);
+        files
+    } else {
+        list_area
+    };
     let muted = Style::default().fg(theme.modal_description());
     let name = |path: &std::path::Path| {
         path.file_name()
