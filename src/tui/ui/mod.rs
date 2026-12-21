@@ -33,6 +33,14 @@ pub(crate) const MIN_OUTLINE_WIDTH: u16 = 20;
 pub(crate) const MIN_CONTENT_WIDTH: u16 = 40;
 
 pub fn render(frame: &mut Frame, app: &mut App) {
+    if app.is_image_modal_open() {
+        app.clear_expired_status_message();
+        app.section_highlight_rows();
+        app.targets = Targets::new(frame.area());
+        render_image_modal(frame, app, frame.area());
+        return;
+    }
+
     // Lay the section out again if what is drawn as pictures has changed:
     // a diagram's size arrived, or one could not be drawn.
     app.reindex_if_pictures_changed();
@@ -141,9 +149,6 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         None => {}
     }
 
-    // Render image modal if viewing an image
-    render_image_modal(frame, app, area);
-
     // Render link picker if in link follow mode with links
     if matches!(app.mode, crate::tui::app::AppMode::LinkFollow) && !app.links_in_view.is_empty() {
         render_link_picker(frame, app, area, &mut targets);
@@ -179,8 +184,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
 
     // Render command palette
-    if (app.mode == AppMode::CommandPalette || app.editing_explorer()) && !app.is_image_modal_open()
-    {
+    if app.mode == AppMode::CommandPalette || app.editing_explorer() {
         render_command_palette(frame, app, &mut targets);
     }
 

@@ -153,6 +153,25 @@ strip = true
 # work can recover and report an error instead of terminating the TUI.
 panic = "unwind"
 
+# Keep the application small, but allow vectorization in the pixel loops
+# that run on every animated frame.
+[profile.release.package]
+image.opt-level = 3
+icy_sixel.opt-level = 3
+quantette.opt-level = 3
+
+# Keep local playback usable under cargo run with treemd itself debuggable.
+[profile.dev.package]
+image.opt-level = 2
+ratatui-image.opt-level = 2
+icy_sixel.opt-level = 2
+quantette.opt-level = 2
+gif.opt-level = 2
+weezl.opt-level = 2
+# iTerm2 fallback sends PNG frames when native playback is unavailable.
+png.opt-level = 2
+fdeflate.opt-level = 2
+
 [dev-dependencies]
 # Property tests: parsing, querying, rendering and editing over generated input
 proptest = "1.12"

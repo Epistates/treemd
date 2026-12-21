@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The GIF viewer prepares the next frame in the background, skips expired frames on slow terminals and stops redrawing while paused.
 - Tables in expanded `<details>` sections support navigation, copying and edits to the correct source rows.
 
 ## [0.14.0] - 2026-12-20

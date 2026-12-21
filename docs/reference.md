@@ -202,7 +202,8 @@ row still matches, the cursor follows it. Leave the explorer and use `:diff`
 to review pending changes or `:w` to save them.
 
 In the full-screen image viewer, `Space` plays or pauses a GIF and `h` / `l`
-step through its frames.
+pause playback and step one frame at a time. During playback, treemd can skip
+late frames to keep up with the GIF’s timing. Inline images show the first frame.
 
 </details>
 

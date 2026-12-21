@@ -2,6 +2,7 @@ mod app;
 mod content_view;
 mod downloads;
 mod edits;
+mod gif_player;
 mod help_text;
 mod image_cache;
 mod interactive;
@@ -217,7 +218,7 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
             // If what is drawn as pictures changed during this frame (a
             // diagram's size arrived), draw again at once, so the rows it
             // is given are right without waiting for a key.
-            if app.pictures_stale {
+            if app.pictures_stale && !app.is_image_modal_open() {
                 needs_redraw = true;
                 continue;
             }
@@ -369,15 +370,7 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
             {
                 needs_redraw = true;
             }
-            if app.has_pending_image_work() {
-                // The next loop drains completed work. If the worker is still
-                // busy, the short dynamic timeout remains in effect.
-                continue;
-            }
-            // GIF animation needs redraw on timeout
-            if app.is_image_modal_open() && app.image_modal_frame_count() > 1 {
-                needs_redraw = true;
-            }
+            // The next iteration presents a ready frame or drains image work.
             continue;
         }
 
