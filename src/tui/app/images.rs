@@ -1308,7 +1308,10 @@ mod image_modal_tests {
         use base64::Engine;
         use ratatui_image::picker::{Picker, ProtocolType};
         let gif = striped_gif(480, 320);
-        let source = format!("# Demo\n\n![clip]({})", gif.path().display());
+        // The document and GIF share a directory. A Windows separator
+        // before the temporary file's leading dot is a Markdown escape.
+        let name = gif.path().file_name().unwrap().to_str().unwrap();
+        let source = format!("# Demo\n\n![clip]({name})");
         let mut app = App::new(
             crate::parser::parse_markdown(&source),
             "test.md".into(),
