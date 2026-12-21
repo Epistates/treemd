@@ -11,6 +11,22 @@ use std::sync::{
     mpsc,
 };
 
+/// Zoom into the original canvas before scaling to the terminal. The small
+/// thumbnail is only for the gallery rail.
+pub(super) fn zoom_frame(image: image::DynamicImage, zoom: u16) -> image::DynamicImage {
+    if zoom == 0 {
+        return image;
+    }
+    let width = (image.width() >> zoom).max(1);
+    let height = (image.height() >> zoom).max(1);
+    image.crop_imm(
+        (image.width() - width) / 2,
+        (image.height() - height) / 2,
+        width,
+        height,
+    )
+}
+
 struct Request {
     index: usize,
     size: Size,
@@ -37,7 +53,7 @@ pub(super) struct GifPlayer {
 }
 
 impl GifPlayer {
-    pub fn new(mut stream: StreamingGif, picker: Picker) -> Self {
+    pub fn new(mut stream: StreamingGif, picker: Picker, zoom: u16) -> Self {
         let (requests, rx) = mpsc::sync_channel::<Request>(1);
         std::thread::spawn(move || {
             let _ = super::tty::catch_isolated(|| {
@@ -51,14 +67,8 @@ impl GifPlayer {
                     if job.cancelled.load(Ordering::Relaxed) {
                         continue;
                     }
-                    let mut protocol = picker.new_resize_protocol(image);
-                    // Preserve GIF palette entries for Sixel. Interpolation
-                    // creates thousands of extra colors to quantize and dither.
-                    let filter = match picker.protocol_type() {
-                        ratatui_image::picker::ProtocolType::Sixel => FilterType::Nearest,
-                        _ => FilterType::Triangle,
-                    };
-                    let resize = Resize::Scale(Some(filter));
+                    let mut protocol = picker.new_resize_protocol(zoom_frame(image, zoom));
+                    let resize = Resize::Scale(Some(FilterType::Triangle));
                     if let Some(size) = protocol.needs_resize(&resize, job.size) {
                         protocol.resize_encode(&resize, size);
                     }

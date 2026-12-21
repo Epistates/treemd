@@ -1627,7 +1627,7 @@ fn footer_hints(app: &App) -> Vec<Hint> {
                 Some(ElementType::Table { .. }) => hints.push(act("cells")),
                 Some(ElementType::Link { .. }) => hints.push(act("follow")),
                 Some(ElementType::Details { .. }) => hints.push(act("toggle")),
-                Some(ElementType::Image { .. }) => hints.push(act("gallery")),
+                Some(ElementType::Image { .. }) => hints.push(act("open image")),
                 Some(ElementType::CodeBlock { .. }) => hints.push(act("inspect")),
                 None => {}
             }

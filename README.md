@@ -78,9 +78,9 @@ expand the table and again to return with the same cell selected. Use
 `:table` to start in the expanded view.
 
 Click code and drag across a snippet to copy it. Drag the line numbers for
-whole lines. Click an image to browse thumbnails and zoom. Click a link to
-see its destination and again to follow
-it. With the keyboard, use `Tab` to focus a widget and `Enter` to activate it.
+whole lines. Click an animated GIF to play it full screen. Click a still image
+or run `:gallery` to browse and zoom. Click a link to preview its destination
+and again to follow it. With the keyboard, use `Tab` to focus a widget and `Enter` to activate it.
 The footer shows the shortcuts for the focused widget.
 
 Drag to copy text, or press `v` to select by character and `V` to select

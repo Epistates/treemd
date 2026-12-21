@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Use `Tab` and `Shift+Tab` to move between document widgets, `Enter` to activate one and `Esc` to return to reading. Pane switching moves to `F6`. Existing `Interactive` and `InteractiveTable` keybinding sections still load.
 - Tables open in the explorer layout directly in the document. Narrow panes scroll across columns and keep the first column visible when space permits. The legacy `narrow_tables` setting is ignored.
-- Click code to inspect it or an image to open the gallery at that item. Press `y` on a focused code block to copy it directly.
+- Click code to inspect it, a still image to browse the gallery or an animated GIF to play it full screen. Press `y` on a focused code block to copy it directly.
 - The Rust TUI API replaces `AppMode::Interactive` with `AppMode::Focused` and removes the separate table cursor and navigation methods on `InteractiveState`. Use `App::activate_interactive_element` and `App::execute_action` to operate the explorer.
 - Mermaid diagrams use resvg 0.51 and preserve the original color of translucent pixels.
 
@@ -32,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- The GIF viewer prepares the next frame in the background, skips expired frames on slow terminals and stops redrawing while paused.
+- The gallery plays animated previews and zooms the source image. The GIF viewer prepares the next frame in the background, skips expired frames on slow terminals and stops redrawing while paused.
 - Tables in expanded `<details>` sections support navigation, copying and edits to the correct source rows.
 
 ## [0.14.0] - 2026-12-20

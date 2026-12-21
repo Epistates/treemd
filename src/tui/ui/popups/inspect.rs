@@ -6,7 +6,6 @@ use ratatui::{buffer::Buffer, style::Color, widgets::Widget};
 /// Two vertical samples per terminal cell, in a viewport centered on the image.
 struct Picture<'a> {
     pixels: &'a image::RgbaImage,
-    zoom: u16,
     mode: ColorMode,
     background: Color,
 }
@@ -17,7 +16,7 @@ impl Widget for Picture<'_> {
         }
         let (w, h) = self.pixels.dimensions();
         let (cols, rows) = (area.width as f32, area.height as f32 * 2.);
-        let scale = (cols / w as f32).min(rows / h as f32) * 2f32.powi(self.zoom.into());
+        let scale = (cols / w as f32).min(rows / h as f32);
         let sample = |x: f32, y: f32| {
             let x = (x + 0.5 - cols / 2.) / scale + w as f32 / 2.;
             let y = (y + 0.5 - rows / 2.) / scale + h as f32 / 2.;
@@ -61,7 +60,7 @@ fn gallery(
     area: Rect,
     first: usize,
     step: u16,
-) {
+) -> Option<Rect> {
     let t = &app.theme;
     let p = &app.command_palette;
     let v = &app.tools.inspector;
@@ -80,9 +79,8 @@ fn gallery(
             .and_then(|path| app.thumbnails.get(&path));
         Some((src, alt, image))
     };
-    let picture = |pixels, zoom| Picture {
+    let picture = |pixels| Picture {
         pixels,
-        zoom,
         mode: app.color_mode,
         background: t.modal_bg(),
     };
@@ -100,7 +98,7 @@ fn gallery(
         let [tile, label] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(row);
         if let Some(image) = image {
-            frame.render_widget(picture(&image.pixels, 0), tile);
+            frame.render_widget(picture(&image.pixels), tile);
         }
         let name = if alt.is_empty() { src } else { alt };
         frame.render_widget(
@@ -123,7 +121,12 @@ fn gallery(
         ])
         .areas(preview);
         let meta = if let Some(image) = image {
-            frame.render_widget(picture(&image.pixels, v.zoom), canvas);
+            targets.add(canvas, Target::Row(p.selected));
+            if app.picker.is_none() {
+                frame.render_widget(picture(&image.pixels), canvas);
+            } else if app.gallery_preview.viewer.state.is_none() {
+                frame.render_widget(popup_note(t, "Loading preview…"), canvas);
+            }
             format!(
                 "{} × {} px   {}×   {alt}",
                 image.size.0,
@@ -146,7 +149,9 @@ fn gallery(
         };
         frame.render_widget(Paragraph::new(meta).centered(), description);
         frame.render_widget(popup_note(t, clip(src, path.width as usize)), path);
+        return image.map(|_| canvas);
     }
+    None
 }
 
 /// Emphasize the differing portion without splitting a multibyte character.
@@ -196,7 +201,7 @@ fn destination(app: &App, link: &crate::parser::Link) -> String {
     }
 }
 
-pub(super) fn render(frame: &mut Frame, app: &App, targets: &mut Targets, panel: Panel) {
+pub(super) fn render(frame: &mut Frame, app: &mut App, targets: &mut Targets, panel: Panel) {
     use Panel::*;
     let t = &app.theme;
     let p = &app.command_palette;
@@ -372,6 +377,7 @@ pub(super) fn render(frame: &mut Frame, app: &App, targets: &mut Targets, panel:
         accent,
     ));
     frame.render_widget(line, summary);
+    let mut canvas = None;
     let mut note = String::new();
     let step = match panel {
         Gallery => body.height.min(4),
@@ -429,7 +435,7 @@ pub(super) fn render(frame: &mut Frame, app: &App, targets: &mut Targets, panel:
         }
     } else if let Some(cursor) = current {
         match panel {
-            Gallery => gallery(frame, app, targets, body, first, step),
+            Gallery => canvas = gallery(frame, app, targets, body, first, step),
             _ => {
                 for (n, &i) in p.filtered.iter().enumerate().skip(first).take(count) {
                     let selected = n == p.selected;
@@ -598,4 +604,18 @@ pub(super) fn render(frame: &mut Frame, app: &App, targets: &mut Targets, panel:
     }
     let message = app.tools.message.as_ref().unwrap_or(&note);
     frame.render_widget(popup_note(t, clip(message, info.width as usize)), info);
+    if let Some(area) = canvas
+        && let Some(state) = &mut app.gallery_preview.viewer.state
+    {
+        use ratatui_image::{FilterType, Resize, StatefulImage};
+        let resize = Resize::Scale(Some(FilterType::Triangle));
+        let size = state.size_for(resize.clone(), area.as_size());
+        let centered = Rect::new(
+            area.x + (area.width - size.width) / 2,
+            area.y + (area.height - size.height) / 2,
+            size.width,
+            size.height,
+        );
+        frame.render_stateful_widget(StatefulImage::new().resize(resize), centered, state);
+    }
 }

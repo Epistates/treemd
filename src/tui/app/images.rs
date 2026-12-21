@@ -17,6 +17,66 @@ pub struct ImageModalState {
     pub animation_paused: bool,
 }
 
+struct ViewerSource {
+    protocol: ratatui_image::protocol::StatefulProtocol,
+    stream: Option<StreamingGif>,
+    delays: Vec<u32>,
+}
+
+impl ViewerSource {
+    fn load(
+        path: &std::path::Path,
+        picker: &ratatui_image::picker::Picker,
+        zoom: u16,
+        animated_only: bool,
+    ) -> Option<Self> {
+        use crate::tui::image_cache::ImageCache;
+        let delays = ImageCache::extract_gif_frame_delays(path)
+            .ok()
+            .filter(|d| d.len() > 1);
+        let (image, stream, delays) = match delays {
+            Some(delays) => {
+                let (stream, first) = StreamingGif::open(path).ok()?;
+                (first, Some(stream), delays)
+            }
+            None if animated_only => return None,
+            None => (ImageCache::extract_first_frame(path).ok()?, None, vec![0]),
+        };
+        let protocol = picker.new_resize_protocol(crate::tui::gif_player::zoom_frame(image, zoom));
+        Some(Self {
+            protocol,
+            stream,
+            delays,
+        })
+    }
+
+    fn viewer(
+        self,
+        path: PathBuf,
+        picker: &ratatui_image::picker::Picker,
+        worker: &ImageWorker,
+        zoom: u16,
+    ) -> ImageModalState {
+        ImageModalState {
+            path: Some(path),
+            state: Some(worker.wrap(self.protocol)),
+            player: self
+                .stream
+                .map(|stream| crate::tui::gif_player::GifPlayer::new(stream, picker.clone(), zoom)),
+            frame_delays_ms: self.delays,
+            last_rendered_frame: Some(0),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct GalleryPreview {
+    key: Option<(PathBuf, FileStamp, u16)>,
+    loading: Option<std::thread::JoinHandle<Option<ViewerSource>>>,
+    pub(crate) viewer: ImageModalState,
+}
+
 /// Keep the GIF clock independent of render time. When an encode runs
 /// late, composite intervening deltas but encode only the next visible frame.
 /// Bound catch-up after a long suspend or a very slow terminal.
@@ -70,9 +130,7 @@ impl App {
         // query crossterm times out without leaving a reader behind, and
         // keeps any keys it reads for the event loop. Fixed upstream in
         // ratatui-image 12, which polls instead.
-        if crossterm::cursor::position().is_err() {
-            return Some(Picker::halfblocks());
-        }
+        let cursor_available = crossterm::cursor::position().is_ok();
         // Inside tmux that answer comes from tmux itself. The probe goes on
         // to the terminal tmux runs in, and a session with none attached (a
         // script, a detached session) never answers, with the same result.
@@ -86,22 +144,26 @@ impl App {
             kitty_compression: true,
             ..Default::default()
         };
-        let mut picker = match Picker::from_query_stdio_with_options(options) {
-            Ok(picker) => {
-                let font_size = picker.font_size();
-                // Reject malformed or implausible terminal responses before
-                // they can become enormous image allocations.
-                if font_size.width < 4
-                    || font_size.height < 4
-                    || font_size.width > 128
-                    || font_size.height > 256
-                {
-                    Picker::halfblocks()
-                } else {
-                    picker
+        let mut picker = if !cursor_available {
+            Picker::halfblocks()
+        } else {
+            match Picker::from_query_stdio_with_options(options) {
+                Ok(picker) => {
+                    let font_size = picker.font_size();
+                    // Reject malformed or implausible terminal responses before
+                    // they can become enormous image allocations.
+                    if font_size.width < 4
+                        || font_size.height < 4
+                        || font_size.width > 128
+                        || font_size.height > 256
+                    {
+                        Picker::halfblocks()
+                    } else {
+                        picker
+                    }
                 }
+                Err(_) => Picker::halfblocks(),
             }
-            Err(_) => Picker::halfblocks(),
         };
 
         // iTerm2 3.6 answers the Kitty capability probe, but its Kitty
@@ -550,47 +612,87 @@ impl App {
 
     /// Open image modal for a given image path
     pub fn open_image_modal(&mut self, image_src: &str) {
-        // Skip if images are disabled
+        self.open_image_viewer(image_src, false);
+    }
+
+    /// An activated animation goes straight to playback. Detect it by its
+    /// content so extensionless downloads and single-frame GIFs work too.
+    pub(super) fn open_image_viewer(&mut self, image_src: &str, animated_only: bool) {
         if !self.images_enabled {
             return;
         }
 
-        use crate::tui::image_cache::ImageCache;
-
-        let Ok(path) = self.resolve_image_path(image_src) else {
+        let (Ok(path), Some(picker), Some(worker)) = (
+            self.resolve_image_path(image_src),
+            &self.picker,
+            &self.image_worker,
+        ) else {
             return;
         };
+        if let Some(source) = ViewerSource::load(&path, picker, 0, animated_only) {
+            self.image_modal = source.viewer(path, picker, worker, 0);
+        }
+    }
 
-        // A GIF keeps its delays and a streaming decoder, never every frame:
-        // a screen recording expands to gigabytes of RGBA. Frames are decoded
-        // as playback reaches them, and iTerm2 is sent the original file.
-        let delays = ImageCache::extract_gif_frame_delays(&path)
-            .ok()
-            .filter(|delays| delays.len() > 1);
-        let (first_frame, stream, delays) = match delays {
-            Some(delays) => match StreamingGif::open(&path) {
-                Ok((stream, first)) => (first, Some(stream), delays),
-                Err(_) => return,
-            },
-            None => match ImageCache::extract_first_frame(&path) {
-                Ok(still) => (still, None, vec![0]),
-                Err(_) => return,
-            },
+    fn selected_gallery_image(&self) -> Option<(PathBuf, FileStamp, u16)> {
+        if !self.images_enabled
+            || self.is_image_modal_open()
+            || self.mode != AppMode::CommandPalette
+            || self.tools.active != Tool::Inspect(Panel::Gallery)
+        {
+            return None;
+        }
+        let i = *self
+            .command_palette
+            .filtered
+            .get(self.command_palette.selected)?;
+        let ElementType::Image { src, .. } = &self.interactive_state.elements.get(i)?.element_type
+        else {
+            return None;
         };
+        let path = self.resolve_image_path(src).ok()?;
+        let stamp = *self.image_stamps.get(&path)?;
+        Some((path, stamp, self.tools.inspector.zoom))
+    }
 
-        let (Some(picker), Some(worker)) = (&mut self.picker, &self.image_worker) else {
-            return;
+    /// Only one gallery decode may run at a time. Coalesce rapid changes of
+    /// selection or zoom, and never install a late result for another image.
+    fn sync_gallery_preview(&mut self) -> bool {
+        let wanted = self.selected_gallery_image();
+        let preview = &mut self.gallery_preview;
+
+        let (Some(picker), Some(worker)) = (&self.picker, &self.image_worker) else {
+            return false;
         };
-        let initial_protocol = picker.new_resize_protocol(first_frame);
-        self.image_modal = ImageModalState {
-            path: Some(path),
-            state: Some(worker.wrap(initial_protocol)),
-            player: stream
-                .map(|stream| crate::tui::gif_player::GifPlayer::new(stream, picker.clone())),
-            frame_delays_ms: delays,
-            last_rendered_frame: Some(0),
-            ..Default::default()
-        };
+        if preview.key != wanted {
+            preview.viewer = Default::default();
+        }
+        if let Some(job) = preview.loading.take() {
+            if !job.is_finished() {
+                preview.loading = Some(job);
+                return false;
+            }
+            let source = job.join().ok().flatten();
+            if preview.key == wanted {
+                if let (Some(source), Some((path, _, zoom))) = (source, wanted) {
+                    preview.viewer = source.viewer(path, picker, worker, zoom);
+                }
+                return true;
+            }
+        }
+        if preview.key == wanted {
+            return false;
+        }
+        preview.key = wanted.clone();
+        if let Some((path, _, zoom)) = wanted {
+            let picker = picker.clone();
+            preview.loading = Some(std::thread::spawn(move || {
+                crate::tui::tty::catch_isolated(|| ViewerSource::load(&path, &picker, zoom, false))
+                    .ok()
+                    .flatten()
+            }));
+        }
+        true
     }
 
     /// Dropping the player cancels pending work without joining the decoder on the UI thread.
@@ -635,11 +737,15 @@ impl App {
     /// Present only completed frames. Schedule the next encode immediately,
     /// while the current frame is visible. A manual step bypasses the clock.
     pub(crate) fn advance_modal_animation(&mut self) -> bool {
-        if self.image_modal_frame_count() <= 1 {
+        let native = self.has_native_iterm_modal_animation();
+        let modal = if self.is_image_modal_open() {
+            &mut self.image_modal
+        } else {
+            &mut self.gallery_preview.viewer
+        };
+        if modal.frame_delays_ms.len() <= 1 {
             return false;
         }
-        let native = self.has_native_iterm_modal_animation();
-        let modal = &mut self.image_modal;
         let Some(state) = &mut modal.state else {
             return false;
         };
@@ -725,23 +831,22 @@ impl App {
             return diagrams_arrived;
         };
         let results = worker.drain();
-        let had_results = diagrams_arrived || images_arrived || !results.is_empty();
+        let had_results = self.sync_gallery_preview()
+            || diagrams_arrived
+            || images_arrived
+            || !results.is_empty();
 
         for result in results {
             let mut result = Some(result);
             let mut error = None;
 
-            if self
-                .image_modal
-                .state
-                .as_ref()
-                .is_some_and(|state| state.matches(result.as_ref().expect("result is present")))
-            {
-                error = self
-                    .image_modal
-                    .state
-                    .as_mut()
-                    .and_then(|state| state.update(result.take().expect("result is present")));
+            for viewer in [&mut self.image_modal, &mut self.gallery_preview.viewer] {
+                if let Some(state) = &mut viewer.state
+                    && result.as_ref().is_some_and(|r| state.matches(r))
+                {
+                    error = state.update(result.take().expect("matched viewer"));
+                    break;
+                }
             }
 
             if result.is_some()
@@ -763,7 +868,7 @@ impl App {
     }
 
     pub fn has_pending_image_work(&self) -> bool {
-        if self.downloads.pending() {
+        if self.downloads.pending() || self.gallery_preview.loading.is_some() {
             return true;
         }
         #[cfg(all(feature = "mermaid", unix))]
@@ -779,8 +884,12 @@ impl App {
     /// Returns None if not animating, Some(Duration) otherwise.
     /// Used by the event loop to optimize poll timeout for smooth animation.
     pub fn time_until_next_frame(&self) -> Option<std::time::Duration> {
-        let modal = &self.image_modal;
-        if self.image_modal_frame_count() <= 1 {
+        let modal = if self.is_image_modal_open() {
+            &self.image_modal
+        } else {
+            &self.gallery_preview.viewer
+        };
+        if modal.frame_delays_ms.len() <= 1 {
             return None;
         }
         let native = self.has_native_iterm_modal_animation();
@@ -1228,20 +1337,137 @@ mod image_modal_tests {
         }
     }
 
+    /// Check the actual terminal payload, not just the frame counter. An
+    /// extensionless file exercises the same route as a cached download.
+    #[test]
+    fn activating_an_animation_and_browsing_it_send_changing_full_size_pixels() {
+        use base64::Engine;
+        use ratatui_image::picker::{Picker, ProtocolType};
+        let gif = striped_gif(480, 320);
+        let source = format!("# Demo\n\n![clip]({})", gif.path().display());
+        let mut app = App::new(
+            crate::parser::parse_markdown(&source),
+            "test.md".into(),
+            gif.path().with_file_name("test.md"),
+            Config::default(),
+            ColorMode::Rgb,
+            false,
+        );
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Iterm2);
+        app.picker = Some(picker);
+        app.image_worker = Some(ImageWorker::new());
+        app.images_enabled = true;
+        app.enter_interactive_mode();
+        app.activate_interactive_element().unwrap();
+        assert!(app.is_image_modal_open());
+        assert_eq!(app.image_modal_frame_count(), 3);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        let mut check = |app: &mut App| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            for channel in 0..2 {
+                loop {
+                    assert!(Instant::now() < deadline, "no image for color {channel}");
+                    app.process_image_results();
+                    app.advance_modal_animation();
+                    terminal.draw(|f| crate::tui::ui::render(f, app)).unwrap();
+                    let viewer = if app.is_image_modal_open() {
+                        &app.image_modal
+                    } else {
+                        &app.gallery_preview.viewer
+                    };
+                    if viewer.last_rendered_frame == Some(channel)
+                        && viewer
+                            .state
+                            .as_ref()
+                            .is_some_and(|s| s.has_completed_frame())
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let data = terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .filter_map(|cell| cell.symbol().split_once("doNotMoveCursor=1:"))
+                    .filter_map(|(_, data)| data.split_once('\x07'))
+                    .map(|(payload, _)| {
+                        base64::engine::general_purpose::STANDARD
+                            .decode(payload)
+                            .unwrap()
+                    })
+                    .map(|bytes| image::load_from_memory(&bytes).unwrap().to_rgba8())
+                    .max_by_key(|img| img.width())
+                    .expect("image protocol payload");
+                assert!(
+                    data.width() > 240 && data.height() > 144,
+                    "thumbnail in viewer"
+                );
+                // The outer fifth of each frame has 48 one-pixel blue
+                // stripes. A 240px thumbnail loses these alternating columns.
+                // At 2x the center crop excludes the stripes altogether.
+                let row = data.rows().nth((data.height() / 2) as usize).unwrap();
+                let mut last = false;
+                let mut stripes = 0;
+                for px in row {
+                    let blue = px[2] > 127;
+                    stripes += usize::from(blue && !last);
+                    last = blue;
+                }
+                if app.tools.inspector.zoom == 0 {
+                    assert!(stripes >= 46, "only {stripes} fine lines survived");
+                } else {
+                    assert_eq!(stripes, 0, "zoom should crop both frames");
+                }
+                assert_eq!(
+                    data.get_pixel(data.width() / 2, data.height() / 2)[channel],
+                    255
+                );
+            }
+        };
+        check(&mut app);
+        app.close_image_modal();
+        app.open_tool(Tool::Inspect(Panel::Gallery), String::new());
+        check(&mut app);
+        app.inspector_key(KeyCode::Right, KeyModifiers::NONE);
+        check(&mut app);
+        app.close_command_palette();
+        app.process_image_results();
+        assert!(app.gallery_preview.viewer.player.is_none());
+    }
+
     /// A three-frame GIF whose frames are red, green and blue.
     fn three_frame_gif() -> tempfile::NamedTempFile {
+        striped_gif(1, 1)
+    }
+
+    fn striped_gif(width: u16, height: u16) -> tempfile::NamedTempFile {
         use std::borrow::Cow;
 
         let mut file = tempfile::NamedTempFile::new().expect("temporary gif");
         let palette = [255, 0, 0, 0, 255, 0, 0, 0, 255];
         let mut encoder =
-            gif::Encoder::new(file.as_file_mut(), 1, 1, &palette).expect("gif encoder");
+            gif::Encoder::new(file.as_file_mut(), width, height, &palette).expect("gif encoder");
         for color in 0..3u8 {
             let frame = gif::Frame {
-                width: 1,
-                height: 1,
+                width,
+                height,
                 delay: 2,
-                buffer: Cow::Owned(vec![color]),
+                buffer: Cow::Owned(
+                    (0..width)
+                        .map(|x| {
+                            if x < width / 5 && x % 2 == 1 {
+                                2
+                            } else {
+                                color
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .repeat(height as usize),
+                ),
                 ..gif::Frame::default()
             };
             encoder.write_frame(&frame).expect("frame");

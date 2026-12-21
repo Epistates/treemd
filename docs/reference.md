@@ -308,7 +308,8 @@ Press `Enter` to copy or `Tab` again to clear a selection.
 ### The mouse
 
 Click code to inspect the block or drag across it to copy text. Click an
-image to open the gallery at that image. Press `Enter` to see it full screen.
+animated GIF to play it full screen. Click a still image to open the gallery.
+Click the large preview or press `Enter` to see it full screen.
 
 Click a link to preview its destination in the status bar. Click again or
 press `Enter` to follow it. `Ctrl`+click and `Alt`+click follow it directly.
@@ -337,8 +338,9 @@ section, `y` is quicker.
 ### Images
 
 Images render with the terminal's graphics protocol (kitty, iTerm2 or Sixel),
-and as half blocks where there isn't one. Press `Enter` on a focused image
-to browse the gallery and `Enter` again for full screen and GIF playback.
+and as half blocks where there isn't one. Press `Enter` on a focused animated GIF
+to play it full screen. A still image opens the gallery. Use `:gallery` to
+browse either kind, watch animated previews and zoom into the original image.
 On Linux and macOS with the default features, Mermaid diagrams render as images too, in the theme's light or dark colors, and
 scroll with the text. `--no-images` or `images.enabled = false` turns
 images off. An image that isn't drawn is named by its alt text where it stands,

@@ -404,9 +404,7 @@ pub struct App {
     /// The images the current section shows, which eviction leaves alone.
     image_section: HashSet<PathBuf>,
 
-    // Streaming inline GIF state, keyed with the corresponding protocol cache.
-    // Unlike the modal viewer this retains only the compositing canvas, keeping
-    // long README recordings memory-bounded.
+    pub(crate) gallery_preview: images::GalleryPreview,
 
     // Image modal viewing state (path, current frame, GIF playback).
     pub image_modal: ImageModalState,
@@ -704,6 +702,7 @@ impl App {
 
             // Image modal viewing state (path, GIF playback, etc.)
             image_modal: ImageModalState::default(),
+            gallery_preview: Default::default(),
 
             iterm_animation_target: None,
             iterm_animation_staged: None,

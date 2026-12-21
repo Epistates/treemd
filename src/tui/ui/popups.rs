@@ -566,7 +566,7 @@ pub fn render_save_before_nav_confirm(
 }
 
 /// Render the command palette with fuzzy search
-pub fn render_command_palette(frame: &mut Frame, app: &App, targets: &mut Targets) {
+pub fn render_command_palette(frame: &mut Frame, app: &mut App, targets: &mut Targets) {
     use crate::tui::app::PALETTE_COMMANDS;
     if let crate::tui::app::Tool::Inspect(panel) = app.tools.active {
         return inspect::render(frame, app, targets, panel);
