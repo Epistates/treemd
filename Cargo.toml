@@ -34,6 +34,8 @@ name = "treemd"
 path = "src/main.rs"
 
 [dependencies]
+# OSC 52 clipboard copies are base64 encoded.
+base64 = "0.23"
 # CLI framework
 clap = { version = "4.6", features = ["derive"] }
 # Only the dynamic completions use it, which the feature of that name turns on
@@ -171,7 +173,6 @@ png.opt-level = 2
 fdeflate.opt-level = 2
 
 [dev-dependencies]
-base64 = "0.23"
 # Property tests: parsing, querying, rendering and editing over generated input
 proptest = "1.12"
 criterion = { version = "0.7", default-features = false }
