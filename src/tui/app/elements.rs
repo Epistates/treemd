@@ -195,18 +195,10 @@ impl App {
             return;
         }
         let content = self.current_section_content();
-        if let Some(clipboard) = &mut self.clipboard {
-            match clipboard.set_text(content) {
-                Ok(_) => {
-                    self.status_message = Some("✓ Section copied to clipboard".to_string());
-                }
-                Err(e) => {
-                    self.status_message = Some(format!("✗ Clipboard error: {}", e));
-                }
-            }
-        } else {
-            self.status_message = Some("✗ Clipboard not available".to_string());
-        }
+        self.status_message = Some(match self.copy_to_clipboard(&content) {
+            Ok(()) => "✓ Section copied to clipboard".to_string(),
+            Err(e) => format!("✗ {e}"),
+        });
     }
 
     pub fn copy_anchor(&mut self) {
@@ -220,19 +212,10 @@ impl App {
                 .swap_remove(index);
             let anchor_link = format!("#{}", anchor);
 
-            // Use persistent clipboard for Linux X11 compatibility
-            if let Some(clipboard) = &mut self.clipboard {
-                match clipboard.set_text(anchor_link) {
-                    Ok(_) => {
-                        self.status_message = Some(format!("✓ Anchor link copied: #{}", anchor));
-                    }
-                    Err(e) => {
-                        self.status_message = Some(format!("✗ Clipboard error: {}", e));
-                    }
-                }
-            } else {
-                self.status_message = Some("✗ Clipboard not available".to_string());
-            }
+            self.status_message = Some(match self.copy_to_clipboard(&anchor_link) {
+                Ok(()) => format!("✓ Anchor link copied: {anchor_link}"),
+                Err(e) => format!("✗ {e}"),
+            });
         } else {
             self.status_message = Some("✗ No heading selected".to_string());
         }
@@ -381,15 +364,17 @@ impl App {
         table
     }
 
-    /// Copy text to clipboard
+    /// Copy text to clipboard. Over SSH, and when there is no system
+    /// clipboard, ask the terminal to do it instead (OSC 52).
     pub(super) fn copy_to_clipboard(&mut self, text: &str) -> Result<(), String> {
-        if let Some(clipboard) = &mut self.clipboard {
-            clipboard
+        if crate::tui::osc52::preferred() {
+            return crate::tui::osc52::copy(text);
+        }
+        match &mut self.clipboard {
+            Some(clipboard) => clipboard
                 .set_text(text.to_string())
-                .map_err(|e| format!("Clipboard error: {}", e))?;
-            Ok(())
-        } else {
-            Err("Clipboard not available".to_string())
+                .map_err(|e| format!("Clipboard error: {}", e)),
+            None => crate::tui::osc52::copy(text),
         }
     }
 
