@@ -49,7 +49,7 @@ unicode-width = "0.2"
 unicode-segmentation = "1.13"
 
 # Turbovault integration - OFM parsing with code-block awareness
-turbovault-parser = "4.0.1"
+turbovault-parser = "5.0.0"
 # The parser turbovault-parser is built on, used directly only to locate a
 # table's source range for in-place cell edits, which turbovault's blocks
 # do not carry. Same version line, so it is one copy in the build.
@@ -174,7 +174,7 @@ fdeflate.opt-level = 2
 base64 = "0.23"
 # Property tests: parsing, querying, rendering and editing over generated input
 proptest = "1.12"
-criterion = { version = "0.7", default-features = false }
+criterion = { version = "0.8", default-features = false }
 
 [[bench]]
 name = "documents"
