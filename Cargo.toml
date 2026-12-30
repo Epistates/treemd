@@ -174,7 +174,7 @@ fdeflate.opt-level = 2
 base64 = "0.23"
 # Property tests: parsing, querying, rendering and editing over generated input
 proptest = "1.12"
-criterion = { version = "0.7", default-features = false }
+criterion = { version = "0.8", default-features = false }
 
 [[bench]]
 name = "documents"
