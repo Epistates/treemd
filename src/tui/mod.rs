@@ -8,6 +8,7 @@ mod image_cache;
 mod interactive;
 #[cfg(all(feature = "mermaid", unix))]
 mod mermaid;
+mod osc52;
 mod preview;
 pub mod signals;
 mod syntax;
