@@ -6,8 +6,10 @@ mod gif_player;
 mod help_text;
 mod image_cache;
 mod interactive;
+mod math;
 #[cfg(all(feature = "mermaid", unix))]
 mod mermaid;
+mod osc52;
 mod preview;
 pub mod signals;
 mod syntax;

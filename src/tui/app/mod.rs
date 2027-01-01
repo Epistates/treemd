@@ -1608,7 +1608,7 @@ mod display_filter_tests {
         let body = "- [ ] top one\n  - [ ] sub a\n- [ ] costs $5 and $10";
         let mut app = app_with(&format!("# Tasks\n\n{body}\n"));
         app.select_outline_index(0);
-        assert!(app.config.content.hide_latex);
+        app.config.content.hide_latex = true;
         assert_eq!(app.displayed_section_content().as_str(), body);
     }
 }

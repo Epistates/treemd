@@ -8,7 +8,7 @@
 //! edit never lands in fenced code that merely looks like a table or a task
 //! list, or in a table or a task the app does not offer.
 
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 /// Inner byte ranges of outermost details blocks. Match the block parser's
 /// tag pairing, including nested tags, attributes and literal examples in code.
@@ -55,7 +55,8 @@ fn details_ranges(markdown: &str) -> Vec<Range<usize>> {
 /// The block parser trims the Markdown following the summary before
 /// parsing its children. Keep the offset into the original file.
 pub(super) fn details_body(markdown: &str, index: usize, count: usize) -> Option<Range<usize>> {
-    let ranges = details_ranges(markdown);
+    let markdown = without_comments(markdown);
+    let ranges = details_ranges(&markdown);
     if ranges.len() != count {
         return None;
     }
@@ -68,17 +69,27 @@ pub(super) fn details_body(markdown: &str, index: usize, count: usize) -> Option
     Some(start..start + body.trim().len())
 }
 
-/// Hide the contents of details blocks without moving any source offsets.
-fn without_details(markdown: &str) -> std::borrow::Cow<'_, str> {
+/// The block parser omits Obsidian comments. Keep their bytes as spaces so
+/// edits after a hidden task or table still address the original document.
+fn without_comments(markdown: &str) -> Cow<'_, str> {
+    mask_ranges(markdown, turbovault_parser::comment_ranges(markdown))
+}
+
+fn without_details(markdown: &str) -> Cow<'_, str> {
+    // Keep each opening tag to end a list or table at the same point as
+    // the block parser's placeholder.
+    let ranges = details_ranges(markdown)
+        .into_iter()
+        .map(|body| body.start..body.end + "</details>".len());
+    mask_ranges(markdown, ranges)
+}
+
+fn mask_ranges(markdown: &str, ranges: impl IntoIterator<Item = Range<usize>>) -> Cow<'_, str> {
     let mut masked: Option<String> = None;
-    for body in details_ranges(markdown) {
-        let inside = body.start;
-        let end = body.end + "</details>".len();
+    for range in ranges {
         let out = masked.get_or_insert_with(|| String::with_capacity(markdown.len()));
-        out.push_str(&markdown[out.len()..inside]);
-        // The opening tag stays: it is a block of its own where the parser
-        // puts its placeholder, and ends a list or a table the same way.
-        out.extend(markdown[inside..end].bytes().map(|byte| match byte {
+        out.push_str(&markdown[out.len()..range.start]);
+        out.extend(markdown[range].bytes().map(|byte| match byte {
             b'\n' | b'\r' => char::from(byte),
             _ => ' ',
         }));
@@ -96,7 +107,10 @@ fn without_details(markdown: &str) -> std::borrow::Cow<'_, str> {
 /// table or a task here is what was one when the user selected it.
 fn parser_options() -> pulldown_cmark::Options {
     use pulldown_cmark::Options;
-    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
+    Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
 }
 
 /// Byte ranges of the top-level tables in `markdown`, in document order.
@@ -182,8 +196,8 @@ pub fn table_cell_range(
 ) -> Result<Range<usize>, String> {
     let section_start = line_start(content, section_start_line)
         .ok_or_else(|| format!("Line {section_start_line} is past the end of the document"))?;
-    let section = &content[section_start..];
-    let table = top_level_tables(section)
+    let section = without_comments(&content[section_start..]);
+    let table = top_level_tables(&section)
         .into_iter()
         .nth(table_index)
         .ok_or_else(|| format!("Table {table_index} not found"))?;
@@ -195,7 +209,7 @@ pub fn table_cell_range(
     // loses its leading spaces.
     let table_start = section_start + table.start;
     let mut offset = content[..table_start].rfind('\n').map_or(0, |i| i + 1);
-    let (line, line_offset) = content[offset..section_start + table.end]
+    let (line, line_offset) = section[offset - section_start..table.end]
         .split_inclusive('\n')
         .map(|segment| {
             let at = offset;
@@ -209,7 +223,11 @@ pub fn table_cell_range(
         .into_iter()
         .nth(col)
         .ok_or_else(|| format!("Column {col} out of range in table {table_index} row {row}"))?;
-    Ok(line_offset + span.start..line_offset + span.end)
+    let range = line_offset + span.start..line_offset + span.end;
+    if content[range.clone()] != line[span] {
+        return Err("This cell contains a hidden comment and cannot be edited safely".into());
+    }
+    Ok(range)
 }
 
 /// The source text of one table cell, exactly as written between its pipes:
@@ -281,7 +299,8 @@ fn task_states(markdown: &str) -> Vec<(usize, bool, bool)> {
 /// `x` between its brackets, by its byte offset, with whether it is checked,
 /// in document order.
 pub fn top_level_tasks(markdown: &str) -> Vec<(usize, bool)> {
-    let markdown = without_details(markdown);
+    let visible = without_comments(markdown);
+    let markdown = without_details(&visible);
     task_states(&markdown)
         .into_iter()
         .filter(|(_, _, top_level)| *top_level)
@@ -291,7 +310,7 @@ pub fn top_level_tasks(markdown: &str) -> Vec<(usize, bool)> {
 
 /// Every task in `markdown`, by byte offset and checked state.
 pub(crate) fn all_task_states(markdown: &str) -> Vec<(usize, bool)> {
-    task_states(markdown)
+    task_states(&without_comments(markdown))
         .into_iter()
         .map(|(offset, checked, _)| (offset, checked))
         .collect()
@@ -360,6 +379,25 @@ mod tests {
         let content = "```\n- [ ] fake\n```\n- [ ] real\n";
         assert_eq!(top_level_tasks(content).len(), 1);
         assert_eq!(toggle(content, 0), "```\n- [ ] fake\n```\n- [x] real\n");
+    }
+
+    #[test]
+    fn obsidian_comments_do_not_shift_edits_onto_hidden_tasks_or_tables() {
+        let body = "- [ ] task\n\n| A | B |\n|---|---|\n| 1 | 2 |\n";
+        let hidden = format!("%% α\n{body}%%\n\n");
+        let content = format!("{hidden}{body}");
+        assert_eq!(all_task_states(&content), [(hidden.len() + 3, false)]);
+        assert_eq!(
+            toggle(&content, 0),
+            format!("{hidden}{}", body.replace("[ ]", "[x]"))
+        );
+        assert_eq!(
+            replace_table_cell(&content, 0, 0, 1, 0, "X").unwrap(),
+            format!("{hidden}{}", body.replace("1", "X"))
+        );
+        let inline = "| A | B |\n|---|---|\n| 1 %% a | b %% | 2 |\n";
+        assert!(table_cell_range(inline, 0, 0, 1, 0).is_err());
+        assert_eq!(table_cell_source(inline, 0, 0, 1, 1).unwrap(), " 2 ");
     }
 
     #[test]

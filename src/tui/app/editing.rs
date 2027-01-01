@@ -275,7 +275,19 @@ impl App {
                 .flat_map(char::to_lowercase)
                 .collect()
         };
-        if letters(&source) != letters(cell_value) {
+        // Compare the same Unicode formula shown in the explorer, but
+        // always seed the draft with the original LaTeX below.
+        let displayed = if source.contains('$') && !self.show_raw_source {
+            crate::tui::ui::util::filter_content(
+                &source,
+                false,
+                self.latex_filter_active(),
+                self.should_latex_aggressive(),
+            )
+        } else {
+            source.clone()
+        };
+        if letters(&displayed) != letters(cell_value) {
             return Err(
                 "Could not find this cell in the file, so it cannot be edited safely".to_string(),
             );
@@ -682,6 +694,19 @@ mod save_tests {
         app.discard_pending_edits();
         assert!(!app.has_unsaved_changes());
         assert_eq!(app.document.content, original);
+    }
+
+    #[test]
+    fn editing_a_formula_preserves_other_math_and_undo_restores_the_source() {
+        let original = "# A\n\n$$E=mc^2$$\n\n| a | b |\n|---|---|\n| $x^2$ | $y^2$ |\n";
+        let (_dir, _, mut app) = file_app(original);
+        app.select_outline_index(0);
+        edit_first_body_cell(&mut app, "$x^3$");
+        assert_eq!(app.document.content, original.replace("$x^2$", "$x^3$"));
+        app.discard_pending_edits();
+        assert_eq!(app.document.content, original);
+        app.show_raw_source = true;
+        assert!(app.displayed_section_content().contains("$$E=mc^2$$"));
     }
 
     /// A checkbox saves immediately, but a table edit waiting in the same

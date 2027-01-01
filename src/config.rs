@@ -155,7 +155,7 @@ pub struct ContentConfig {
     #[serde(default = "default_hide_frontmatter")]
     pub hide_frontmatter: bool,
 
-    /// Hide LaTeX math expressions ($...$, $$...$$, \begin{...}) (default: true)
+    /// Hide LaTeX math expressions ($...$, $$...$$, \begin{...}) (default: false)
     #[serde(default = "default_hide_latex")]
     pub hide_latex: bool,
 
@@ -232,7 +232,7 @@ fn default_hide_frontmatter() -> bool {
 }
 
 fn default_hide_latex() -> bool {
-    true
+    false
 }
 
 fn default_latex_aggressive() -> bool {
@@ -923,7 +923,7 @@ mod tests {
         assert!(!c.terminal.warned_terminal_app);
         assert!(c.images.enabled);
         assert!(c.content.hide_frontmatter);
-        assert!(c.content.hide_latex);
+        assert!(!c.content.hide_latex);
         assert!(c.path.is_none());
     }
 

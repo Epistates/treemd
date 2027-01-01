@@ -504,7 +504,8 @@ pub fn strip_latex(content: &str, aggressive: bool) -> String {
     static BARE_CMD: OnceLock<Regex> = OnceLock::new();
     static BARE_CMD_EOL: OnceLock<Regex> = OnceLock::new();
 
-    let superscript = SUPERSCRIPT.get_or_init(|| Regex::new(r"\^\{?([0-9+\-=()nix])\}?").unwrap());
+    let superscript = SUPERSCRIPT
+        .get_or_init(|| Regex::new(r"\^(?:\{([0-9+\-=()nix])\}|([0-9+\-=()nix]))").unwrap());
     let subscript = SUBSCRIPT.get_or_init(|| {
         Regex::new(
             r"_(?:\{([0-9+\-=()aehijklmnoprstuvx])\}|([0-9+\-=()aehijklmnoprstuvx])([^a-zA-Z_]|$))",
@@ -666,7 +667,14 @@ pub fn strip_latex(content: &str, aggressive: bool) -> String {
     // Replace ^x with superscript if x is in map
     result = superscript
         .replace_all(&result, |caps: &Captures| {
-            let val = caps[1].chars().next().unwrap();
+            let val = caps
+                .get(1)
+                .or_else(|| caps.get(2))
+                .unwrap()
+                .as_str()
+                .chars()
+                .next()
+                .unwrap();
             to_superscript(val)
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| caps[0].to_string())
@@ -837,6 +845,9 @@ pub fn filter_content(
         result = strip_frontmatter(&result);
     }
 
+    // Protect both inline math forms before the legacy filter treats
+    // backticks as literal code or rewrites individual scripts.
+    result = crate::tui::math::prepare(result, hide_latex);
     if hide_latex {
         result = strip_latex(&result, latex_aggressive);
     }

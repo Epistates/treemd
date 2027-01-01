@@ -131,7 +131,7 @@ jobs:
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install cross
-        run: cargo install cross --git https://github.com/cross-rs/cross --rev 02c30c0ece2e760318cfba6c0508c694c524d9a6 --locked
+        run: cargo install cross --git https://github.com/cross-rs/cross --rev c6efdb2f20a51d552338ba95cbc51de406a944aa --locked
       - name: Build
         run: cross build --locked --target x86_64-unknown-linux-musl
       # The checkout is mounted read-only: the container only runs the binary.
@@ -225,7 +225,7 @@ jobs:
       - name: Fuzz document parsing
         if: matrix.check == 'fuzz'
         run: |
-          cargo +stable install --locked cargo-fuzz --version 0.13.1
+          cargo +stable install --locked cargo-fuzz --version 0.13.2
           cargo +nightly fuzz run markdown -- -max_total_time=120 -max_len=8192 -timeout=10
       - name: Branch coverage
         if: matrix.check == 'coverage'

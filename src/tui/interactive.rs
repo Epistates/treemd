@@ -65,6 +65,14 @@ pub struct Pictures {
     pub failed_diagrams: std::collections::HashSet<u64>,
 }
 
+fn text_code_lines(language: Option<&str>, content: &str) -> usize {
+    if language == Some("math") {
+        super::math::height(content)
+    } else {
+        2 + content.lines().count()
+    }
+}
+
 impl Pictures {
     /// Every image and diagram of `blocks` drawn, for a test of the rows
     /// they are given.
@@ -120,7 +128,7 @@ impl Pictures {
     pub fn code_lines(&self, language: Option<&str>, content: &str) -> usize {
         match self.diagram_rows(language, content) {
             Some(rows) => 1 + rows,
-            None => 2 + content.lines().count(),
+            None => text_code_lines(language, content),
         }
     }
 
@@ -468,7 +476,7 @@ impl InteractiveState {
 
                                     // The code it is: only a top-level mermaid block
                                     // is drawn as a diagram.
-                                    let code_lines = 2 + content.lines().count();
+                                    let code_lines = text_code_lines(language.as_deref(), content);
 
                                     self.elements.push(InteractiveElement {
                                         id: nested_id,
@@ -704,7 +712,7 @@ impl InteractiveState {
 
                                     // The code it is: only a top-level mermaid block
                                     // is drawn as a diagram.
-                                    let lines = 2 + content.lines().count();
+                                    let lines = text_code_lines(language.as_deref(), content);
 
                                     self.elements.push(InteractiveElement {
                                         id,
@@ -1075,7 +1083,9 @@ pub(crate) fn count_single_block_lines(block: &Block, pictures: &Pictures) -> us
         // as a diagram all the same, so a mermaid block in a list item was
         // measured at twenty-five rows and more where four were drawn, and
         // its diagram was drawn over the text that followed.
-        Block::Code { content, .. } => 2 + content.lines().count(),
+        Block::Code {
+            language, content, ..
+        } => text_code_lines(language.as_deref(), content),
         // An item is not one row. Its content carries a line per nested item,
         // and the renderer draws its nested blocks underneath it, so a step
         // holding a fenced block is four rows rather than one. Mirrors what

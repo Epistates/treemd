@@ -3051,6 +3051,35 @@ fn render_code_block(
     fences: CodeFences,
     available_width: Option<u16>,
 ) -> Vec<Line<'static>> {
+    if language == Some("math") {
+        let width = available_width.map(usize::from).unwrap_or_default();
+        let (rows, axis) = crate::tui::math::display(
+            content,
+            available_width.map_or(usize::MAX, |w| usize::from(w.saturating_sub(2))),
+        );
+        let widest = rows
+            .iter()
+            .map(|s| Line::from(s.as_str()).width())
+            .max()
+            .unwrap_or(0);
+        let indent = (width.saturating_sub(widest) / 2).max(2.min(width.saturating_sub(widest)));
+        return rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let mut line = Line::default();
+                if selected && i == axis && width >= 2 {
+                    line.push_span(Span::styled("→ ", theme.marker_style()));
+                }
+                line.push_span(" ".repeat(indent.saturating_sub(line.width())));
+                line.push_span(Span::styled(
+                    row,
+                    theme.content_style().fg(theme.inline_code_fg),
+                ));
+                line
+            })
+            .collect();
+    }
     let lang_str = language.unwrap_or("");
     let mut lines = Vec::new();
 
@@ -4121,6 +4150,34 @@ mod tests {
     }
 
     #[test]
+    fn github_math_reaches_the_screen() {
+        let md = r"Split <span>$</span>100 using $100/2$ or $`\sqrt{\$4}`$ and `$x^2$`.
+
+**Energy**\
+$$E=mc^2$$
+
+```math
+\begin{bmatrix}1&2\\3&4\end{bmatrix}
+```
+
+[Next](next.md)";
+        let prepared = util::filter_content(md, false, false, false);
+        let rows = drawn_rows(&prepared, Some(ElementId::new(2, None)));
+        let visible: Vec<_> = rows.iter().filter(|r| !r.is_empty()).collect();
+        assert_eq!(visible[0], "Split $100 using 100/2 or √$4 and $x^2$.");
+        assert_eq!(visible[1], "Energy");
+        assert!(visible[2].starts_with("→ ") && visible[2].ends_with("E=mc²"));
+        assert!(visible[3].contains('⎡') && visible[4].contains('⎦'));
+        assert!(visible[5].contains("Next"));
+        let blocks = parse_content(&prepared, 0);
+        assert!(matches!(&blocks[2], ContentBlock::Code {content,..} if content.trim()=="E=mc^2"));
+        assert_eq!(
+            crate::tui::interactive::count_single_block_lines(&blocks[3], &Pictures::default()),
+            2
+        );
+    }
+
+    #[test]
     fn linked_badges_show_each_label_once() {
         let rows = drawn_rows(
             "[![Crates.io](crate.svg)](https://crates.io)\n\
@@ -4252,6 +4309,64 @@ mod screen_tests {
                     .collect::<String>()
             })
             .collect()
+    }
+
+    #[test]
+    fn equations_reflow_as_a_unit_on_resize() {
+        let mut app = app_with("# A\n\n$$abcdefghijklmnop = \\frac{1}{2}$$\n\n[Next](next.md)");
+        for width in [100, 26, 100] {
+            let screen = draw(&mut app, width, 18).join("\n");
+            let expected = if width == 26 {
+                "1/2"
+            } else {
+                "abcdefghijklmnop = ───"
+            };
+            assert!(
+                screen.contains(expected) && screen.contains("Next"),
+                "{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn equations_switch_between_rendered_and_source_views() {
+        let mut app = app_with(
+            r"# Examples
+
+Split <span>$</span>100 using $100/2$. The cost is $\$50$.
+
+$`\sqrt{x_1 * x_2}`$
+
+$$
+\frac{1}{2} \leq \pi
+$$
+
+```math
+E=mc^2
+```
+
+```text
+$x^2$
+```",
+        );
+        let screen = draw(&mut app, 110, 32).join("\n");
+        for expected in [
+            "Split $100 using 100/2. The cost is $50.",
+            "√(x₁ * x₂)",
+            "─── ≤ π",
+            "E=mc²",
+            "$x^2$",
+        ] {
+            assert!(screen.contains(expected), "missing {expected} in {screen}");
+        }
+        app.execute_action(Action::ToggleRawSource);
+        let raw = draw(&mut app, 110, 32).join("\n");
+        assert!(
+            raw.contains(r"\frac{1}{2} \leq \pi") && raw.contains("```math"),
+            "{raw}"
+        );
+        app.execute_action(Action::ToggleRawSource);
+        assert!(draw(&mut app, 110, 32).join("\n").contains("E=mc²"));
     }
 
     #[test]
@@ -4774,6 +4889,44 @@ mod screen_tests {
         assert_eq!(util::tail_with_ellipsis("short", 10), "short");
         assert_eq!(util::tail_with_ellipsis("0123456789", 5), "…6789");
         assert_eq!(util::tail_with_ellipsis("日本語日本語", 5), "…本語");
+    }
+
+    #[test]
+    fn gallery_formulas_match_with_either_latex_setting() {
+        let gallery = include_str!("../../../tests/docs/test_math.md");
+        let section = |title: &str, legacy: bool| {
+            let body = gallery.split("## ").find(|s| s.starts_with(title)).unwrap();
+            // A display equation elsewhere activates the legacy document filter.
+            let md = format!("# {body}\n\n$$x^2$$");
+            let mut config = crate::Config::default();
+            config.content.hide_latex = legacy;
+            App::new(
+                crate::parser::parse_markdown(&md),
+                "t.md".into(),
+                std::path::PathBuf::from("<stdin>"),
+                config,
+                ColorMode::Rgb,
+                false,
+            )
+        };
+        for legacy in [false, true] {
+            let mut app = section("GitHub syntax", legacy);
+            let screen = draw(&mut app, 120, 32).join("\n");
+            assert_eq!(screen.matches("√(3x-1)+(1+x)²").count(), 2, "{screen}");
+            let title = screen.lines().find(|row| row.contains("Cauchy")).unwrap();
+            assert!(!title.contains('\\'), "{title}");
+            let mut app = section("Table cells", legacy);
+            assert_eq!(app.latex_filter_active(), legacy);
+            draw(&mut app, 110, 28);
+            app.open_inline_table(app.content_view.tables[0].1);
+            let screen = draw(&mut app, 110, 28);
+            assert!(
+                screen
+                    .iter()
+                    .any(|row| row.contains("Hypotenuse") && row.contains("√(a²+b²)")),
+                "{screen:#?}"
+            );
+        }
     }
 
     #[test]

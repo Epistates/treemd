@@ -43,6 +43,8 @@ Run `treemd` without arguments to open the only Markdown file in the current
 directory. If there are several, the file picker opens with the README
 selected when present.
 
+The reader displays [GitHub-style math](docs/reference.md#mathematical-expressions) inline and in equation blocks, even offline.
+
 ### Navigate a document
 
 Open this README, press `s`, and type `install`. The outline narrows as you

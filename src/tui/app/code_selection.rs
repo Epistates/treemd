@@ -126,11 +126,13 @@ impl App {
         // The first click on text places the keyboard anchor. Do not
         // overwrite the clipboard just because this row was preselected.
         let repeat = eager
-            || (p.selected == index
+            || (v.mark.is_none()
+                && p.selected == index
                 && v.pick.top.is_some()
                 && v.pick.column == anchor.x
                 && v.pick.span.is_none());
         v.code_move();
+        v.mark = None;
         v.pick.press = Some(Press {
             at,
             anchor,

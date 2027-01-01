@@ -262,11 +262,9 @@ fn the_extracted_shape_of_every_construct_is_unchanged() {
     }
 }
 
-/// The parser reads a `{...}` block that ends a heading as attributes and
-/// drops it, whatever is inside: `## GET /users/{id}` was listed as
-/// `GET /users/` and `-s 'GET /users/{id}'` found nothing. Only a block of
-/// `#id`, `.class` and `key=value` tokens (or Pandoc's `-`) is attributes;
-/// anything else is the heading's text.
+/// Before turbovault-parser 5, treemd had to restore literal braces that
+/// the parser mistook for attributes, such as the `{id}` in `GET /users/{id}`.
+/// Keep both literal braces and quoted attribute values covered.
 #[test]
 fn a_heading_keeps_a_trailing_brace_block_that_is_not_attributes() {
     for (source, text) in [
@@ -304,6 +302,7 @@ fn a_heading_keeps_a_trailing_brace_block_that_is_not_attributes() {
         ("## Pandoc {-}\n", "Pandoc"),
         ("## Pandoc {#sec:intro .unnumbered}\n", "Pandoc"),
         ("## Quarto {background-color=\"aqua\"}\n", "Quarto"),
+        ("## Quarto {title=\"two words\"}\n", "Quarto"),
         ("## Mixed {#id data-level=2}\n", "Mixed"),
         ("Setext {#id}\n============\n", "Setext"),
         // Never an attribute block, and untouched.
@@ -347,9 +346,8 @@ fn a_restored_brace_block_leaves_offsets_alone() {
 /// in its image's alt, `heading-img`, copied into the heading text as well as
 /// onto the image (Epistates/turbovault#78).
 ///
-/// The headings under `Braces` are as treemd reports them, not the parser:
-/// it drops every trailing `{...}` block, and treemd puts back the ones that
-/// are text. See `a_heading_keeps_a_trailing_brace_block_that_is_not_attributes`.
+/// The headings under `Braces` distinguish placeholders from attributes.
+/// See `a_heading_keeps_a_trailing_brace_block_that_is_not_attributes`.
 const EXPECTED: &str = r#"== headings ==
 h1 "Heading with an image"
 h2 "Lists"
