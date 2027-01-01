@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2027-01-01
+
 ### Changed
 
 - Building treemd from source now requires Rust 1.95 or newer. Updated `turbovault-parser` to 6 and `notify` to 9.
