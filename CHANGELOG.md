@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Building treemd from source now requires Rust 1.95 or newer. Updated `turbovault-parser` to 6 and `notify` to 9.
+- Ordered lists display their starting numbers. The `--list -o json` output now includes list `start` values, task markers in `task_status`, and structured footnote references and definitions.
+
 ### Added
 
 - Render GitHub inline and display math offline, including `math` fences ([#134](https://github.com/Epistates/treemd/issues/134)). Display equations stack fractions and sum limits, align matrices, and switch to compact notation in narrow panes. Focus an equation and press `y` to copy its LaTeX. The older `hide_latex` filter now defaults to false.

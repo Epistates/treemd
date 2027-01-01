@@ -40,6 +40,15 @@ with tempfile.TemporaryDirectory() as directory:
                        LANG="en_US.UTF-8", PATH=os.defpath))
     try:
         expect(fd, b"Alpha")
+        if sys.platform == "linux":
+            # The watcher is active before the first frame. Editors often
+            # replace the file on save. The next write must still be seen.
+            replacement = doc.with_suffix(".tmp")
+            replacement.write_text(doc.read_text().replace("paragraph", "paragraph revised", 1))
+            replacement.replace(doc)
+            expect(fd, b"revised")
+            doc.write_text(doc.read_text().replace("revised", "REVISED"))
+            expect(fd, b"REVISED")
         os.write(fd, b"j")
         expect(fd, b"Second")
         resize(fd, 18, 55)

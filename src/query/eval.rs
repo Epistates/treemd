@@ -1572,7 +1572,9 @@ fn extract_blocks(content: &str) -> ExtractedBlocks {
                         end_line: *end_line,
                     });
                 }
-                Block::Image { alt, src, title } if images == Images::Collect => {
+                Block::Image {
+                    alt, src, title, ..
+                } if images == Images::Collect => {
                     out.images.push(ImageValue {
                         alt: alt.clone(),
                         src: src.clone(),
@@ -1606,7 +1608,7 @@ fn extract_blocks(content: &str) -> ExtractedBlocks {
                         collect_inline_images(inline, out);
                     }
                 }
-                Block::List { ordered, items } => {
+                Block::List { ordered, items, .. } => {
                     // Pushed before descending so a nested list follows its
                     // parent, in document order.
                     out.lists.push(ListValue {
@@ -1632,7 +1634,7 @@ fn extract_blocks(content: &str) -> ExtractedBlocks {
                     });
                     walk(blocks, out, images);
                 }
-                Block::Details { blocks, .. } => {
+                Block::Details { blocks, .. } | Block::FootnoteDefinition { blocks, .. } => {
                     walk(blocks, out, images);
                 }
                 _ => {}

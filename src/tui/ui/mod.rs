@@ -2135,7 +2135,11 @@ fn render_markdown_with_blocks(
                     first..lines.len(),
                 ));
             }
-            ContentBlock::List { ordered, items } => {
+            ContentBlock::List {
+                ordered,
+                items,
+                start,
+            } => {
                 for (idx, item) in items.iter().enumerate() {
                     // Check if this specific list item (checkbox) is selected
                     let is_item_selected = selected_element_id
@@ -2217,7 +2221,7 @@ fn render_markdown_with_blocks(
                                     let checkbox = if checked { "☑" } else { "☐" };
                                     format!("{} ", checkbox)
                                 } else if *ordered {
-                                    format!("{}. ", idx + 1)
+                                    format!("{}. ", start.unwrap_or(1) + idx as u64)
                                 } else {
                                     "• ".to_string()
                                 };
@@ -2304,7 +2308,7 @@ fn render_markdown_with_blocks(
                             let checkbox = if checked { "☑" } else { "☐" };
                             format!("{} ", checkbox)
                         } else if *ordered {
-                            format!("{}. ", idx + 1)
+                            format!("{}. ", start.unwrap_or(1) + idx as u64)
                         } else {
                             "• ".to_string()
                         };
@@ -2758,6 +2762,13 @@ fn render_markdown_with_blocks(
                     Style::default().fg(theme.border_unfocused),
                 )]));
             }
+            _ => lines.extend(render_block_to_lines(
+                block,
+                highlighter,
+                theme,
+                available_width,
+                fences,
+            )),
         }
 
         // Add blank line after most blocks for spacing
@@ -3249,12 +3260,16 @@ fn render_block_to_lines(
                 document_table(headers, alignments, rows, theme, available_width, false);
             lines.extend(table_lines);
         }
-        ContentBlock::List { ordered, items } => {
+        ContentBlock::List {
+            ordered,
+            items,
+            start,
+        } => {
             for (i, item) in items.iter().enumerate() {
                 let marker = match item.checked {
                     Some(true) => "☑ ".to_string(),
                     Some(false) => "☐ ".to_string(),
-                    None if *ordered => format!("{}. ", i + 1),
+                    None if *ordered => format!("{}. ", start.unwrap_or(1) + i as u64),
                     None => "• ".to_string(),
                 };
 
@@ -3341,6 +3356,27 @@ fn render_block_to_lines(
                 Style::default().fg(theme.border_unfocused),
             )]));
         }
+        ContentBlock::FootnoteDefinition { label, blocks } => {
+            lines.push(Line::from(Span::styled(
+                format!("[^{label}]:"),
+                theme.bold_style(),
+            )));
+            for nested in blocks {
+                lines.extend(render_block_to_lines(
+                    nested,
+                    highlighter,
+                    theme,
+                    available_width,
+                    fences,
+                ));
+            }
+        }
+        _ => lines.extend(
+            block
+                .to_plain_text()
+                .lines()
+                .map(|line| Line::from(line.to_owned())),
+        ),
     }
 
     lines
@@ -3408,6 +3444,12 @@ fn inline_spans(
                         .add_modifier(Modifier::CROSSED_OUT),
                 ));
             }
+            InlineElement::FootnoteReference { label } => {
+                spans.push(Span::styled(format!("[^{label}]"), theme.bold_style()));
+            }
+            InlineElement::InlineFootnote { content, .. } => {
+                spans.push(Span::styled(format!("^[{content}]"), theme.text_style()));
+            }
             // An image that is drawn is drawn in rows of its own, under
             // the text, and leaves nothing in it.
             InlineElement::Image { src, .. } if pictures.shows(src) => {}
@@ -3436,6 +3478,10 @@ fn inline_spans(
                         .add_modifier(Modifier::ITALIC),
                 ));
             }
+            _ => spans.push(Span::styled(
+                element.to_plain_text().to_owned(),
+                theme.text_style(),
+            )),
         }
     }
 
@@ -4038,6 +4084,7 @@ mod tests {
 
         let cases = [
             "a paragraph\n",
+            "See note[^a].\n\n[^a]: text\n",
             "# heading\n",
             "---\n",
             "```rust\nfn x() {}\n```\n",
@@ -4178,6 +4225,14 @@ $$E=mc^2$$
     }
 
     #[test]
+    fn footnote_labels_and_text_stay_visible() {
+        assert_eq!(
+            drawn_rows("See note[^a].\n\n[^a]: text\n", None),
+            ["See note[^a].", "", "[^a]:", "text", ""]
+        );
+    }
+
+    #[test]
     fn linked_badges_show_each_label_once() {
         let rows = drawn_rows(
             "[![Crates.io](crate.svg)](https://crates.io)\n\
@@ -4227,6 +4282,16 @@ $$E=mc^2$$
         assert_eq!(
             drawn_rows("1. one\n   1. sub a\n   2. sub b\n2. two\n", None),
             ["  1. one", "     1. sub a", "     2. sub b", "  2. two", ""]
+        );
+        assert_eq!(
+            drawn_rows("3. three\n\n   7. sub a\n   8. sub b\n4. four\n", None),
+            [
+                "  3. three",
+                "     7. sub a",
+                "     8. sub b",
+                "  4. four",
+                ""
+            ]
         );
         assert_eq!(
             drawn_rows("- a\n  - b\n\n  para under a\n", None),

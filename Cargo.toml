@@ -10,7 +10,7 @@ categories = ["command-line-utilities", "text-processing"]
 repository = "https://github.com/epistates/treemd"
 documentation = "https://docs.rs/treemd"
 readme = "README.md"
-rust-version = "1.90"
+rust-version = "1.95"
 # Keep the crates.io package small: no README images, CI config or dev
 # tooling. crates.io resolves the README's image links against `repository`.
 exclude = [
@@ -54,7 +54,7 @@ unicode-width = "=0.2.2"
 unicode-segmentation = "1.14"
 
 # Turbovault integration - OFM parsing with code-block awareness
-turbovault-parser = "5.0.0"
+turbovault-parser = "6.0.0"
 # Markdown source ranges for table edits and GitHub math delimiters.
 pulldown-cmark = { version = "0.13", default-features = false }
 latex-to-unicode = "0.1.1"
@@ -113,7 +113,7 @@ strum = { version = "0.28", features = ["derive"] }
 supports-color = "3.0"
 
 # File system watching for live reload
-notify = "8.2"
+notify = "9.0"
 
 # Open files in editor with line:column positioning
 opensesame = { version = "0.1.1", features = ["serde"] }
