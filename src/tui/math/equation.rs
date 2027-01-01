@@ -107,7 +107,7 @@ impl Equation {
 
     fn matrix(kind: MatrixKind, rows: &[Vec<Vec<Node>>]) -> Self {
         let (left, right) = match kind {
-            MatrixKind::Plain => ("", ""),
+            MatrixKind::Plain | MatrixKind::Aligned => ("", ""),
             MatrixKind::Paren => ("(", ")"),
             MatrixKind::Bracket => ("[", "]"),
             MatrixKind::Brace => ("{", "}"),
@@ -134,10 +134,14 @@ impl Equation {
         for row in grid {
             let axis = row.iter().map(|p| p.axis).max().unwrap_or(0);
             let mut x = usize::from(!left.is_empty());
-            for (cell, &width) in row.into_iter().zip(&widths) {
+            for (column, (cell, &width)) in row.into_iter().zip(&widths).enumerate() {
                 let top = y + axis - cell.axis;
-                out.place(cell, x, top);
-                x += width + 2;
+                // In aligned equations each & joins a right-aligned left
+                // side to a left-aligned relation and right side.
+                let lhs = matches!(kind, MatrixKind::Aligned) && column.is_multiple_of(2);
+                let padding = if lhs { width - cell.width } else { 0 };
+                out.place(cell, x + padding, top);
+                x += width + if lhs { 1 } else { 2 };
             }
             y = out.height.max(y + 1);
         }

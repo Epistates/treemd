@@ -47,15 +47,17 @@ clap_mangen = "0.3"
 ureq = "3"
 html5gum = "0.9.2"
 
-unicode-width = "0.2"
+# 0.2.3 counts halfwidth sound marks twice with ratatui-core 0.1.2.
+# Keep fresh installs and the fuzz workspace in sync with the main lockfile.
+unicode-width = "=0.2.2"
 # Grapheme clusters for wrapping the content pane; the version ratatui uses.
-unicode-segmentation = "1.13"
+unicode-segmentation = "1.14"
 
 # Turbovault integration - OFM parsing with code-block awareness
-turbovault-parser = "4.0.1"
+turbovault-parser = "5.0.0"
 # Markdown source ranges for table edits and GitHub math delimiters.
 pulldown-cmark = { version = "0.13", default-features = false }
-latex-to-unicode = "0.1.0"
+latex-to-unicode = "0.1.1"
 
 # Serialization for JSON output. `preserve_order` keeps an object's keys in
 # the order a query wrote them, `{b: 2, a: 1}` printing as written. It used
@@ -64,7 +66,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 
 # Query language support
-indexmap = { version = "2.14", features = ["serde"] }
+indexmap = { version = "2.15", features = ["serde"] }
 regex = "1.13"
 
 # TUI framework
@@ -82,7 +84,7 @@ two-face = "0.5.3"
 syntect = { version = "5.3", default-features = false, features = ["default-themes", "plist-load", "regex-onig"] }
 
 # Clipboard support
-arboard = { version = "3.6", features = ["wayland-data-control"] }
+arboard = { version = "3.7", features = ["wayland-data-control"] }
 
 # Open URLs in default browser
 open = "5.4"
@@ -95,7 +97,7 @@ siphasher = "1"
 
 # Configuration persistence
 dirs = "7.0"
-toml = "1.1"
+toml = "1.2"
 # Names each setting in the config file that treemd does not know, which
 # serde would otherwise skip without a word
 serde_ignored = "0.1"
@@ -175,7 +177,7 @@ fdeflate.opt-level = 2
 [dev-dependencies]
 # Property tests: parsing, querying, rendering and editing over generated input
 proptest = "1.12"
-criterion = { version = "0.7", default-features = false }
+criterion = { version = "0.8", default-features = false }
 
 [[bench]]
 name = "documents"

@@ -6,8 +6,10 @@ use latex_to_unicode::{
     ast::MathNode,
     parser::Parser as Latex,
     renderer::{RenderMode, Renderer},
+    symbols::lookup_symbol,
 };
 use pulldown_cmark::{Event, Options, Parser};
+use std::collections::HashMap;
 
 /// The LaTeX parser and renderer are recursive. Bound both the input and
 /// potential recursive steps (including unbraced commands and script chains).
@@ -25,10 +27,22 @@ fn parse(source: &str) -> Result<(Vec<MathNode>, String), String> {
     }
     // A stray closing brace is otherwise silently discarded by the renderer.
     let mut depth = 0;
+    let mut literals = HashMap::new();
     let mut chars = clean.chars();
     while let Some(c) = chars.next() {
         match c {
             '\\' => {
+                // 0.1.1 renders unknown control words as bare letters. Keep
+                // their backslash so the whole formula falls back to source.
+                // The parser handles structural commands before symbol lookup.
+                let name = chars
+                    .as_str()
+                    .split(|c: char| !c.is_alphabetic())
+                    .next()
+                    .unwrap();
+                if !name.is_empty() && lookup_symbol(name).is_none() {
+                    literals.insert(name.to_owned(), format!(r"\{name}"));
+                }
                 chars.next();
             }
             '{' => depth += 1,
@@ -40,7 +54,15 @@ fn parse(source: &str) -> Result<(Vec<MathNode>, String), String> {
     if depth != 0 {
         return Err(clean);
     }
-    let nodes = Latex::new(&clean).parse();
+    let mut parser = if literals.is_empty() {
+        Latex::new(&clean)
+    } else {
+        Latex::with_symbols(&clean, literals.into())
+    };
+    let nodes = parser.parse();
+    if parser.has_unsupported_commands() {
+        return Err(clean);
+    }
     let result = Renderer::new(RenderMode::Inline)
         .render(&nodes)
         .replace(r"\$", "$");
@@ -201,6 +223,8 @@ mod tests {
         let (rows, axis) = display(r"A = \begin{bmatrix}界 & 2 \\ 3 & 4\end{bmatrix} + B", 40);
         assert_eq!(axis, 1);
         assert_eq!(rows, ["    ⎡ 界  2 ⎤", "A = ⎣ 3   4 ⎦ + B"]);
+        let (rows, _) = display(r"\begin{aligned}x &= 1 \\ xy &= 2\end{aligned}", 40);
+        assert_eq!(rows, [" x = 1", "xy = 2"]);
     }
 
     #[test]
@@ -212,7 +236,7 @@ mod tests {
 
     #[test]
     fn bounded_plain_text_fallback() {
-        for s in [r"\unknown{x}", r"\frac{1}{2", "x}"] {
+        for s in [r"\unknown{x}", r"\frac{\custom{x}}{2}", r"\frac{1}{2", "x}"] {
             assert_eq!(inline(s), s);
         }
         assert_eq!(inline("a\u{1b}\u{202e}b"), "ab");
