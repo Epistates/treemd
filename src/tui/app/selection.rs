@@ -169,6 +169,13 @@ impl App {
             language, content, ..
         } = &element.element_type
         {
+            // Equations have no fence rows, and can switch to compact form on resize.
+            if language.as_deref() == Some("math") {
+                return self
+                    .content_view
+                    .rows_of(element.id)
+                    .or_else(|| self.element_rows(element));
+            }
             // A diagram is a picture, not the code it was drawn from.
             if self
                 .pictures
@@ -640,6 +647,24 @@ mod tests {
             app.execute_action(Action::TextSelectionDown);
             assert_eq!(app.selected_text().as_deref(), Some("foo bar\nbaz"));
         }
+    }
+
+    #[test]
+    fn an_equation_copies_as_source_and_visual_selection_includes_both_terms() {
+        let mut app = app_with("# A\n\n$$\\frac{a}{b}$$\n");
+        draw(&mut app);
+        app.enter_interactive_mode();
+        draw(&mut app);
+        assert_eq!(app.current_element_text().unwrap().0.trim(), r"\frac{a}{b}");
+        app.execute_action(Action::StartTextSelection);
+        assert_eq!(app.selected_text().unwrap().trim(), "a");
+        app.execute_action(Action::TextSelectionDown);
+        app.execute_action(Action::TextSelectionDown);
+        let selected = app.selected_text().unwrap();
+        assert_eq!(
+            selected.lines().map(str::trim).collect::<Vec<_>>(),
+            ["a", "───", "b"]
+        );
     }
 
     #[test]

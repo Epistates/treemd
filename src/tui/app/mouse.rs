@@ -262,6 +262,11 @@ fn press(app: &mut App, at: Position, eager: bool) -> Option<Action> {
         return app.get_action_for_key(KeyCode::Esc, KeyModifiers::NONE);
     }
     let hit = app.targets.at(at);
+    // Footer actions such as Copy need the selection they act on. Elsewhere
+    // dismiss it before dispatch so a new drag starts at this press.
+    if app.text_selection.is_some() && !matches!(hit, Some((_, Target::Hint(_)))) {
+        app.cancel_text_selection();
+    }
     if app.current_keybinding_mode() == KeybindingMode::CellEdit {
         // Keep the editor stable on clicks inside its table. A click outside
         // cancels the draft and is consumed before it can act on the document.
@@ -376,24 +381,15 @@ fn press(app: &mut App, at: Position, eager: bool) -> Option<Action> {
     // the text.
     match app.current_keybinding_mode() {
         KeybindingMode::Normal | KeybindingMode::Search | KeybindingMode::DocSearch => {}
-        KeybindingMode::TextSelection
-        | KeybindingMode::Interactive
-        | KeybindingMode::InteractiveTable => {
-            // Anything in the outline is another section, with other
-            // elements, so a selection in progress and the selected element
-            // are let go of first. Kept, the selection went back to the old
-            // section's element index in the new section.
+        KeybindingMode::Interactive | KeybindingMode::InteractiveTable => {
+            // A new section has different elements. Drop the restored
+            // widget focus before a heading click changes the section.
             let in_text = matches!(
                 target,
                 Target::Text | Target::Pane(Focus::Content) | Target::Scrollbar(Focus::Content)
             );
-            if !in_text {
-                if app.mode == AppMode::TextSelection {
-                    app.cancel_text_selection();
-                }
-                if app.mode == AppMode::Focused {
-                    app.exit_interactive_mode();
-                }
+            if !in_text && app.mode == AppMode::Focused {
+                app.exit_interactive_mode();
             }
         }
         _ => return None,
@@ -413,14 +409,8 @@ fn press(app: &mut App, at: Position, eager: bool) -> Option<Action> {
                     KeybindingMode::Normal
                         | KeybindingMode::Interactive
                         | KeybindingMode::InteractiveTable
-                        | KeybindingMode::TextSelection
                 );
-                let origin = if app.mode == AppMode::TextSelection {
-                    app.selection_origin
-                        .unwrap_or_else(|| app.selection_origin_now())
-                } else {
-                    app.selection_origin_now()
-                };
+                let origin = app.selection_origin_now();
                 app.text_press = Some(TextPress {
                     at,
                     area,
@@ -1015,6 +1005,26 @@ mod tests {
         assert!(app.interactive_state.current_element().is_none());
     }
 
+    #[test]
+    fn a_click_clears_dragged_and_keyboard_selections() {
+        let mut app = app_with("# A\n\nalpha beta gamma\n");
+        let start = find(&draw(&mut app), "alpha");
+        drag_at(&mut app, start, (start.0 + 4, start.1));
+        assert_eq!(app.selected_text().as_deref(), Some("alpha"));
+        click_at(&mut app, start.0, start.1);
+        assert!(app.text_selection.is_none());
+
+        app.execute_action(Action::StartTextSelection);
+        assert_eq!(app.mode, AppMode::TextSelection);
+        click(&mut app, "gamma");
+        assert!(app.text_selection.is_none());
+        assert_eq!(app.mode, AppMode::Normal);
+
+        drag_at(&mut app, start, (start.0 + 4, start.1));
+        drag_at(&mut app, (start.0 + 6, start.1), (start.0 + 9, start.1));
+        assert_eq!(app.selected_text().as_deref(), Some("beta"));
+    }
+
     /// The pointer is clamped to the content's text area: the outline is not
     /// part of the selection, and going below the pane scrolls it.
     #[test]
@@ -1148,6 +1158,15 @@ mod tests {
         handle_mouse(&mut app, event(Drag(MouseButton::Left), x + 2, y + 2));
         assert_eq!(selected(&app), "alpha beta gamma\n\n\t中 e\u{301}\n");
         handle_mouse(&mut app, event(Up(MouseButton::Left), x + 2, y + 2));
+        // A click on the end of a line selection must not copy it again.
+        assert!(app.tools.inspector.mark.is_some());
+        handle_mouse(&mut app, event(Down(MouseButton::Left), x, y + 2));
+        assert!(
+            handle_mouse(&mut app, event(Up(MouseButton::Left), x, y + 2))
+                .0
+                .is_none()
+        );
+        assert!(app.tools.inspector.mark.is_none());
         app.apply_text_input_paste("last");
         assert_eq!(selected(&app), "last line");
     }

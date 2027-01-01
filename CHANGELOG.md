@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Render GitHub inline and display math offline, including `math` fences ([#134](https://github.com/Epistates/treemd/issues/134)). Display equations stack fractions and sum limits, align matrices, and switch to compact notation in narrow panes. Focus an equation and press `y` to copy its LaTeX. The older `hide_latex` filter now defaults to false.
+
 ## [0.15.0] - 2026-12-21
 
 ### Changed

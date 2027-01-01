@@ -1167,6 +1167,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "latex-to-unicode"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd4163985a58a9b834744e3bb6bd6407ac193ac63617b9b1ce9f63ef3bede696"
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2711,6 +2717,7 @@ dependencies = [
  "image",
  "indexmap",
  "keybinds",
+ "latex-to-unicode",
  "libc",
  "notify",
  "open",

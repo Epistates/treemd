@@ -15,6 +15,13 @@ clipboard. All images come from the checkout. The capture checks that pressing `
 requests the local README at the selected heading’s line. The animation
 previews that source with line numbers without launching a user’s editor.
 
+In the shortcut table, the demo clicks **Action** to sort, then presses
+`z` twice to expand the table and return to the same cell. The camera
+zooms in as the reader filters for `heading` and edits row 1. Changing
+“Move through headings in the outline” to “Browse headings” moves the row
+from last to first among the three matches. The capture checks that undo
+restores the cell and its position while keeping the filter.
+
 The test records the rendered screens, pointer positions, captions, and
 timing in `target/demo/scene`. [compose.mjs](compose.mjs) runs the local CLI against
 the README and builds the displayed commands from the same arguments.

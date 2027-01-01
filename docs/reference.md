@@ -54,8 +54,9 @@ recovery and concurrent editing.
 Drag across the content to select text: the selection is clipped to the
 content pane, so the outline and borders never end up in the clipboard. Drag
 past the top or bottom to scroll while selecting. Releasing copies the text
-and keeps it highlighted; `Esc` clears it. `v` and `V` do the same from the
-keyboard, character by character or whole line at a time.
+and keeps it highlighted. Click in the document or press `Esc` to clear the
+highlight without changing the clipboard. Use `v` or `V` to select by
+character or by line from the keyboard.
 
 ### Keys
 
@@ -338,6 +339,34 @@ Konsole, Windows Terminal) select natively while `Shift` is held. Or press `M`
 to release the mouse entirely, and again to take it back. To copy a whole
 section, `y` is quicker.
 
+### Mathematical expressions
+
+The reader renders [GitHub math](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/writing-mathematical-expressions)
+locally with Unicode. Use either inline form, or put a display equation on
+its own line between double dollar signs or in a `math` fence.
+
+````markdown
+Compare $x^2$ with $`\sqrt{x_1 * x_2}`$.
+
+$$x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}$$
+
+```math
+\begin{bmatrix}a & b \\ c & d\end{bmatrix}
+```
+
+Split <span>$</span>100 using $100/2$. Inside math, write $\$50$.
+````
+
+Press `r` to see the original Markdown. Focus a display equation with
+`Tab` and press `y` to copy its LaTeX. Queries still read the source.
+
+Display equations stack fractions and sum limits, draw bars over square
+roots, and align matrix columns. When the pane is too narrow, the reader
+switches to compact notation such as `1/2`. Widen it to restore the layout.
+The reader does not run MathJax or expand custom macros. Large or
+complex formulas may appear as LaTeX. If equations disappear, check for
+`hide_latex = true` under `[content]` in an older configuration.
+
 ### Images
 
 Images render with the terminal's graphics protocol (kitty, iTerm2 or Sixel),
@@ -541,7 +570,7 @@ color_mode = "auto"             # "auto", "rgb", "256" or "none"
 
 [content]
 hide_frontmatter = true         # hide YAML (or TOML) frontmatter
-hide_latex = true               # hide $...$, $$...$$ and \begin{...}
+hide_latex = false              # true enables the legacy LaTeX stripping filter
 latex_aggressive = true         # also drop each line starting with \, outside code
 code_fences = "full"            # "full", "label" or "none"
 slug_style = "treemd"           # "treemd" or "github"

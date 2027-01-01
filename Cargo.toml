@@ -18,7 +18,8 @@ exclude = [
     ".github/",
     "justfile",
     "scripts/",
-    "tests/docs/",
+    "tests/docs/*",
+    "!tests/docs/test_math.md", # compiled into the math gallery screen test
     "docs/*",
     "!docs/reference.md", # compiled into the config example test
     "fuzz/",
@@ -50,10 +51,9 @@ unicode-segmentation = "1.13"
 
 # Turbovault integration - OFM parsing with code-block awareness
 turbovault-parser = "4.0.1"
-# The parser turbovault-parser is built on, used directly only to locate a
-# table's source range for in-place cell edits, which turbovault's blocks
-# do not carry. Same version line, so it is one copy in the build.
+# Markdown source ranges for table edits and GitHub math delimiters.
 pulldown-cmark = { version = "0.13", default-features = false }
+latex-to-unicode = "0.1.0"
 
 # Serialization for JSON output. `preserve_order` keeps an object's keys in
 # the order a query wrote them, `{b: 2, a: 1}` printing as written. It used

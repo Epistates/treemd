@@ -1,5 +1,5 @@
 //! Capture a walkthrough using only disposable copies of the current docs.
-use super::{App, AppMode, ImageWorker, TextInputEdit, handle_mouse};
+use super::{App, AppMode, Focus, ImageWorker, Target, TextInputEdit, handle_mouse};
 use crate::keybindings::Action::*;
 use crate::tui::{terminal_compat::ColorMode, ui};
 use crossterm::event::{
@@ -15,6 +15,7 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
+use unicode_width::UnicodeWidthStr;
 
 struct Demo {
     app: App,
@@ -22,6 +23,7 @@ struct Demo {
     terminal: Terminal<TestBackend>,
     frames: Vec<serde_json::Value>,
     pointer: Option<(u16, u16)>,
+    zoom: f64,
 }
 
 impl Demo {
@@ -62,7 +64,7 @@ impl Demo {
         fs::write(self.dir.join(&name), svg).unwrap();
         self.frames.push(serde_json::json!({
             "src": name, "seconds": seconds, "key": key, "label": label,
-            "pointer": self.pointer.take(), "file": self.app.filename,
+            "pointer": self.pointer.take(), "file": self.app.filename, "zoom": self.zoom,
         }));
     }
 
@@ -75,7 +77,7 @@ impl Demo {
                 .map(|x| buffer[(x, y)].symbol())
                 .collect();
             if let Some(at) = row.find(text) {
-                return (unicode_width::UnicodeWidthStr::width(&row[..at]) as u16, y);
+                return (row[..at].width() as u16, y);
             }
             rows.push(row);
         }
@@ -97,6 +99,16 @@ impl Demo {
 
     fn click(&mut self, text: &str) {
         let at = self.locate(text);
+        self.click_at(at);
+    }
+
+    // Click the padding so the pointer leaves the cell text readable.
+    fn click_cell(&mut self, text: &str) {
+        let (x, y) = self.locate(text);
+        self.click_at((x + text.width() as u16 + 1, y));
+    }
+
+    fn click_at(&mut self, at: (u16, u16)) {
         self.mouse(Down(Left), at, KeyModifiers::NONE);
         self.mouse(Up(Left), at, KeyModifiers::NONE);
     }
@@ -106,6 +118,80 @@ impl Demo {
             self.app.apply_text_input_edit(TextInputEdit::Insert(c));
         }
     }
+
+    fn type_frames(&mut self, text: &str, key: &str, label: &str) {
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            self.app.apply_text_input_edit(TextInputEdit::Insert(c));
+            self.frame(if chars.peek().is_some() { 0.125 } else { 1.1 }, key, label);
+        }
+    }
+}
+
+fn capture_table(d: &mut Demo) {
+    let original = "Move through headings in the outline";
+    let replacement = "Browse headings";
+    d.click("Navigate a");
+    d.frame(1.2, "Click", "Jump to the shortcut table");
+    d.click_cell("Action");
+    assert_eq!(d.app.tools.inspector.sort, Some((1, false)));
+    d.frame(1.8, "Click", "Sort by the Action column");
+    for (inline, label) in [
+        (false, "Expand the table"),
+        (true, "Return to the same cell inline"),
+    ] {
+        d.app.execute_action(ExploreTable);
+        assert_eq!(d.app.tools.inspector.inline, inline);
+        assert_eq!(
+            d.app.table_copy_text(CopyTableCell).as_deref(),
+            Some(original)
+        );
+        d.frame(if inline { 1.5 } else { 2.0 }, "z", label);
+    }
+
+    // Fit the document pane and stop the crop at a whole terminal row.
+    let pane = d.app.targets.area(Target::Pane(Focus::Content)).unwrap();
+    let screen = d.terminal.backend().buffer().area;
+    let visible_rows = screen.height * pane.width / screen.width;
+    d.zoom = f64::from(screen.height) / f64::from(visible_rows);
+    d.click("/ Filter");
+    assert!(d.app.tools.inspector.filtering);
+    d.frame(0.6, "Click", "Find shortcuts for headings");
+    d.type_frames("heading", "Type", "Find shortcuts for headings");
+    d.app.execute_action(ConfirmAction);
+    assert!(!d.app.tools.inspector.filtering);
+    d.locate("3/10 rows");
+    d.frame(1.6, "Enter", "Three matches, with original row numbers");
+    d.click_cell(original);
+    d.frame(1.2, "Click", "Select row 1");
+    d.click_cell(original);
+    assert!(d.app.editing_explorer());
+    d.frame(0.8, "Click", "Edit the cell in place");
+    d.app.apply_text_input_edit(TextInputEdit::Clear);
+    d.frame(0.5, "Ctrl + U", "Edit the cell in place");
+    d.type_frames(replacement, "Type", "Edit the cell in place");
+    // Moving from M to B should sort this same source row above both other matches.
+    assert_eq!(d.app.command_palette.selected, 2);
+    d.app.execute_action(ConfirmAction);
+    assert!(!d.app.pending_edits.is_empty());
+    assert_eq!(d.app.command_palette.selected, 0);
+    assert_eq!(
+        d.app.table_copy_text(CopyTableCell).as_deref(),
+        Some(replacement)
+    );
+    d.frame(1.9, "Enter", "Row 1 moves to the top");
+    d.zoom = 1.0;
+    d.app.execute_action(UndoEdit);
+    assert!(d.app.pending_edits.is_empty());
+    assert_eq!(d.app.command_palette.query, "heading");
+    assert_eq!(d.app.command_palette.selected, 2);
+    assert_eq!(
+        d.app.table_copy_text(CopyTableCell).as_deref(),
+        Some(original)
+    );
+    d.frame(1.6, "Ctrl + Z", "Undo without losing the filter");
+    d.app.execute_action(ExitMode);
+    d.frame(1.1, "Esc", "Return to the full table");
 }
 
 #[test]
@@ -149,6 +235,7 @@ fn capture_readme_demo() {
         terminal: Terminal::new(TestBackend::new(108, 30)).unwrap(),
         frames: vec![],
         pointer: None,
+        zoom: 1.0,
     };
     d.click("Quick start");
     d.pointer = None;
@@ -228,9 +315,8 @@ fn capture_readme_demo() {
     d.type_text("table");
     d.frame(1.4, "/ table", "Search inside the section");
     d.app.execute_action(ExitMode);
-    d.click("Navigate a");
-    d.frame(1.2, "Click", "Jump to the shortcut table");
-    let bar = d.app.targets.area(super::Target::Divider).unwrap();
+    capture_table(&mut d);
+    let bar = d.app.targets.area(Target::Divider).unwrap();
     d.mouse(Down(Left), (bar.x, 10), KeyModifiers::NONE);
     for offset in [2, 4, 6, 8, 10, 12] {
         d.mouse(Drag(Left), (bar.x + offset, 10), KeyModifiers::NONE);
@@ -238,20 +324,6 @@ fn capture_readme_demo() {
     }
     d.mouse(Up(Left), (bar.x + 12, 10), KeyModifiers::NONE);
     d.frame(0.7, "Release", "The table reflows to fit");
-    d.click("Preview themes");
-    d.frame(0.8, "Click", "Select a table cell");
-    d.click("Preview themes");
-    assert_eq!(d.app.mode, AppMode::CellEdit);
-    d.app.apply_text_input_edit(TextInputEdit::Clear);
-    d.type_text("Try a theme");
-    d.frame(1.1, "Type", "Edit a cell in place");
-    d.app.execute_action(ConfirmAction);
-    assert!(!d.app.pending_edits.is_empty());
-    d.frame(1.0, "Enter", "Review the change before saving");
-    d.app.execute_action(UndoEdit);
-    assert!(d.app.pending_edits.is_empty());
-    d.frame(1.0, "Ctrl + Z", "Undo the edit");
-    d.app.execute_action(ExitMode);
     d.click("Edit a local");
     d.frame(1.0, "Click", "Visit the interactive checklist");
     d.click("☐ Copy an install");
