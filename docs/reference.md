@@ -58,6 +58,11 @@ and keeps it highlighted. Click in the document or press `Esc` to clear the
 highlight without changing the clipboard. Use `v` or `V` to select by
 character or by line from the keyboard.
 
+Over SSH, treemd sends copies to your local terminal using OSC 52. It also
+uses OSC 52 when it cannot open the system clipboard. Your terminal and any
+multiplexer in between must allow clipboard writes. If a copy appears to
+succeed but you cannot paste it, check their OSC 52 settings.
+
 ### Keys
 
 See [Keybindings](#keybindings) to customize actions by mode.

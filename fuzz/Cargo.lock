@@ -2706,6 +2706,7 @@ name = "treemd"
 version = "0.15.0"
 dependencies = [
  "arboard",
+ "base64",
  "clap",
  "clap_mangen",
  "color-eyre",
