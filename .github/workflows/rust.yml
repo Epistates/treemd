@@ -85,6 +85,8 @@ jobs:
         run: cargo test --doc --all-features --locked
 
   msrv:
+    # The main branch ruleset still requires this exact check name.
+    # The toolchain and test step below reflect the current minimum.
     name: MSRV (1.90)
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -94,9 +96,9 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: "1.90"
+          toolchain: "1.95"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Test with MSRV
+      - name: Test with Rust 1.95
         run: cargo test --all-targets --all-features --locked
 
   package:

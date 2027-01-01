@@ -1122,7 +1122,10 @@ pub(crate) fn count_single_block_lines(block: &Block, pictures: &Pictures) -> us
         // from where it was drawn.
         Block::Image { .. } => 1,
         Block::HorizontalRule => 1,
-        Block::Details { blocks, .. } => 1 + count_block_lines(blocks, pictures),
+        Block::Details { blocks, .. } | Block::FootnoteDefinition { blocks, .. } => {
+            1 + count_block_lines(blocks, pictures)
+        }
+        _ => block.to_plain_text().lines().count(),
     }
 }
 

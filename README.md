@@ -177,7 +177,7 @@ remember_position = true
 
 ## Contributing
 
-Build from a checkout with Rust 1.90 or newer. The project uses
+Build from a checkout with Rust 1.95 or newer. The project uses
 [just](https://github.com/casey/just) for development tasks.
 
 ```sh

@@ -26,11 +26,12 @@ pub fn own_inline(item: &ListItem) -> &[InlineElement] {
         blocks
             .iter()
             .map(|block| match block {
-                Block::Paragraph { inline, .. } => inline.len(),
+                Block::Paragraph { inline, .. } | Block::Heading { inline, .. } => inline.len(),
                 Block::List { items, .. } => items.iter().map(|i| i.inline.len()).sum(),
-                Block::Blockquote { blocks, .. } | Block::Details { blocks, .. } => {
-                    contributed(blocks)
-                }
+                Block::Blockquote { blocks, .. }
+                | Block::Details { blocks, .. }
+                | Block::FootnoteDefinition { blocks, .. }
+                | Block::Callout { blocks, .. } => contributed(blocks),
                 _ => 0,
             })
             .sum()
@@ -54,7 +55,49 @@ pub fn own_inline(item: &ListItem) -> &[InlineElement] {
 ///
 /// A vector of parsed content blocks.
 pub fn parse_content(markdown: &str, start_line: usize) -> Vec<Block> {
-    turbovault_parser::parse_blocks_from_line(&super::html_images::normalize(markdown), start_line)
+    use turbovault_parser::{DialectFeatures, MarkdownDialect, parse_blocks_with_dialect};
+
+    // Preserve callout markers for .blockquote and the reader. treemd
+    // handles HTML images and math itself, including literal examples.
+    let mut features = DialectFeatures::obsidian();
+    features.callouts_obsidian = false;
+    features.html_img = false;
+    features.math = false;
+    let mut blocks = parse_blocks_with_dialect(
+        &super::html_images::normalize(markdown),
+        MarkdownDialect::Custom(features),
+    );
+    if start_line != 1 {
+        rebase_code_lines(&mut blocks, start_line);
+    }
+    blocks
+}
+
+// The dialect API numbers the first line 1. Only fences carry absolute
+// line numbers. Links and images already use offsets within their list item.
+fn rebase_code_lines(blocks: &mut [Block], first: usize) {
+    for block in blocks {
+        match block {
+            Block::Code {
+                start_line,
+                end_line,
+                ..
+            } => {
+                *start_line = first + (*start_line - 1);
+                *end_line = first + (*end_line - 1);
+            }
+            Block::List { items, .. } => {
+                for item in items {
+                    rebase_code_lines(&mut item.blocks, first);
+                }
+            }
+            Block::Blockquote { blocks, .. }
+            | Block::Details { blocks, .. }
+            | Block::FootnoteDefinition { blocks, .. }
+            | Block::Callout { blocks, .. } => rebase_code_lines(blocks, first),
+            _ => {}
+        }
+    }
 }
 
 /// Generate URL-friendly slug from heading text.
@@ -161,6 +204,21 @@ mod tests {
     }
 
     #[test]
+    fn nested_fence_lines_follow_the_section_origin() {
+        for first in [0, 1, 42] {
+            let blocks = parse_content("> text\n>\n> ```rust\n> code\n> ```\n", first);
+            let [Block::Blockquote { blocks, .. }] = blocks.as_slice() else {
+                panic!("expected a blockquote, got {blocks:?}");
+            };
+            assert!(
+                matches!(blocks.last(), Some(Block::Code { start_line, end_line, .. })
+                if (*start_line, *end_line) == (first + 2, first + 4)),
+                "{blocks:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_parse_code_block() {
         let markdown = "```rust\nfn main() {}\n```";
         let blocks = parse_content(markdown, 0);
@@ -259,7 +317,7 @@ Also [[Another Valid]]
 
         assert_eq!(blocks.len(), 1);
 
-        if let Block::List { ordered, items } = &blocks[0] {
+        if let Block::List { ordered, items, .. } = &blocks[0] {
             assert!(ordered, "Should be an ordered list");
             assert_eq!(items.len(), 2, "Should have 2 items");
 
